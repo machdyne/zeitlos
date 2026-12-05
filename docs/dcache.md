@@ -563,6 +563,7 @@ the two agree):
 | ULX3S | 12F / 25F / 45F / 85F | same |
 | Lakritz | 25F | same but **`DCACHE_WBUF 0`**, for headroom |
 | Sergei ML2 | 45F | **`DCACHE_KB 16`** and **`ICACHE_KB 16`**, `DCACHE_WBUF 2` |
+| Mozart ML2 | 45F | same as Sergei ML2 |
 
 Sergei ML2's caches are 16 KB each. Its main memory is DDR3, where a
 miss costs about 100 cycles against SDRAM's dozen or so, and what a
@@ -574,6 +575,15 @@ request's way to the file system, against 8 KB + 4 KB. In the build it
 is ten more DP16KD (87 of 108), no more LUTs, and the 48 MHz clock at
 55.4 MHz where it was 53.8. The sizes are a power of two; nothing in
 software knows them. The other 45F boards have SDRAM and keep 8 + 4.
+
+Mozart ML2 has the same module and memory, and the same 16 + 16. It
+had 8 + 4 until 0.1.0, and that build did not boot on the board: the
+BIOS trained the DDR3, loaded and verified the OS with data reads, and
+the CPU never printed the kernel's first line -- the first instruction
+fetch from DDR3 through the cache. 16 + 16 boots. Why 8 + 4 with
+`MAIN_512MB` fails is not known yet; no other board has that pair
+(Klinge: 4 + 4 with it, Noir: 8 + 4 without it), and
+`rtl/tb/tb_cache_id.v` has no configuration with both.
 
 Lakritz is the tightest board, and with the write buffer it measured
 88% full and 49.9-54.6 MHz over three seeds on the plain board build:

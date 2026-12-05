@@ -5,6 +5,9 @@
 # Mirrors the BOARD_MOZART_ML2 block of rtl/boards.vh. See
 # boards/lakritz.spec for why this is duplicated rather than read.
 #
+# Caches 16 KB each, as Sergei ML2: with 8 + 4 KB it did not boot (the
+# CPU never reached the kernel's first line). rtl/boards.vh says more.
+#
 # No SDRAM_BURST, unlike ML1: that selects burst line fills for the SDRAM
 # controller, and DDR3's controller answers a line fill from its own
 # block register instead.
@@ -38,10 +41,10 @@ defines =
     MEM_GLYPH
     ICACHE
     MONTMUL
-    ICACHE_KB=8
+    ICACHE_KB=16
     ICACHE_LINE_WORDS=4
     DCACHE
-    DCACHE_KB=4
+    DCACHE_KB=16
     DCACHE_LINE_WORDS=4
     DCACHE_WBUF=2
     GPU

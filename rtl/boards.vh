@@ -948,13 +948,20 @@
 `define MEM_GLYPH
 `define ICACHE
 `define MONTMUL
-`define ICACHE_KB 8
+// 16 KB each, as Sergei ML2 (docs/dcache.md). With 8 + 4 KB this board
+// did not boot: the BIOS trained the DDR3, loaded and verified the OS,
+// and the CPU never printed the kernel's first line -- the one fetch
+// path the BIOS does not use, instructions from DDR3 through the cache.
+// 8 + 4 with MAIN_512MB was on no other board (Klinge is 4 + 4, Sergei
+// ML2 16 + 16, Noir 8 + 4 without MAIN_512MB). Not yet explained; 16 +
+// 16 boots, and is what a DDR3 board wants anyway.
+`define ICACHE_KB 16
 `define ICACHE_LINE_WORDS 4
 // Data cache: rtl/cache_id.v's unified wb_cache replaces wb_icache
 // (docs/dcache.md). Comment out DCACHE to get the I-cache-only build
 // back exactly; comment out ICACHE as well for no cache at all.
 `define DCACHE
-`define DCACHE_KB 4
+`define DCACHE_KB 16
 `define DCACHE_LINE_WORDS 4
 `define DCACHE_WBUF 2
 `define GPU
