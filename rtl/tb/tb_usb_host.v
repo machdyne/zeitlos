@@ -696,6 +696,67 @@ module tb_usb_host;
 
         // -----------------------------------------------------------
         $display("");
+        $display("== 11: RAW slot with HOLD: nothing overwritten, LEN ==");
+
+        // The mouse slot becomes a RAW slot with HOLD set, as a
+        // Bluetooth dongle's event and ACL slots are (usbh_bt.c).
+        // Reports queued back to back must each be taken by software
+        // before the next is fetched: the device NAKs meanwhile.
+        wb_read(A_CONFIG);
+        check("config version 3", r[7:0], 3);
+        wb_write(A_POLL + 11'd1, {
+            4'd0, 7'd0,      // LEN (hardware's)
+            1'b1,            // HOLD
+            3'd0,            // status (hardware's)
+            1'b0,            // CHANGED
+            2'd0,            // ctgt
+            3'd1,            // mode: RAW
+            11'd768 });      // buffer offset
+        polls0 = dev_fs.ep1_reports;
+        dev_fs.hid_r0 = 8'h11; dev_fs.hid_r1 = 8'h22;
+        dev_fs.hid_r2 = 8'h33; dev_fs.hid_r3 = 8'h44;
+        dev_fs.hid_have = 1'b1;
+        #3000000;
+        check("hold: first delivered", dev_fs.ep1_reports, polls0 + 1);
+        wb_read(A_POLL + 11'd1);
+        check("hold: CHANGED", r[16], 1);
+        check("hold: LEN", r[27:21], 4);
+        wb_read(bufw(768));
+        check("hold: data", r, 32'h44332211);
+
+        // A second report waits in the device: not fetched, so the
+        // first is still in the buffer however many frames pass.
+        dev_fs.hid_r0 = 8'h55; dev_fs.hid_r1 = 8'h66;
+        dev_fs.hid_r2 = 8'h77; dev_fs.hid_r3 = 8'h88;
+        dev_fs.hid_have = 1'b1;
+        #4000000;
+        check("hold: second waits", dev_fs.ep1_reports, polls0 + 1);
+        wb_read(bufw(768));
+        check("hold: first intact", r, 32'h44332211);
+
+        // Taken: CHANGED cleared (LEN and HOLD written back as read),
+        // and the second comes in.
+        wb_read(A_POLL + 11'd1);
+        wb_write(A_POLL + 11'd1, r & ~32'h00010000);
+        #3000000;
+        check("hold: second delivered", dev_fs.ep1_reports, polls0 + 2);
+        wb_read(bufw(768));
+        check("hold: second data", r, 32'h88776655);
+        wb_read(A_POLL + 11'd1);
+        check("hold: CHANGED again", r[16], 1);
+
+        // Without HOLD the old behaviour: a newer report replaces it.
+        wb_write(A_POLL + 11'd1, {11'd0, 1'b0, 3'd0, 1'b0, 2'd0, 3'd1, 11'd768});
+        dev_fs.hid_r0 = 8'h01; dev_fs.hid_have = 1'b1;
+        #3000000;
+        dev_fs.hid_r0 = 8'h02; dev_fs.hid_have = 1'b1;
+        #3000000;
+        check("no hold: both fetched", dev_fs.ep1_reports, polls0 + 4);
+        wb_read(bufw(768));
+        check("no hold: newest wins", r[7:0], 8'h02);
+
+        // -----------------------------------------------------------
+        $display("");
         if (errors == 0) $display("PASS -- all checks ok");
         else $display("FAIL -- %0d check(s) failed", errors);
         $display("");
@@ -704,7 +765,7 @@ module tb_usb_host;
     end
 
     initial begin
-        #70000000;		// was 40 ms; case 9's pointer speeds added ~21
+        #90000000;		// was 40 ms; case 9's pointer speeds added ~21, case 11 ~16
         $display("FAIL -- global timeout");
         $finish;
     end

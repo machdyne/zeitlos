@@ -20,6 +20,11 @@
 #include "usbh_int.h"
 #include "usbh_cdc.h"
 #include "usbh_ecm.h"
+// A Bluetooth dongle (usbh_bt.c, docs/bluetooth.md): a build option,
+// `make USBH_BT=1`, while its flash budget is decided.
+#ifdef USBH_BT
+#include "usbh_bt.h"
+#endif
 #ifdef Z_USBH_COSIM
 // rtl/tb/cosim builds this file for the host, where the OS's headers
 // neither exist nor mean anything. The two things it borrows are
@@ -119,6 +124,11 @@ static uint32_t usbh_irq_sources(void)
                  Z_USBH_IRQ_PORT1 | Z_USBH_IRQ_POLL_ERROR;
 #ifdef USBH_DIG
     if (dig_dev >= 0) s |= Z_USBH_IRQ_POLL_CHANGE;
+#endif
+#ifdef USBH_BT
+    // A Bluetooth dongle's events and ACL land in RAW slots too
+    // (usbh_bt.c): a packet arriving is what wakes this process.
+    if (z_usbh_bt_ready()) s |= Z_USBH_IRQ_POLL_CHANGE;
 #endif
     return s;
 }
@@ -942,6 +952,11 @@ void usbh_teardown(int i)
     // Always, not by class: an adapter part-way through enumeration has
     // claimed the ECM function without being bound yet.
     z_usbh_ecm_forget(i);
+#ifdef USBH_BT
+    // The same for a Bluetooth dongle (usbh_bt.c), which keeps its own
+    // slots and scratch rather than the device record's.
+    z_usbh_bt_forget(i);
+#endif
     addr_free(devs[i].pend_addr);
     if (devs[i].addr != devs[i].pend_addr) addr_free(devs[i].addr);
     memset(&devs[i], 0, sizeof(z_usbh_dev_t));
@@ -1418,6 +1433,16 @@ static void dev_step(int i, uint32_t ps)
                 }
                 break;
             }
+#ifdef USBH_BT
+            // A Bluetooth dongle (usbh_bt.c): nothing to set up before
+            // binding -- SET_CONFIGURATION was all it needed.
+            a = z_usbh_bt_probe(i, dv->cfg_raw, dv->cfg_rawn);
+            if (a >= 0) {
+                dv->iface = (int8_t)a;
+                dv->state = E_BIND;
+                break;
+            }
+#endif
 #ifdef USBH_DIG
             // A HID interface that is not a boot device: a touch screen
             // or a pen tablet, if its report descriptor says so.
@@ -1661,6 +1686,19 @@ static void dev_step(int i, uint32_t ps)
             break;
         }
 
+        // A Bluetooth dongle the probe took in E_SET_CONFIG: its two
+        // RAW slots, then usbh_bt.c reads them from E_RUNNING. Not
+        // bound (no slots free, too old a controller): no driver, as
+        // for any device nothing recognises -- not a HID device either.
+#ifdef USBH_BT
+        if (z_usbh_bt_bind(i)) {
+            dv->cls = Z_USBH_CLASS_BT;
+            usbh_any_ready = 1;
+            dv->state = E_RUNNING;
+            break;
+        }
+#endif
+
 #ifdef USBH_DIG
         // A touch screen or a pen tablet: a RAW poll slot into its own
         // landing area, read by dig_step() below.
@@ -1784,6 +1822,9 @@ static void dev_step(int i, uint32_t ps)
 
     case E_RUNNING:
         if (dv->cls == Z_USBH_CLASS_HUB) usbh_hub_step(i);
+#ifdef USBH_BT
+        else if (dv->cls == Z_USBH_CLASS_BT) z_usbh_bt_step(i);
+#endif
 #ifdef USBH_DIG
         else if (dv->cls == Z_USBH_CLASS_DIG) dig_step(i);
 #endif
@@ -1922,6 +1963,11 @@ uint32_t z_usbh_wait_ticks(void)
     // pen at 100 reports a second still draws a line.
     if (dig_dev >= 0) return 7;
 #endif
+#ifdef USBH_BT
+    // A Bluetooth packet waiting for room in bt's ring: its slot is
+    // held and raises nothing more, so look again next tick.
+    if (z_usbh_bt_waiting()) return 1;
+#endif
     for (i = 0; i < Z_USBH_MAX_DEVS; i++)
         if (devs[i].state == E_RUNNING && devs[i].cls == Z_USBH_CLASS_HUB)
             return 16;
@@ -2049,6 +2095,9 @@ static void dump_dev(int i, const char *pre)
     if (devs[i].cls == Z_USBH_CLASS_CDC)
         printf(" class=cdc (%s)", z_usbh_ser_name(devs[i].ser.kind));
     if (devs[i].cls == Z_USBH_CLASS_ECM) printf(" class=ecm");
+#ifdef USBH_BT
+    if (devs[i].cls == Z_USBH_CLASS_BT) printf(" class=bluetooth");
+#endif
     if (devs[i].cls == Z_USBH_CLASS_DIG) printf(" class=digitizer");
     if (devs[i].retries) printf(" retries=%d", devs[i].retries);
     if (devs[i].recoveries)
@@ -2087,6 +2136,9 @@ static void dump_dev(int i, const char *pre)
                "attributes %02x\n", pre,
            devs[i].cfg_val, devs[i].cfg_nif, devs[i].cfg_attr);
     if (devs[i].cls == Z_USBH_CLASS_ECM) z_usbh_ecm_dump(pre);
+#ifdef USBH_BT
+    if (devs[i].cls == Z_USBH_CLASS_BT) z_usbh_bt_dump(pre);
+#endif
 #ifdef USBH_DIG
     if (devs[i].cls == Z_USBH_CLASS_DIG && i == dig_dev) {
         // what it is, and what has come from it: reports, the ones that

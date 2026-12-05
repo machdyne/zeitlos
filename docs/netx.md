@@ -25,6 +25,11 @@ does.
 `netsettings` sets all of this up in a window ([netsettings.md](netsettings.md));
 this page says what each setting means.
 
+On a board whose network is the ESP32 link, netx also offers the
+ESP32's Bluetooth controller to `bt` (`netbt.c`; see
+[bluetooth.md](bluetooth.md#the-esp32-as-a-controller)). Flash `net`
+does not.
+
 ## When it runs
 
 At start, `net` looks for `/apps/netx` on the card. If it is there,

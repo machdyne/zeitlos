@@ -39,6 +39,7 @@ APPS = casino poker roulette blackjack slots craps \
 	irc \
 	net \
 	netx \
+	usbx \
 	netsettings \
 	net/netserve \
 	bbs \
@@ -60,6 +61,7 @@ APPS = casino poker roulette blackjack slots craps \
 	usb \
 	usbd \
 	share \
+	bt \
 	console \
 	cron \
 	serial \

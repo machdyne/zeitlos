@@ -1,0 +1,6 @@
+test_hci
+test_host
+test_smpcrypto
+test_le
+test_rtl
+test_bttrace

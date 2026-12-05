@@ -863,6 +863,49 @@ int main(int argc, char **argv) {
 		render(prefix, "10-system-start");
 	}
 
+	// -- 9. Bluetooth: the page from bt's state, and a pairing's passkey --
+	{
+		static const char st[] =
+			"C\tready\t00:1a:7d:da:71:13\t4.0\t1\t0\tQualcomm (CSR), CSR8510 A10\tidle\n"
+			"B\tdc:2c:26:01:02:03\t0\tkeyboard+mouse\t2\tRii i8+\n"
+			"S\tc6:05:04:03:02:01\t1\t1\t-52\tkeyboard\tMX Keys Mini\n"
+			"S\t16:15:14:13:12:11\t0\t0\t-70\tphone\tPixel 7\n";
+		static struct { z_bt_rep_t h; char t[160]; } rp;
+		static z_blob_t bl;
+		z_msg_t m;
+		printf("9. Bluetooth\n");
+		show_page(P_BT);
+		memset(&m, 0, sizeof m);
+		rp.h.result = 0; rp.h.len = sizeof st - 1; rp.h.flags = 0;
+		bt_take_state(st, sizeof st - 1);
+		bt_update_buttons();
+		expect(bt_nrows == 3 && bt_rows[0].paired && bt_rows[0].link == 2, "the paired keyboard, connected, first");
+		expect(!bt_rows[1].paired && bt_rows[1].le && bt_rows[1].rssi == -52, "a device found, LE, with its signal");
+		expect(widgets[W_BT_SEARCH].enabled && !widgets[W_BT_PAIR].enabled, "Search; nothing to pair on a paired row");
+		expect(widgets[W_BT_CONNECT].enabled && !strcmp(widgets[W_BT_CONNECT].label, "Disconnect"),
+			"a connected device: Disconnect");
+		z_listbox_select(&bt_list, 1);
+		bt_update_buttons();
+		expect(widgets[W_BT_PAIR].enabled && !widgets[W_BT_FORGET].enabled, "a device found: Pair, nothing to forget");
+		repaint();
+		render(prefix, "9-bluetooth");
+		// a pairing's passkey arrives before its answer
+		memcpy(rp.t, "type 482913 on the keyboard, then Enter\n", 40);
+		rp.h.len = 40; rp.h.flags = Z_BT_REP_MORE;
+		bl.data = (uint8_t *)&rp; bl.len = sizeof rp.h + rp.h.len;
+		m.subject = Z_BT_REPLY; m.tag = BT_TAG_PAIR; m.obj.type = Z_BLOB; m.obj.val.ptr = &bl;
+		snprintf(bt_busy, sizeof bt_busy, "pair");
+		bt_reply(&m);
+		expect(!strcmp(bt_passkey, "Type 482913 on the keyboard, then Enter"), "the passkey is shown");
+		expect(widgets[W_BT_PAIR].enabled && !strcmp(widgets[W_BT_PAIR].label, "Cancel"), "while pairing: Cancel");
+		render(prefix, "9-bluetooth-passkey");
+		memcpy(rp.t, "paired with MX Keys Mini\n", 25);
+		rp.h.len = 25; rp.h.flags = 0;
+		bl.len = sizeof rp.h + rp.h.len;
+		bt_reply(&m);
+		expect(!bt_passkey[0] && !strcmp(status, "paired with MX Keys Mini"), "done: the passkey goes, the answer stays");
+	}
+
 	printf("settings render: %d checks, %d failed\n", checks, failures);
 	return failures ? 1 : 0;
 

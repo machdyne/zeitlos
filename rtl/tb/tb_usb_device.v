@@ -85,7 +85,20 @@ module tb_usb_device #(
     //      and bulk OUT 0x02, 64 bytes
     // Bytes the testbench queues with ser_push go out on bulk IN;
     // bytes the host sends collect in ser_rb. Default 0.
-    parameter integer SER = 0
+    parameter integer SER = 0,
+    // 1: a Bluetooth dongle (class 0xE0/0x01/0x01, 0a12:0001, shaped
+    // like a CSR8510): interface 0 with the HCI endpoints -- interrupt
+    // IN 0x81 (16 bytes, events), bulk IN 0x82 and bulk OUT 0x02 (64,
+    // ACL) -- and interface 1, voice, isochronous, never used here.
+    // HCI commands arrive as the data stage of class request 0x20/0x00
+    // and collect in bt_cmd; events the testbench queues with
+    // bt_evt_push go out on 0x81 in 16-byte pieces, ACL packets queued
+    // with bt_acl_push on 0x82 in 64-byte pieces; ACL from the host is
+    // checked against bt_pat and counted. rtl/tb/tb_usb_bt_cosim.v.
+    parameter integer BT = 0,
+    // BT=1: send a zero-length packet after an event or ACL packet whose
+    // length is an exact multiple of the endpoint's size.
+    parameter integer BT_ZLP = 1
 ) (
     inout wire dp,
     inout wire dm,
@@ -379,6 +392,27 @@ module tb_usb_device #(
     integer ser_stalls;
     reg ser_refused;                // the request being decoded is STALLed
 
+    // -- Bluetooth dongle (BT = 1) --
+    reg [7:0] bt_cmd [0:299];       // the last HCI command's bytes
+    integer bt_cmd_n;               // ...so far
+    integer bt_cmds, bt_cmd_last, bt_cmd_bad, bt_cmd_short;
+    // Events queued for 0x81: length and seed, a ring of 64.
+    integer bt_elen [0:63];
+    reg [7:0] bt_eseed [0:63];
+    integer bt_eh, bt_et, bt_eptr, bt_evts_sent;
+    reg bt_ezlp, bt_etgl;
+    // ACL queued for 0x82, a ring of 16.
+    integer bt_alen [0:15];
+    reg [7:0] bt_aseed [0:15];
+    integer bt_ah, bt_at, bt_aptr, bt_acls_sent;
+    reg bt_azlp, bt_atgl;
+    // ACL from the host on 0x02.
+    reg [7:0] bt_ob [0:1199];
+    integer bt_on, bt_out_pkts, bt_out_bad, bt_out_last, bt_out_dup;
+    reg bt_otgl;
+    integer bt_zlps;                // zero-length packets sent
+    integer bt_q;                   // scratch
+
     task ser_push;
         input [7:0] b;
         begin
@@ -417,6 +451,102 @@ module tb_usb_device #(
             else ecm_pat = (seed * 29 + pos * 7 + (pos >> 8) * 3) & 8'hff;
         end
     endfunction
+
+    // BT=1: the test pattern of HCI packets, both ways. Byte 0 is the
+    // seed; an event's byte 1 and an ACL packet's bytes 2-3 are the
+    // length its header must give; the rest a function of seed and
+    // position. rtl/tb/cosim/usbh_vpi.c has the same.
+    function [7:0] bt_pat;
+        input [7:0] seed;
+        input integer pos;
+        begin
+            bt_pat = (seed * 31 + pos * 11 + (pos >> 8) * 5) & 8'hff;
+        end
+    endfunction
+
+    function [7:0] bt_evt_byte;
+        input [7:0] seed;
+        input integer len;
+        input integer pos;
+        begin
+            if (pos == 0) bt_evt_byte = seed;
+            else if (pos == 1) bt_evt_byte = (len - 2) & 8'hff;
+            else bt_evt_byte = bt_pat(seed, pos);
+        end
+    endfunction
+
+    function [7:0] bt_acl_byte;
+        input [7:0] seed;
+        input integer len;
+        input integer pos;
+        begin
+            if (pos == 0) bt_acl_byte = seed;
+            else if (pos == 1) bt_acl_byte = 8'h20;
+            else if (pos == 2) bt_acl_byte = (len - 4) & 8'hff;
+            else if (pos == 3) bt_acl_byte = ((len - 4) >> 8) & 8'hff;
+            else bt_acl_byte = bt_pat(seed, pos);
+        end
+    endfunction
+
+    task bt_evt_push;
+        input integer len;
+        input [7:0] seed;
+        begin
+            bt_elen[bt_et] = len;
+            bt_eseed[bt_et] = seed;
+            bt_et = (bt_et + 1) % 64;
+        end
+    endtask
+
+    task bt_acl_push;
+        input integer len;
+        input [7:0] seed;
+        begin
+            bt_alen[bt_at] = len;
+            bt_aseed[bt_at] = seed;
+            bt_at = (bt_at + 1) % 16;
+        end
+    endtask
+
+    task bt_reset;
+        begin
+            bt_etgl = 1'b0; bt_atgl = 1'b0; bt_otgl = 1'b0;
+            bt_eptr = 0; bt_aptr = 0;
+            bt_ezlp = 1'b0; bt_azlp = 1'b0;
+            bt_on = 0;
+        end
+    endtask
+
+    // A packet on 0x02: collected until the length its header gives,
+    // then checked against the pattern.
+    task bt_out;
+        begin
+            rx_packet;
+            if (rx_crc_ok) begin
+                turnaround;
+                tx_packet(PID_ACK, 0);
+                if ((rxpid == PID_DATA1) != bt_otgl) begin
+                    bt_out_dup = bt_out_dup + 1;
+                end else begin
+                    bt_otgl = ~bt_otgl;
+                    for (i = 0; i < rxn - 3; i = i + 1) begin
+                        if (bt_on < 1200) bt_ob[bt_on] = rxb[1 + i];
+                        bt_on = bt_on + 1;
+                    end
+                    if (bt_on >= 4 && bt_on >= 4 + {bt_ob[3], bt_ob[2]}) begin
+                        if (bt_on != 4 + {bt_ob[3], bt_ob[2]})
+                            bt_out_bad = bt_out_bad + 1;
+                        for (bt_q = 0; bt_q < bt_on && bt_q < 1200; bt_q = bt_q + 1)
+                            if (bt_ob[bt_q] !== bt_acl_byte(bt_ob[0], bt_on, bt_q))
+                                bt_out_bad = bt_out_bad + 1;
+                        bt_out_pkts = bt_out_pkts + 1;
+                        bt_out_last = bt_on;
+                        bt_on = 0;
+                    end
+                end
+            end
+        end
+    endtask
 
     task ecm_push;
         input integer len;
@@ -498,6 +628,7 @@ module tb_usb_device #(
                     msc_nak_left = 0;
                     if (ECM) ecm_reset;
                     if (SER) ser_reset;
+                    if (BT) bt_reset;
                     // A reset hub comes back with every port unpowered
                     // and nothing enabled (USB 2.0 11.10); so does one
                     // that was unplugged and plugged back in.
@@ -1136,6 +1267,49 @@ module tb_usb_device #(
             cfgd[63] = 8'h02; cfgd[64] = 8'h40; cfgd[65] = 8'h00;
             cfgd[66] = 8'h00;
         end
+        bt_cmd_n = 0; bt_cmds = 0; bt_cmd_last = 0; bt_cmd_bad = 0; bt_cmd_short = 0;
+        bt_eh = 0; bt_et = 0; bt_evts_sent = 0;
+        bt_ah = 0; bt_at = 0; bt_acls_sent = 0;
+        bt_out_pkts = 0; bt_out_bad = 0; bt_out_last = 0; bt_out_dup = 0;
+        bt_zlps = 0;
+        bt_reset;
+        if (BT) begin
+            desc[4] = 8'he0;                    // wireless controller
+            desc[5] = 8'h01;                    // RF controller
+            desc[6] = 8'h01;                    // Bluetooth programming interface
+            desc[7] = 8'h40;
+            desc[8] = 8'h12; desc[9] = 8'h0a;   // 0a12:0001
+            desc[10] = 8'h01; desc[11] = 8'h00;
+            desc[12] = 8'h91; desc[13] = 8'h88; // bcdDevice 88.91, a clone's
+            // config: 62 bytes, two interfaces
+            cfg_total = 62;
+            cfgd[0]  = 8'h09; cfgd[1]  = 8'h02; cfgd[2]  = 8'h3e;
+            cfgd[3]  = 8'h00; cfgd[4]  = 8'h02; cfgd[5]  = 8'h01;
+            cfgd[6]  = 8'h00; cfgd[7]  = 8'he0; cfgd[8]  = 8'h32;
+            // interface 0: HCI
+            cfgd[9]  = 8'h09; cfgd[10] = 8'h04; cfgd[11] = 8'h00;
+            cfgd[12] = 8'h00; cfgd[13] = 8'h03; cfgd[14] = 8'he0;
+            cfgd[15] = 8'h01; cfgd[16] = 8'h01; cfgd[17] = 8'h00;
+            cfgd[18] = 8'h07; cfgd[19] = 8'h05; cfgd[20] = 8'h81;
+            cfgd[21] = 8'h03; cfgd[22] = 8'h10; cfgd[23] = 8'h00;
+            cfgd[24] = 8'h01;
+            cfgd[25] = 8'h07; cfgd[26] = 8'h05; cfgd[27] = 8'h82;
+            cfgd[28] = 8'h02; cfgd[29] = 8'h40; cfgd[30] = 8'h00;
+            cfgd[31] = 8'h00;
+            cfgd[32] = 8'h07; cfgd[33] = 8'h05; cfgd[34] = 8'h02;
+            cfgd[35] = 8'h02; cfgd[36] = 8'h40; cfgd[37] = 8'h00;
+            cfgd[38] = 8'h00;
+            // interface 1 alt 0: voice, isochronous, zero-size
+            cfgd[39] = 8'h09; cfgd[40] = 8'h04; cfgd[41] = 8'h01;
+            cfgd[42] = 8'h00; cfgd[43] = 8'h02; cfgd[44] = 8'he0;
+            cfgd[45] = 8'h01; cfgd[46] = 8'h01; cfgd[47] = 8'h00;
+            cfgd[48] = 8'h07; cfgd[49] = 8'h05; cfgd[50] = 8'h83;
+            cfgd[51] = 8'h01; cfgd[52] = 8'h00; cfgd[53] = 8'h00;
+            cfgd[54] = 8'h01;
+            cfgd[55] = 8'h07; cfgd[56] = 8'h05; cfgd[57] = 8'h03;
+            cfgd[58] = 8'h01; cfgd[59] = 8'h00; cfgd[60] = 8'h00;
+            cfgd[61] = 8'h01;
+        end
     end
 
     // -- SER: bulk OUT, from the host --
@@ -1273,6 +1447,7 @@ module tb_usb_device #(
         pkt_held = 1'b0;
         if (ECM) ecm_reset;
         if (SER) ser_reset;
+        if (BT) bt_reset;
     end
 
     // -- a CBW has arrived: decide the data phase and queue the CSW --
@@ -1374,6 +1549,40 @@ module tb_usb_device #(
         end else if (rx_crc_ok && (rxb[1][6:0] == dev_addr) &&
                      (rxb[1][7] == 1'b1) && (rxb[2][2:0] == 3'd0)) begin
 
+            // Endpoint 1, BT: HCI events, interrupt IN, 16 bytes a
+            // packet; a zero-length packet after one that ends on 16.
+            if (BT && rxpid == PID_IN) begin
+                turnaround;
+                if (bt_eh == bt_et && !bt_ezlp) begin
+                    tx_packet(PID_NAK, 0);
+                end else begin
+                    if (bt_ezlp) k = 0;
+                    else begin
+                        k = bt_elen[bt_eh] - bt_eptr;
+                        if (k > 16) k = 16;
+                        for (i = 0; i < k; i = i + 1)
+                            txb[i] = bt_evt_byte(bt_eseed[bt_eh], bt_elen[bt_eh], bt_eptr + i);
+                    end
+                    tx_packet(bt_etgl ? PID_DATA1 : PID_DATA0, k);
+                    rx_packet;
+                    if (rxpid != PID_ACK) pkt_held = 1'b1;
+                    if (rxpid == PID_ACK) begin
+                        bt_etgl = ~bt_etgl;
+                        if (bt_ezlp) begin
+                            bt_ezlp = 1'b0;
+                            bt_zlps = bt_zlps + 1;
+                        end else begin
+                            bt_eptr = bt_eptr + k;
+                            if (bt_eptr >= bt_elen[bt_eh]) begin
+                                if (BT_ZLP && (bt_elen[bt_eh] % 16) == 0) bt_ezlp = 1'b1;
+                                bt_eh = (bt_eh + 1) % 64;
+                                bt_eptr = 0;
+                                bt_evts_sent = bt_evts_sent + 1;
+                            end
+                        end
+                    end
+                end
+            end else
             // Endpoint 1, SER: bulk IN, whatever is queued, up to 64
             // bytes (or ser_short) per packet.
             if (SER != 0 && rxpid == PID_IN) begin
@@ -1613,6 +1822,47 @@ module tb_usb_device #(
                 end
             end
 
+        end else if (BT && rx_crc_ok && (rxb[1][6:0] == dev_addr) &&
+                     (rxb[1][7] == 1'b0) && (rxb[2][2:0] == 3'd1)) begin
+
+            // Endpoint 2, BT: ACL. IN in 64-byte packets, a zero-length
+            // one after a packet that ends on 64; OUT collected and
+            // checked (bt_out).
+            if (rxpid == PID_OUT) begin
+                bt_out;
+            end else if (rxpid == PID_IN) begin
+                turnaround;
+                if (bt_ah == bt_at && !bt_azlp) begin
+                    tx_packet(PID_NAK, 0);
+                end else begin
+                    if (bt_azlp) k = 0;
+                    else begin
+                        k = bt_alen[bt_ah] - bt_aptr;
+                        if (k > 64) k = 64;
+                        for (i = 0; i < k; i = i + 1)
+                            txb[i] = bt_acl_byte(bt_aseed[bt_ah], bt_alen[bt_ah], bt_aptr + i);
+                    end
+                    tx_packet(bt_atgl ? PID_DATA1 : PID_DATA0, k);
+                    rx_packet;
+                    if (rxpid != PID_ACK) pkt_held = 1'b1;
+                    if (rxpid == PID_ACK) begin
+                        bt_atgl = ~bt_atgl;
+                        if (bt_azlp) begin
+                            bt_azlp = 1'b0;
+                            bt_zlps = bt_zlps + 1;
+                        end else begin
+                            bt_aptr = bt_aptr + k;
+                            if (bt_aptr >= bt_alen[bt_ah]) begin
+                                if (BT_ZLP && (bt_alen[bt_ah] % 64) == 0) bt_azlp = 1'b1;
+                                bt_ah = (bt_ah + 1) % 16;
+                                bt_aptr = 0;
+                                bt_acls_sent = bt_acls_sent + 1;
+                            end
+                        end
+                    end
+                end
+            end
+
         end else if (MSC && rx_crc_ok && rxpid == PID_OUT &&
                      (rxb[1][6:0] == dev_addr) &&
                      (rxb[1][7] == 1'b0) && (rxb[2][2:0] == 3'd1)) begin
@@ -1726,6 +1976,13 @@ module tb_usb_device #(
                         ecm_filter = setup[2];
                         ecm_filters = ecm_filters + 1;
                         in_len = 0;
+                    end else if (BT && setup[0] == 8'h20 && setup[1] == 8'h00) begin
+                        // An HCI command: its bytes are the data stage.
+                        bt_cmd_n = 0;
+                        in_len = 0;
+                    end else if (BT && setup[0] == 8'h00 && setup[1] == 8'h09) begin
+                        bt_reset;
+                        in_len = 0;
                     end else if (SER != 0 && setup[0] == 8'h00 &&
                                  setup[1] == 8'h09) begin
                         // SET_CONFIGURATION resets the data toggles
@@ -1822,6 +2079,21 @@ module tb_usb_device #(
                         // answering on zero.
                         if (setup[1] == 8'h05 && in_len == 0)
                             dev_addr = pending_addr;
+                        // An HCI command's status stage: it is whole.
+                        // Opcode byte 0 is the seed, byte 1 0xFC (vendor),
+                        // byte 2 the parameter length.
+                        if (BT && setup[0] == 8'h20 && setup[1] == 8'h00) begin
+                            bt_cmds = bt_cmds + 1;
+                            bt_cmd_last = bt_cmd_n;
+                            if (bt_cmd_n != {setup[7], setup[6]})
+                                bt_cmd_short = bt_cmd_short + 1;
+                            if (bt_cmd_n >= 3 && (bt_cmd[1] !== 8'hfc ||
+                                bt_cmd[2] !== ((bt_cmd_n - 3) & 8'hff)))
+                                bt_cmd_bad = bt_cmd_bad + 1;
+                            for (bt_q = 3; bt_q < bt_cmd_n && bt_q < 300; bt_q = bt_q + 1)
+                                if (bt_cmd[bt_q] !== bt_pat(bt_cmd[0], bt_q))
+                                    bt_cmd_bad = bt_cmd_bad + 1;
+                        end
                     end
                 end
             end
@@ -1838,6 +2110,11 @@ module tb_usb_device #(
                 if (SER == 1 && setup[0] == 8'h41 && setup[1] == 8'h1e &&
                     !ser_refused && rx_crc_ok && rxn - 3 >= 4)
                     ser_baud = {rxb[4], rxb[3], rxb[2], rxb[1]};
+                if (BT && setup[0] == 8'h20 && setup[1] == 8'h00 && rx_crc_ok)
+                    for (i = 0; i < rxn - 3; i = i + 1) begin
+                        if (bt_cmd_n < 300) bt_cmd[bt_cmd_n] = rxb[1 + i];
+                        bt_cmd_n = bt_cmd_n + 1;
+                    end
                 if (SER == 2 && setup[0] == 8'h21 && setup[1] == 8'h20 &&
                     !ser_refused && rx_crc_ok && rxn - 3 >= 7) begin
                     ser_baud = {rxb[4], rxb[3], rxb[2], rxb[1]};

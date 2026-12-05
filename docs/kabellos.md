@@ -96,8 +96,9 @@ NAPT limits (outbound only; use the gateway's TFTP server at
 | flashing | passthru bitstream, sdcard out, two power cycles (`flash.py`) | over USB, in place (`kabellos_flash.py`) |
 | shared pins | the microSD (GPIO 2/4/12-15), parked at boot | none; GPIO12-17 are the C3's own flash and are never touched |
 | default TX power | 19.5 dBm | 15 dBm (see "Power") |
-| WebSocket relay | one frame per update | the same message in 8 KiB fragments (see "Memory") |
-| app partition | 1 MB (default) | 1.5 MB (`single app large`) |
+| WebSocket relay | 8 KiB fragments since Bluetooth (one frame per update before) | the same message in 8 KiB fragments (see "Memory") |
+| app partition | 1.5 MB (`single app large`) since Bluetooth (1 MB before) | 1.5 MB (`single app large`) |
+| Bluetooth controller | Classic and LE | LE only ([bluetooth.md](bluetooth.md#the-esp32-as-a-controller)) |
 | optimisation | `-Og` (IDF default) | `-O2` |
 
 The board is a compile-time choice that follows from the IDF target
@@ -424,6 +425,16 @@ not been read yet.
 **If `min` drops below roughly 20 KiB under load, report it**: WiFi
 allocates its buffers dynamically, and the C3 is where that will show
 first.
+
+**Bluetooth (2026-12-03)** takes more: the controller's code and static
+data leave **120 KiB** of static DRAM where there were 140, and the
+controller allocates its own buffers from the heap when `bt` starts it
+(not before -- with nothing paired and no Bluetooth page opened it is
+never started). With the 64 KiB reading above as the starting point
+that is tight, and untested. If `min` falls too low with Bluetooth
+running, the way out is a build without it: `CONFIG_BT_ENABLED=n` in
+`sdkconfig.defaults.esp32c3`; the firmware then says it has none, and
+`bt` uses a USB dongle as before.
 
 ## Throughput
 

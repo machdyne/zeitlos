@@ -111,6 +111,7 @@
 #include "netx.h"
 #include "xlink_eth.h"
 #include "../../common/zusbd.h"	// Z_USBD_LINK_*: share0 and the link
+#include "netbt.h"		// bt and the ESP32's Bluetooth controller
 #endif
 #include "usb_ecm.h"		// usb_ecm_rx_pending()
 #include "eth.h"
@@ -1914,6 +1915,8 @@ int main(void) {
 			// eth_poll() has already taken them.
 			else if (msg.subject == Z_USB_EVENT) { }
 #ifdef NETX
+			// bt, for the ESP32's Bluetooth controller (netbt.h)
+			else if (netbt_is_msg(msg.subject)) netbt_msg(&msg);
 			// share0 serving the card over the XA-XD link (ML2): netx
 			// leaves the link to it until it is done (zusbd.h)
 			else if (msg.subject == Z_USBD_LINK_PAUSE ||
@@ -1947,6 +1950,9 @@ int main(void) {
 		}
 
 		NP_ACC(NP_MSG, _np_msg);
+#ifdef NETX
+		netbt_poll();
+#endif
 
 		NP_PHASE(NP_TFTP, check_tftp_progress());
 		NP_PHASE(NP_TCP, tcp_poll());
@@ -2067,6 +2073,10 @@ int main(void) {
 		}
 
 #ifdef NETX
+		if (netbt_idle_ticks() == 1) {
+			z_proc_wait(1);
+			continue;
+		}
 		if (netx_idle_ticks()) {
 			uint32_t w = netx_idle_ticks() - 1;
 #else

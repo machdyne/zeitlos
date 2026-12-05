@@ -49,6 +49,9 @@
 #include "usbh_msc.h"
 #include "usbh_ecm.h"
 #include "usbh_cdc.h"
+#ifdef USBH_BT
+#include "usbh_bt.h"
+#endif
 
 // -- the console --
 //
@@ -84,7 +87,7 @@ int usb_putchar(int c) {
 
 // Each kind of device has at most one client: whoever asked about it
 // last (zusbproto.h, "Events"). pid + 1; 0 none.
-static uint32_t msc_client, net_client, cdc_client;
+static uint32_t msc_client, net_client, cdc_client, bt_client;
 
 static uint8_t notes;		// Z_USBH_NOTE_* since they were last sent
 
@@ -355,6 +358,37 @@ static void cdc_fill(bool tell) {
 	if (tell && was_empty && cdc_len) event(cdc_client, Z_USBEV_CDC);
 }
 
+#ifdef USBH_BT
+// -- the Bluetooth dongle (zusbbt.h) --
+//
+// Its packets come in by themselves: usbh_bt.c puts them in the ring
+// from inside a poll, and wakes bt when the ring stops being empty.
+// What is here is the other direction, bt's ring to the dongle.
+
+static const volatile z_usbbt_cli_t *bt_cli;
+static z_blob_t bt_hdr;
+
+static bool bt_open(void) { return bt_cli && z_usbh_bt_ready(); }
+
+static void bt_tx(void) {
+	z_usbbt_srv_t *sv = z_usbh_bt_srv();
+	while (bt_open() && sv->tx_tail != bt_cli->tx_head) {
+		uint32_t i = sv->tx_tail % Z_USBBT_TX_SLOTS;
+		uint32_t len = bt_cli->tx_len[i];
+		const uint8_t *p = (const uint8_t *)bt_cli->tx[i];
+		if (len <= Z_USBBT_TX_PKT) {
+			if (bt_cli->tx_type[i] == Z_USBBT_CMD) (void)z_usbh_bt_cmd(p, (int)len);
+			else if (bt_cli->tx_type[i] == Z_USBBT_ACL) (void)z_usbh_bt_acl(p, (int)len);
+		}
+		sv->tx_tail++;
+	}
+}
+
+static void bt_wake(void) {
+	if (z_usbh_bt_take_wake()) event(bt_client, Z_USBEV_BT);
+}
+#endif
+
 // -- commands (Z_USBOP_CMD: the kernel shell's lsusb and the rest) --
 
 static int32_t run_cmd(const char *line) {
@@ -554,6 +588,40 @@ static void serve(z_msg_t *m) {
 		if (r < 0) r = -Z_EIO;
 		break;
 
+#ifdef USBH_BT
+	case Z_USBOP_BT_INFO:
+		bt_client = m->from + 1;
+		memcpy(s->data, &z_usbh_bt_srv()->info, sizeof(z_usbbt_info_t));
+		h->len = sizeof(z_usbbt_info_t);
+		r = 0;
+		break;
+	case Z_USBOP_BT_OPEN: {
+		z_usbbt_srv_t *sv = z_usbh_bt_srv();
+		if (dlen < sizeof(z_usbbt_cli_t) || ((uintptr_t)data & 3u)) break;
+		bt_cli = (const volatile z_usbbt_cli_t *)data;
+		bt_client = m->from + 1;
+		// Both rings start empty, from wherever bt's indices are.
+		z_usbh_bt_attach(&bt_cli->evt_tail, &bt_cli->acl_tail);
+		sv->tx_tail = bt_cli->tx_head;
+		// The reply is the ring itself (zusbbt.h).
+		sv->result = 0;
+		sv->len = sizeof(*sv) - sizeof(z_usbrep_t);
+		bt_hdr.data = (uint8_t *)sv;
+		bt_hdr.len = sizeof(*sv);
+		hdr = &bt_hdr;
+		h = NULL;
+		r = 0;
+		break;
+	}
+	case Z_USBOP_BT_CLOSE:
+		if (bt_client == m->from + 1) {
+			bt_cli = NULL;
+			z_usbh_bt_attach(NULL, NULL);
+		}
+		r = 0;
+		break;
+#endif
+
 	case Z_USBOP_CMD:
 		if (!dlen || !memchr(data, 0, dlen)) break;
 		quiet_begin();
@@ -658,6 +726,22 @@ static void service(void) {
 		if (cdc_reading() && cdc_len < CDC_BUF) cdc_fill(true);
 		quiet_end();
 	}
+#ifdef USBH_BT
+	// No dongle (unplugged, or not yet back): what bt queued has
+	// nowhere to go, and must not reach the next dongle ahead of its
+	// Reset. Dropped; bt starts over at the new generation.
+	if (bt_cli && !z_usbh_bt_ready())
+		z_usbh_bt_srv()->tx_tail = bt_cli->tx_head;
+	if (bt_open()) {
+		z_usbh_bt_service();
+		if (bt_cli->tx_head != z_usbh_bt_srv()->tx_tail) {
+			quiet_begin();
+			bt_tx();
+			quiet_end();
+		}
+	}
+	bt_wake();
+#endif
 }
 
 // What the class drivers noted during a poll, to their clients.
@@ -676,6 +760,17 @@ static void send_notes(void) {
 	}
 	if (n & Z_USBH_NOTE_NET) { net_info(); event(net_client, Z_USBEV_NET); }
 	if (n & Z_USBH_NOTE_CDC) { cdc_len = 0; event(cdc_client, Z_USBEV_CDC); }
+#ifdef USBH_BT
+	if (n & Z_USBH_NOTE_BT) {
+		// A dongle and no bt yet: started, so a paired keyboard works
+		// with nothing typed (docs/bluetooth.md, "Starting by itself").
+		uint32_t pid;
+		if (!bt_client && z_usbh_bt_srv()->info.usable &&
+		    !z_pid_lookup("bt0", &pid) && z_exec_exists("bt"))
+			(void)z_proc_run("bt");
+		event(bt_client, Z_USBEV_BT);
+	}
+#endif
 }
 
 // Clients that died are forgotten: net's ring above all, which is
@@ -685,6 +780,13 @@ static void sweep(void) {
 	if (net_client && gone(net_client - 1)) { net_cli = NULL; net_client = 0; }
 	if (cdc_client && gone(cdc_client - 1)) { cdc_client = 0; cdc_len = 0; }
 	if (msc_client && gone(msc_client - 1)) msc_client = 0;
+#ifdef USBH_BT
+	if (bt_client && gone(bt_client - 1)) {
+		bt_client = 0;
+		bt_cli = NULL;
+		z_usbh_bt_attach(NULL, NULL);
+	}
+#endif
 }
 
 #ifndef USB_HOST_TEST
@@ -692,6 +794,33 @@ int main(void) {
 	char name[16];
 	uint32_t last_poll, last_sweep;
 	int32_t leds = -1;
+
+#if !defined(USBX) && !defined(Z_SMALL)
+	// usbx, this program with a Bluetooth dongle's transport, on the
+	// card (docs/bluetooth.md, "usbx"), runs instead of this when it is
+	// there -- before anything here touches the controller. It
+	// registers as usb0 once it has the controller; if it goes without
+	// (a card too old for this flash, no controller), this carries on.
+	{
+		uint32_t pid, x, ser;
+		if (z_exec_exists("usbx") && (x = z_proc_run("usbx")) != 0) {
+			ser = z_proc_serial(x);
+			for (int t = 0; t < 100 && z_proc_serial(x) == ser; t++) {
+				if (z_pid_lookup("usb0", &pid)) return 0;
+				z_proc_wait(Z_TICK_HZ / 10);
+			}
+		}
+	}
+#endif
+#ifdef USBX
+	{
+		uint32_t pid;
+		if (z_pid_lookup("usb0", &pid)) {
+			printf("usbx: usb is running already\n");
+			return 1;
+		}
+	}
+#endif
 
 	z_usbh_init();
 	if (!z_usbh_present()) {
@@ -733,7 +862,7 @@ int main(void) {
 		if (cdc_reading()) t = min_wait(t, 1);
 		if (msc_bring)
 			t = min_wait(t, (int32_t)(msc_due - now()) > 0 ? msc_due - now() : 1);
-		if (net_client || cdc_client || msc_client) t = min_wait(t, Z_TICK_HZ);
+		if (net_client || cdc_client || msc_client || bt_client) t = min_wait(t, Z_TICK_HZ);
 
 		// A request, or else an interrupt, a poke or the timeout.
 		// Z_USB_KICK needs nothing more than the wake: net_tx() below.

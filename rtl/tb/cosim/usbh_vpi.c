@@ -138,6 +138,36 @@ int z_usbh_msc_write(uint32_t lba, const uint8_t *src, uint32_t count);
 
 #include "usbh_cdc.h"
 
+/* -- a Bluetooth dongle (usbh_bt.c), tb_usb_bt_cosim.v; built with
+ * -DUSBH_BT --
+ *
+ * Both directions carry tb_usb_device.v's bt_pat, byte for byte: byte 0
+ * of a packet is its seed, the header's length field is the packet's,
+ * the rest is bt_pat(seed, position).
+ *
+ * BT_INFO    rc = present | usable << 1; first_bad = gen; bad = drops;
+ *            msc_arg 1: also reset the harness's own counts
+ * BT_CMD     arg = len | seed << 16: one z_usbh_bt_cmd() of a vendor
+ *            command (opcode seed | 0xfc00) of len bytes; rc its return
+ * BT_ACL     arg = len | seed << 16: one z_usbh_bt_acl(); rc its return
+ * BT_RX      z_usbh_bt_service(), then every packet in the ring taken:
+ *            rc = events | acl << 8 taken; bad = bytes or lengths
+ *            wrong; first_bad = the last seed seen. arg = most to take
+ *            (0: all)
+ * BT_ATTACH  arg 1: read the ring (the harness's tail); 0: no reader
+ * BT_WAKE    rc = z_usbh_bt_take_wake() */
+#define BT_OP_INFO    19
+#define BT_OP_CMD     20
+#define BT_OP_ACL     21
+#define BT_OP_RX      22
+#define BT_OP_ATTACH  23
+#define BT_OP_WAKE    24
+
+#ifdef USBH_BT
+#include "usbh_bt.h"
+static void bt_run(int op);
+#endif
+
 /* tb_usb_serial_cosim.v's ser_pat, byte for byte. */
 static uint8_t ser_pat(int pos)
 {
@@ -225,6 +255,12 @@ static void msc_run(void)
     msc_bad = 0;
     msc_first_bad = -1;
 
+#ifdef USBH_BT
+    if (msc_op >= BT_OP_INFO) {
+        bt_run(msc_op);
+        return;
+    }
+#endif
     if (msc_op >= SER_OP_INFO) {
         ser_run(msc_op);
         return;
@@ -401,6 +437,92 @@ static void ser_run(int op)
         break;
     }
 }
+
+#ifdef USBH_BT
+static uint8_t bt_pat(uint8_t seed, int pos)
+{
+    return (uint8_t)((seed * 31 + pos * 11 + (pos >> 8) * 5) & 0xff);
+}
+
+static volatile uint32_t bt_etail, bt_atail;
+
+static void bt_check(int type, const uint8_t *p, int n)
+{
+    int i, seed = p[0];
+    msc_first_bad = seed;
+    if (type == Z_USBBT_EVT) {
+        if (n < 2 || p[1] != n - 2) msc_bad++;
+        for (i = 2; i < n; i++) if (p[i] != bt_pat((uint8_t)seed, i)) msc_bad++;
+    } else {
+        if (n < 4 || p[1] != 0x20 || (p[2] | p[3] << 8) != n - 4) msc_bad++;
+        for (i = 4; i < n; i++) if (p[i] != bt_pat((uint8_t)seed, i)) msc_bad++;
+    }
+}
+
+static void bt_run(int op)
+{
+    static uint8_t buf[1100];
+    z_usbbt_srv_t *sv = z_usbh_bt_srv();
+    int i, len, seed, evts = 0, acls = 0, most;
+
+    switch (op) {
+    case BT_OP_INFO:
+        msc_rc = sv->info.present | sv->info.usable << 1;
+        msc_first_bad = (int)sv->info.gen;
+        msc_bad = (int)sv->info.drops;
+        break;
+    case BT_OP_CMD:
+        len = msc_arg & 0xffff;
+        seed = (msc_arg >> 16) & 0xff;
+        buf[0] = (uint8_t)seed;
+        buf[1] = 0xfc;
+        buf[2] = (uint8_t)(len - 3);
+        for (i = 3; i < len; i++) buf[i] = bt_pat((uint8_t)seed, i);
+        msc_rc = z_usbh_bt_cmd(buf, len);
+        break;
+    case BT_OP_ACL:
+        len = msc_arg & 0xffff;
+        seed = (msc_arg >> 16) & 0xff;
+        buf[0] = (uint8_t)seed;
+        buf[1] = 0x20;
+        buf[2] = (uint8_t)(len - 4);
+        buf[3] = (uint8_t)((len - 4) >> 8);
+        for (i = 4; i < len; i++) buf[i] = bt_pat((uint8_t)seed, i);
+        msc_rc = z_usbh_bt_acl(buf, len);
+        break;
+    case BT_OP_RX:
+        /* What bt does on a wake: every event, then every ACL packet,
+         * and usb_service() making room as they go. */
+        most = msc_arg ? msc_arg : 1000;
+        z_usbh_bt_service();
+        while (evts + acls < most &&
+               (sv->evt_head != bt_etail || sv->acl_head != bt_atail)) {
+            if (sv->evt_head != bt_etail) {
+                uint32_t k = bt_etail % Z_USBBT_EVT_SLOTS;
+                bt_check(Z_USBBT_EVT, sv->evt[k], sv->evt_len[k]);
+                bt_etail++;
+                evts++;
+            } else {
+                uint32_t k = bt_atail % Z_USBBT_ACL_SLOTS;
+                bt_check(Z_USBBT_ACL, sv->acl[k], sv->acl_len[k]);
+                bt_atail++;
+                acls++;
+            }
+            z_usbh_bt_service();
+        }
+        msc_rc = evts | acls << 8;
+        break;
+    case BT_OP_ATTACH:
+        if (msc_arg) z_usbh_bt_attach(&bt_etail, &bt_atail);
+        else z_usbh_bt_attach(NULL, NULL);
+        msc_rc = 0;
+        break;
+    case BT_OP_WAKE:
+        msc_rc = z_usbh_bt_take_wake();
+        break;
+    }
+}
+#endif
 
 /* -- the driver side of the handshake -- */
 

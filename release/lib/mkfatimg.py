@@ -127,7 +127,9 @@ APP_SET = {
     "jfont": "lang", "ask": "base",
     "update": "base", "backup": "base", "learn": "base", "checkup": "base",
     "share": "base",
+    "bt": "base",
     "netx": "base",
+    "usbx": "base",
     "netsettings": "base",
     "sheet": "work", "slide": "work", "print": "work",
     "convert": "work", "draw": "work", "view": "work", "pix": "work",
@@ -230,8 +232,11 @@ EMU_EXCLUDE = {
     "backup": "USB storage",
     # the USB-C socket as a device
     "share": "the USB device (USB_DEV)",
+    # a Bluetooth controller: a dongle on the USB host, or an ESP32
+    "bt": "a Bluetooth controller (a USB dongle, or an ESP32)",
     # the full net: flash net does what the emulator's network needs
     "netx": "more than the one network it has (flash net serves it)",
+    "usbx": "a USB host for a Bluetooth dongle (flash usb serves it)",
 }
 
 EXTRA_VARIANTS = [
@@ -330,7 +335,9 @@ SUPPLEMENTAL = [
     (zcard("Z_DIR_APPS", "settings"), "sw/apps/settings/settings.bin"),
     (zcard("Z_DIR_APPS", "checkup"), "sw/apps/checkup/checkup.bin"),
     (zcard("Z_DIR_APPS", "share"), "sw/apps/share/share.bin"),
+    (zcard("Z_DIR_APPS", "bt"), "sw/apps/bt/bt.bin"),
     (zcard("Z_DIR_APPS", "netx"), "sw/apps/netx/netx.bin"),
+    (zcard("Z_DIR_APPS", "usbx"), "sw/apps/usbx/usbx.bin"),
     (zcard("Z_DIR_APPS", "netsettings"), "sw/apps/netsettings/netsettings.bin"),
     (zcard("Z_DIR_APPS", "track"), "sw/apps/track/track.bin"),
     (zcard("Z_DIR_APPS", "view"), "sw/apps/view/view.bin"),

@@ -41,6 +41,7 @@ EXTRA = [
     ("sw/apps/update/tests", "run"),
     ("sw/apps/fs/tests", "run"),
     ("sw/apps/usb/tests", "default"),
+    ("sw/apps/bt/tests", "default"),     # bt: HCI, the host, LE, SMP crypto, against models
     ("sw/apps/zlink/tests", "all"),     # about 40 s: the link runs in real time
     ("tools/zv", "test"),               # ZV: the format, the decoder's views, the encoder
 ]

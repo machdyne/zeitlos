@@ -1685,6 +1685,24 @@ test_usb_serial:
 		rtl/usb/usb_port.v rtl/usb/usb_xact.v rtl/usb/usb_hid_compat.v
 	@cd output && vvp -M. -musbh_cosim tb_usb_serial_cosim
 
+# BLUETOOTH co-simulation: the real driver built with the Bluetooth
+# dongle's transport (usbh_bt.c, -DUSBH_BT), the real gateware -- its
+# RAW slots holding (HOLD, controller version 3) -- and a dongle model
+# (tb_usb_device.v, BT=1). HCI commands, events and ACL both ways, byte
+# for byte; a full ring holding the dongle back without loss; unplug.
+# See rtl/tb/tb_usb_bt_cosim.v and docs/bluetooth.md.
+test_usb_bt:
+	@mkdir -p output
+	cd output && iverilog-vpi --name=usbh_cosim_bt -DZ_USBH_COSIM -DUSBH_BT \
+		-I../sw/apps/usb ../rtl/tb/cosim/usbh_vpi.c \
+		../sw/apps/usb/usbh.c ../sw/apps/usb/usbh_hid.c \
+		../sw/apps/usb/usbh_msc.c ../sw/apps/usb/usbh_hub.c ../sw/apps/usb/usbh_cdc.c ../sw/apps/usb/usbh_cp210x.c \
+		../sw/apps/usb/usbh_ecm.c ../sw/apps/usb/usbh_bt.c
+	iverilog -g2005 -o output/tb_usb_bt_cosim rtl/tb/tb_usb_bt_cosim.v \
+		rtl/tb/tb_usb_device.v rtl/usb/usb_host.v rtl/usb/usb_sie.v \
+		rtl/usb/usb_port.v rtl/usb/usb_xact.v rtl/usb/usb_hid_compat.v
+	@cd output && vvp -M. -musbh_cosim_bt tb_usb_bt_cosim
+
 # HUB co-simulation: the real driver including the hub class driver
 # (usbh_hub.c) and mass storage, the real gateware, a four-port hub
 # model with a full-speed stick and a low-speed (PRE) mouse behind it.

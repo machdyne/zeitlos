@@ -16,6 +16,7 @@
 #include "selftest.h"
 #include "tftpd.h"
 #include "screend.h"
+#include "hcitun.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_system.h"
@@ -33,13 +34,14 @@ static const char *TAG = "nic";
  * RX_POLL (see znic.h). Only replies are written directly. */
 static void queue_hello(void)
 {
-	uint8_t body[8];
+	uint8_t body[9];
 	memset(body, 0, sizeof(body));
 	esp_read_mac(body, ESP_MAC_WIFI_STA);
 	body[0] |= 0x02;
 	body[6] = (uint8_t)esp_reset_reason();	/* flags: why we booted */
-	body[7] = 2;	/* fw ver: 2 = solicited protocol */
-	znic_ctl_push(ZNIC_HELLO, body, 8);
+	body[7] = 3;	/* fw ver: 2 = solicited protocol, 3 = and HCI */
+	body[8] = hcitun_caps();	/* Bluetooth: HCITUN_CAP_*, 0 none */
+	znic_ctl_push(ZNIC_HELLO, body, 9);
 }
 
 static void queue_link(int up, int rssi)
@@ -127,12 +129,15 @@ static void znic_task(void *arg)
 			/* heap/min: free now and the low-water mark since boot --
 			 * the C3 has ~120 KB less SRAM than the ESP32,
 			 * so this is the number to watch there (docs/kabellos.md) */
-			ESP_LOGI(TAG, "stat up=%lus polls=%lu fromZ=%lu toZ=%lu drop=%lu ctlq=%u ip=%d heap=%u min=%u",
+			uint32_t hi, ho, hd;
+			hcitun_stats(&hi, &ho, &hd);
+			ESP_LOGI(TAG, "stat up=%lus polls=%lu fromZ=%lu toZ=%lu drop=%lu ctlq=%u ip=%d heap=%u min=%u hci=%lu/%lu/%lu",
 				(unsigned long)(xTaskGetTickCount() / configTICK_RATE_HZ),
 				(unsigned long)polls, (unsigned long)fz, (unsigned long)tz,
 				(unsigned long)dz, znic_ctl_depth(), gateway_sta_got_ip(),
 				(unsigned)esp_get_free_heap_size(),
-				(unsigned)esp_get_minimum_free_heap_size());
+				(unsigned)esp_get_minimum_free_heap_size(),
+				(unsigned long)hi, (unsigned long)ho, (unsigned long)hd);
 		}
 		if (r <= 0)
 			continue;
@@ -227,6 +232,17 @@ static void znic_task(void *arg)
 			wifi_busy = 1;
 			gateway_wait_ready();
 			xTaskCreate(wifi_task, "wifi", 10240, NULL, 4, NULL);
+			break;
+		}
+		case ZNIC_HCI:
+			/* an H4 packet for the controller; no reply */
+			hcitun_to_controller(msg.payload, msg.len);
+			break;
+		case ZNIC_HCI_CTL: {
+			uint8_t r[2];
+			r[0] = hcitun_ctl(msg.len >= 1 ? msg.payload[0] : 1);
+			r[1] = hcitun_caps();
+			znic_send(ZNIC_HCI_STATE, r, 2);
 			break;
 		}
 		case ZNIC_NOP:

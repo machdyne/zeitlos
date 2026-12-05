@@ -1,0 +1,19 @@
+# ULX3S (ESP32). ESP-IDF reads this file after sdkconfig.defaults
+# whenever the target is esp32.
+
+# The ESP32 is dual mode: Classic (BR/EDR) for keyboards like the Rii
+# i8+, and LE. HCI reaches the firmware through VHCI (main/hcitun.c).
+CONFIG_BTDM_CTRL_MODE_BTDM=y
+CONFIG_BTDM_CTRL_HCI_MODE_VHCI=y
+
+# Room for the dual-mode controller (it overflowed IRAM by 12 KB and
+# DRAM by 15 KB with nothing else changed):
+# - the remote desktop's WebSocket messages go out in 8 KiB fragments,
+#   as on Kabellos, instead of one 40 KiB buffer (the browser cannot
+#   tell; Kconfig.projbuild, ZNIC_WS_CHUNK) -- about 32 KB of DRAM;
+# - FreeRTOS, heap and ring-buffer functions run from flash rather than
+#   IRAM. None of them runs with the flash cache off in this firmware.
+CONFIG_ZNIC_WS_CHUNK=8192
+CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y
+CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y
+CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y

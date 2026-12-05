@@ -25,6 +25,7 @@
 #include "zproc.h"
 #include "zusbc.h"
 #include "zusbnet.h"
+#include "zusbbt.h"
 #include "zusbcdc.h"
 #include "../usbh.h"
 #include "../usbh_msc.h"
@@ -104,8 +105,14 @@ z_rv z_msg_take_match(z_msg_t *msg, uint32_t subject, uint32_t tag) {
 	return z_msg_recv_match(msg, subject, tag, 0);
 }
 
+#define BT_PID 9
 static bool usb_up = true;
+static bool bt_on_card = true, bt_up;
+static int bt_started;
+uint32_t z_exec_exists(const char *name) { return !strcmp(name, "bt") && bt_on_card; }
+uint32_t z_proc_run(const char *name) { if (!strcmp(name, "bt")) bt_started++; return 77; }
 bool z_pid_lookup(const char *name, uint32_t *pid) {
+	if (!strcmp(name, "bt0") && bt_up) { *pid = BT_PID; return true; }
 	if (strcmp(name, Z_USB_SERVICE) || !usb_up) return false;
 	*pid = USB_PID;
 	return true;
@@ -244,6 +251,48 @@ int z_usbh_cdc_write(const uint8_t *buf, int len) {
 	memcpy(cdc_out + cdc_out_len, buf, (size_t)len);
 	cdc_out_len += len;
 	return len;
+}
+
+// A Bluetooth dongle: usbh_bt.c's interface, faked. Packets "arrive"
+// by being put in the rings here, as usbh_bt.c would from a poll.
+static z_usbbt_srv_t bt_srv;
+static const volatile uint32_t *bt_etail, *bt_atail;
+static int bt_bound = 1, bt_wake_flag, bt_services;
+static uint8_t bt_sent_type[16];
+static int bt_sent_len[16], bt_n_sent;
+static uint8_t bt_sent0[16];
+z_usbbt_srv_t *z_usbh_bt_srv(void) { return &bt_srv; }
+int z_usbh_bt_ready(void) { return bt_bound; }
+void z_usbh_bt_attach(const volatile uint32_t *e, const volatile uint32_t *a) {
+	bt_etail = e;
+	bt_atail = a;
+	if (e) bt_srv.evt_head = *e;
+	if (a) bt_srv.acl_head = *a;
+}
+int z_usbh_bt_take_wake(void) { int w = bt_wake_flag; bt_wake_flag = 0; return w; }
+void z_usbh_bt_service(void) { bt_services++; }
+static int bt_record(uint8_t type, const uint8_t *p, int len) {
+	if (!bt_bound || bt_n_sent >= 16) return -1;
+	bt_sent_type[bt_n_sent] = type;
+	bt_sent_len[bt_n_sent] = len;
+	bt_sent0[bt_n_sent++] = p[0];
+	return 0;
+}
+int z_usbh_bt_cmd(const uint8_t *p, int len) { return bt_record(Z_USBBT_CMD, p, len); }
+int z_usbh_bt_acl(const uint8_t *p, int len) { return bt_record(Z_USBBT_ACL, p, len); }
+static void bt_arrive_evt(int len, uint8_t b0) {
+	uint32_t h = bt_srv.evt_head, i = h % Z_USBBT_EVT_SLOTS;
+	if (bt_etail && h == *bt_etail) bt_wake_flag = 1;
+	bt_srv.evt_len[i] = (uint16_t)len;
+	bt_srv.evt[i][0] = b0;
+	bt_srv.evt_head = h + 1;
+}
+static void bt_arrive_acl(int len, uint8_t b0) {
+	uint32_t h = bt_srv.acl_head, i = h % Z_USBBT_ACL_SLOTS;
+	if (bt_atail && h == *bt_atail) bt_wake_flag = 1;
+	bt_srv.acl_len[i] = (uint16_t)len;
+	bt_srv.acl[i][0] = b0;
+	bt_srv.acl_head = h + 1;
 }
 
 // -- the tests --
@@ -547,8 +596,122 @@ static void test_slots(void) {
 	boxes[12].have_reply = false;
 }
 
+
+static void test_bt(void) {
+	static z_usbbt_cli_t cli;
+	const volatile z_usbbt_srv_t *srv;
+	z_usbbt_info_t in;
+
+	client = BT_PID;
+	bt_srv.info.present = 1;
+	bt_srv.info.usable = 1;
+	bt_srv.info.vid = 0x0a12;
+	bt_srv.info.gen = 5;
+
+	// A dongle bound and no bt: started, once per note, only if the
+	// card has it and bt0 is not there yet.
+	bt_started = 0;
+	usbh_notify(Z_USBH_NOTE_BT);
+	usb_test_service();
+	CHECK(bt_started == 1);
+	bt_up = true;
+	usbh_notify(Z_USBH_NOTE_BT);
+	usb_test_service();
+	CHECK(bt_started == 1);
+	bt_up = false;
+	bt_on_card = false;
+	usbh_notify(Z_USBH_NOTE_BT);
+	usb_test_service();
+	CHECK(bt_started == 1);
+	bt_on_card = true;
+	bt_srv.info.usable = 0;
+	usbh_notify(Z_USBH_NOTE_BT);
+	usb_test_service();
+	CHECK(bt_started == 1);
+	bt_srv.info.usable = 1;
+	bt_up = true;
+	CHECK(z_usbbt_info(&in) && in.present && in.usable && in.vid == 0x0a12 && in.gen == 5);
+
+	cli.evt_tail = 40;			// wherever bt's indices are
+	cli.acl_tail = 3;
+	cli.tx_head = 17;
+	srv = z_usbbt_open(&cli);
+	CHECK(srv == (const volatile z_usbbt_srv_t *)&bt_srv);
+	CHECK(bt_etail == &cli.evt_tail && bt_atail == &cli.acl_tail);
+	CHECK(srv->evt_head == 40 && srv->acl_head == 3 && srv->tx_tail == 17);
+	CHECK(z_usbbt_alive());
+
+	// Packets arrive: bt is woken once, when the ring stops being empty.
+	boxes[BT_PID].n_events = 0;
+	boxes[BT_PID].events = 0;
+	bt_arrive_evt(6, 0x0e);
+	bt_arrive_acl(9, 0x40);
+	usb_test_service();
+	CHECK(boxes[BT_PID].n_events == 1 && (boxes[BT_PID].events & Z_USBEV_BT));
+	CHECK(bt_services > 0);
+	usb_test_service();
+	CHECK(boxes[BT_PID].n_events == 1);	// nothing new: no second wake
+	cli.evt_tail = srv->evt_head;
+	cli.acl_tail = srv->acl_head;
+
+	// Sending: a command then ACL, in order, from bt's ring.
+	{
+		uint32_t h = cli.tx_head;
+		cli.tx_type[h % Z_USBBT_TX_SLOTS] = Z_USBBT_CMD;
+		cli.tx[h % Z_USBBT_TX_SLOTS][0] = 0x03;
+		cli.tx_len[h % Z_USBBT_TX_SLOTS] = 3;
+		cli.tx_type[(h + 1) % Z_USBBT_TX_SLOTS] = Z_USBBT_ACL;
+		cli.tx[(h + 1) % Z_USBBT_TX_SLOTS][0] = 0x41;
+		cli.tx_len[(h + 1) % Z_USBBT_TX_SLOTS] = 12;
+		cli.tx_head = h + 2;
+		usb_test_service();
+		CHECK(srv->tx_tail == cli.tx_head);
+		CHECK(bt_n_sent == 2);
+		CHECK(bt_sent_type[0] == Z_USBBT_CMD && bt_sent_len[0] == 3 && bt_sent0[0] == 0x03);
+		CHECK(bt_sent_type[1] == Z_USBBT_ACL && bt_sent_len[1] == 12 && bt_sent0[1] == 0x41);
+	}
+
+	// A packet too long for a slot is skipped, not sent.
+	{
+		uint32_t h = cli.tx_head;
+		cli.tx_type[h % Z_USBBT_TX_SLOTS] = Z_USBBT_ACL;
+		cli.tx_len[h % Z_USBBT_TX_SLOTS] = Z_USBBT_TX_PKT + 1;
+		cli.tx_head = h + 1;
+		usb_test_service();
+		CHECK(srv->tx_tail == cli.tx_head && bt_n_sent == 2);
+	}
+
+	// The dongle unplugged: nothing is sent, and what was queued is
+	// dropped, so the next dongle does not get it before its Reset.
+	bt_bound = 0;
+	{
+		uint32_t h = cli.tx_head;
+		cli.tx_type[h % Z_USBBT_TX_SLOTS] = Z_USBBT_CMD;
+		cli.tx_len[h % Z_USBBT_TX_SLOTS] = 3;
+		cli.tx_head = h + 1;
+		usb_test_service();
+		CHECK(srv->tx_tail == cli.tx_head && bt_n_sent == 2);
+	}
+	bt_bound = 1;
+	usb_test_service();
+	CHECK(bt_n_sent == 2);			// nothing left to send to the new one
+
+	// Closed: usb lets go of bt's ring.
+	z_usbbt_close();
+	CHECK(bt_etail == NULL && bt_atail == NULL);
+
+	// Opened again, then bt dies: the sweep lets go too.
+	srv = z_usbbt_open(&cli);
+	CHECK(srv != NULL && bt_etail == &cli.evt_tail);
+	alive[BT_PID] = false;
+	usb_test_sweep();
+	CHECK(bt_etail == NULL && bt_atail == NULL);
+	alive[BT_PID] = true;
+}
+
 int main(void) {
 	for (int i = 0; i < 64; i++) alive[i] = true;
+	test_bt();
 	test_msc();
 	test_net();
 	test_cdc();

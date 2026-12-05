@@ -81,6 +81,9 @@ UART is a byte stream, so frames are delimited:
 | `0x31` BURST | ESP32 -> Z | `{n}`: exactly n framed messages follow back to back; sent when the poll carried credit >= 2 and n things were queued |
 | `0x32` INPUT | ESP32 -> Z | `{usage, mods, pressed}`: one synthetic key event from a remote desktop viewer, injected into the HID ring |
 | `0x33` MOUSE | ESP32 -> Z | `{x_lo, x_hi, y_lo, y_hi, buttons}`: pointer position in framebuffer coordinates. `buttons[2:0]` = left/right/middle; bit 7 = the pointer left the viewer |
+| `0x35` HCI | both | one H4 HCI packet: a type byte (1 command, 2 ACL, 4 event), then the packet. ESP32 -> Z unsolicited, as INPUT; Z -> ESP32 unanswered. For `bt` ([bluetooth.md](bluetooth.md#the-esp32-as-a-controller)) |
+| `0x36` HCI_CTL | Z -> ESP32 | `{on}`: 1 starts the Bluetooth controller (once; later, just forwarding again), 0 stops forwarding |
+| `0x37` HCI_STATE | ESP32 -> Z | HCI_CTL's reply: `{status, caps}`, status 0 = running |
 | `0x34` VIEWERS | ESP32 -> Z | `{n}`: how many WebSocket clients `screend` holds. Sent whenever the number changes and once a second regardless, so net's idea of whether anybody is watching is right within a second of a lost message or a restart. Older firmware never sends it, and net then falls back to counting `screend`'s `viewer connected/gone` log lines |
 
 Every ESP32 -> Zeitlos frame is a reply (fw version 2): `RX_POLL` is
@@ -91,7 +94,12 @@ already in the FIFO before sending and matches replies in order, so a
 reply that arrives late (the ESP32's tcpip and wifi tasks can delay
 the link task by tens of ms) is simply the next thing read.
 
-`INPUT` and `MOUSE` are the two exceptions, and they are exceptions
+HELLO's fw version is 3 since the HCI frames; its ninth byte, `caps`,
+says what Bluetooth the ESP32 has (bit 0 Classic, bit 1 LE; 0 none).
+Older firmware sends eight bytes and version 2, and is never sent an
+HCI frame.
+
+`INPUT`, `MOUSE` and `HCI` are the exceptions, and they are exceptions
 because they are *input*: a keystroke that waited for the next poll
 would be a keystroke with visible latency. They go out unsolicited, and
 they can, for the same reason the burst machinery can -- the 8 KiB

@@ -16,6 +16,7 @@
 #ifndef ZUSBC_KERNEL
 #include "zusbnet.h"
 #include "zusbcdc.h"
+#include "zusbbt.h"
 #endif
 
 // Ticks to wait for a reply. Storage waits longest: a drive's start
@@ -268,6 +269,51 @@ int32_t z_usbcdc_write(const uint8_t *buf, uint32_t len) {
 		if ((uint32_t)r < n) break;
 	}
 	return (int32_t)done;
+}
+
+// -- the Bluetooth dongle (zusbbt.h) --
+
+static uint32_t bt_usb_pid;
+
+bool z_usbbt_info(z_usbbt_info_t *info) {
+	z_usbreq_t rq;
+	uint32_t got = 0;
+	req_init(&rq, Z_USBOP_BT_INFO);
+	memset(info, 0, sizeof(*info));
+	return call(&rq, NULL, 0, info, sizeof(*info), &got, ZUSB_TIMEOUT) == 0 &&
+		got == sizeof(*info);
+}
+
+const volatile z_usbbt_srv_t *z_usbbt_open(z_usbbt_cli_t *cli) {
+	z_usbreq_t rq;
+	const z_usbrep_t *rep;
+	req_init(&rq, Z_USBOP_BT_OPEN);
+	if (call_raw(&rq, cli, sizeof(*cli), ZUSB_TIMEOUT, &rep) != 0 || !rep ||
+		rep->len != sizeof(z_usbbt_srv_t) - sizeof(z_usbrep_t))
+		return NULL;
+	bt_usb_pid = usb_pid;
+	// Not borrowed: `usb`'s ring itself, there for as long as it runs.
+	return (const volatile z_usbbt_srv_t *)rep;
+}
+
+void z_usbbt_close(void) {
+	z_usbreq_t rq;
+	req_init(&rq, Z_USBOP_BT_CLOSE);
+	(void)call(&rq, NULL, 0, NULL, 0, NULL, ZUSB_TIMEOUT);
+	bt_usb_pid = 0;
+}
+
+void z_usbbt_kick(void) {
+	z_obj_t o;
+	o.type = Z_NONE;
+	o.val.uint32 = 0;
+	if (bt_usb_pid) z_msg_new_send(bt_usb_pid, Z_USB_KICK, 0, o);
+}
+
+bool z_usbbt_alive(void) {
+	uint32_t pid;
+	return bt_usb_pid && z_pid_lookup(Z_USB_SERVICE, &pid) &&
+		pid == bt_usb_pid;
 }
 
 #endif

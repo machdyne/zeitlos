@@ -74,6 +74,7 @@
 #include "../../common/zpaths.h"
 #include "../../common/zaccent.h"	// the desktop colour themes
 #include "../../common/zpointer.h"	// pointer speed
+#include "../../common/zbt.h"		// Bluetooth: bt0's requests (docs/bluetooth.md)
 
 // Fixed size, not resizable: a preferences panel has no content to
 // reveal.
@@ -94,7 +95,7 @@ static z_dialog_ctx_t dlg;
 
 // -- the categories --
 
-enum { P_DISPLAY, P_SOUND, P_MOUSE, P_KEYBOARD, P_LANG, P_TIME, P_SECURITY, P_TERMINAL, P_SYSTEM, P_COUNT };
+enum { P_DISPLAY, P_SOUND, P_MOUSE, P_KEYBOARD, P_BT, P_LANG, P_TIME, P_SECURITY, P_TERMINAL, P_SYSTEM, P_COUNT };
 
 #define SB_W        104		// the category list
 #define SB_ROW_H    24
@@ -128,6 +129,11 @@ static const page_t pages[P_COUNT] = {
 		"#..............#", "#.##.##.##.##..#", "#..............#", "#.##.##.##.##..#",
 		"#..............#", "#.##.######.##.#", "#..............#", "################",
 		"................", "................", "................", "................" } },
+	{ "Bluetooth", "bluetooth", "Keyboards and mice, through a USB dongle", {
+		"................", ".......##.......", ".......#.#......", ".......#..#.....",
+		"...#...#...#....", "....#..#..#.....", ".....#.#.#......", "......###.......",
+		"......###.......", ".....#.#.#......", "....#..#..#.....", "...#...#...#....",
+		".......#..#.....", ".......#.#......", ".......##.......", "................" } },
 	{ "Language", "language", "Saved; used from the next start", {
 		"................", ".....######.....", "...##..##..##...", "..#...#..#...#..",
 		".#....#..#....#.", ".##############.", "#.....#..#.....#", "#.....#..#.....#",
@@ -188,6 +194,11 @@ enum {
 	// Keyboard
 	W_EDIT_KBD,
 	W_TOGGLE_JA,
+	// Bluetooth (and its list of devices)
+	W_BT_SEARCH,
+	W_BT_PAIR,
+	W_BT_CONNECT,
+	W_BT_FORGET,
 	// Language (and its list)
 	W_SET_LANG,
 	// Date & time (and the list, which is not a widget)
@@ -206,7 +217,7 @@ enum {
 
 // Each page's first control; the next page's first ends it.
 static const int page_first[P_COUNT + 1] = {
-	0, W_TOGGLE_HDMI, W_SPEED_PREV, W_EDIT_KBD, W_SET_LANG, W_SET_TZ, W_PW_SET, W_EDIT_TERM, W_EDIT_START, W_COUNT,
+	0, W_TOGGLE_HDMI, W_SPEED_PREV, W_EDIT_KBD, W_BT_SEARCH, W_SET_LANG, W_SET_TZ, W_PW_SET, W_EDIT_TERM, W_EDIT_START, W_COUNT,
 };
 
 static z_widget_t widgets[W_COUNT];
@@ -327,12 +338,59 @@ static void read_auth(void);		// with read_values()
 
 static z_listbox_t tz_list;
 
+// -- Bluetooth (docs/bluetooth.md) --
+//
+// The page is a client of bt0, as `bt` typed in a shell is: requests
+// as lines (zbt.h), answers as text. Its picture of things comes from
+// `bt state`, asked every second or so while the page is shown, so it
+// follows keyboards connecting and going by themselves; a search, a
+// pairing and the buttons' actions are requests of their own, each
+// answered when done. A pairing's passkey comes before its answer, as a
+// line marked "more", and is shown large until the pairing ends.
+//
+// bt is a card app, started by usbx when a dongle is plugged in; if it
+// is on the card and not running, the page starts it.
+
+#define BT_ROWS_MAX 32
+#define BT_TAG_STATE  0x62740001u
+#define BT_TAG_SCAN   0x62740002u
+#define BT_TAG_PAIR   0x62740003u
+#define BT_TAG_ACT    0x62740004u
+
+typedef struct {
+	char	addr[18];
+	uint8_t	paired, le, link;		// link: 0 none, 1 connecting, 2 connected
+	int8_t	rssi;
+	char	kind[16];
+	char	name[33];
+} bt_row_t;
+
+static bt_row_t bt_rows[BT_ROWS_MAX];
+static int bt_nrows;
+static char bt_state[12] = "";		// bt state's: none, nousb, starting, ready, failed; ours: nobt, wait
+static char bt_ctl[96];				// the controller, as `bt state` says it
+static char bt_busy[10] = "idle";
+static char bt_passkey[64];			// while a pairing shows one
+static uint32_t bt_asked_at;
+static bool bt_state_out;			// a state request awaits its answer
+static bool bt_started;			// the page started bt itself
+static bool bt_scan_out, bt_pair_out;
+static z_listbox_t bt_list;
+
+static void bt_update_buttons(void);
+static void repaint(void);
+static void set_status(const char *s);
+
+// Milliseconds since boot, from the tick count.
+static uint32_t bt_ms(void) { return (uint32_t)((uint64_t)z_uptime_ticks() * 1000u / Z_TICK_HZ); }
+
 // The list on the page shown, or NULL: the zones, the languages, or
 // the desktop colours (where the board has them).
 static z_listbox_t *page_list(void) {
 	if (page == P_TIME) return &tz_list;
 	if (page == P_LANG) return &lang_list;
 	if (page == P_DISPLAY && can_theme) return &theme_list;
+	if (page == P_BT) return &bt_list;
 	return NULL;
 }
 
@@ -399,6 +457,253 @@ static int tz_row_for(const char *value) {
 }
 
 static void zone_selection_changed(void);
+
+static const char *bt_label(void *user, int row) {
+	static char b[80];
+	const bt_row_t *r = &bt_rows[row];
+	char st[24];
+	(void)user;
+	if (r->paired)
+		snprintf(st, sizeof st, "%s", r->link == 2 ? "connected" : r->link ? "connecting" : "paired");
+	else if (r->rssi != 127)
+		snprintf(st, sizeof st, "%d dBm", r->rssi);
+	else st[0] = 0;
+	snprintf(b, sizeof b, "%-22.22s %-2s %-14.14s %s", r->name[0] ? r->name : r->addr,
+		r->le ? "LE" : "", r->kind, st);
+	return b;
+}
+
+// A line to bt0. Each kind of request has its own buffer: the message
+// carries a pointer, and bt reads it when it gets to it.
+static bool bt_send(uint32_t tag, const char *line) {
+	static char buf[4][Z_BT_LINE_MAX];
+	static z_blob_t blob[4];
+	uint32_t pid;
+	int i = (int)(tag - BT_TAG_STATE) & 3;
+	z_obj_t o;
+	if (!z_pid_lookup(Z_BT_SERVICE, &pid)) return false;
+	snprintf(buf[i], sizeof buf[i], "%s", line);
+	blob[i].data = (uint8_t *)buf[i];
+	blob[i].len = (uint32_t)strlen(buf[i]);
+	o.type = Z_BLOB;
+	o.val.ptr = &blob[i];
+	return z_msg_new_send(pid, Z_BT_REQ, tag, o) == Z_OK;
+}
+
+// The selected row, or NULL.
+static const bt_row_t *bt_selected(void) {
+	int r = z_listbox_selected(&bt_list);
+	return r >= 0 && r < bt_nrows ? &bt_rows[r] : NULL;
+}
+
+// One field of a tab-separated line, into out; the rest after it.
+static const char *bt_field(const char *p, char *out, int n) {
+	int k = 0;
+	while (*p && *p != '\t' && *p != '\n') { if (k < n - 1) out[k++] = *p; p++; }
+	out[k] = 0;
+	return *p == '\t' ? p + 1 : p;
+}
+
+// `bt state`'s answer, into the page.
+static void bt_take_state(const char *t, uint32_t len) {
+	char line[200], f[48], sel[18] = "";
+	const bt_row_t *was = bt_selected();
+	uint32_t at = 0;
+	if (was) snprintf(sel, sizeof sel, "%s", was->addr);
+	bt_nrows = 0;
+	while (at < len) {
+		int k = 0;
+		while (at < len && t[at] != '\n') { if (k < (int)sizeof line - 1) line[k++] = t[at]; at++; }
+		line[k] = 0;
+		at++;
+		const char *p = bt_field(line, f, sizeof f);
+		if (!strcmp(f, "C")) {
+			char addr[18], ver[8], le[4], sc[4], name[48];
+			p = bt_field(p, bt_state, sizeof bt_state);
+			p = bt_field(p, addr, sizeof addr);
+			p = bt_field(p, ver, sizeof ver);
+			p = bt_field(p, le, sizeof le);
+			p = bt_field(p, sc, sizeof sc);
+			p = bt_field(p, name, sizeof name);
+			bt_field(p, bt_busy, sizeof bt_busy);
+			snprintf(bt_ctl, sizeof bt_ctl, "%.30s%sBluetooth %s%s", name, name[0] ? ", " : "",
+				ver, le[0] == '1' ? (sc[0] == '1' ? ", LE Secure Connections" : ", LE") : "");
+		} else if ((!strcmp(f, "B") || !strcmp(f, "S")) && bt_nrows < BT_ROWS_MAX) {
+			bt_row_t *r = &bt_rows[bt_nrows];
+			char v[12];
+			memset(r, 0, sizeof *r);
+			r->paired = f[0] == 'B';
+			r->rssi = 127;
+			p = bt_field(p, r->addr, sizeof r->addr);
+			p = bt_field(p, v, sizeof v); r->le = v[0] == '1';
+			if (r->paired) {
+				p = bt_field(p, r->kind, sizeof r->kind);
+				p = bt_field(p, v, sizeof v); r->link = (uint8_t)atoi(v);
+			} else {
+				p = bt_field(p, v, sizeof v);			// address type
+				p = bt_field(p, v, sizeof v); r->rssi = (int8_t)atoi(v);
+				p = bt_field(p, r->kind, sizeof r->kind);
+			}
+			bt_field(p, r->name, sizeof r->name);
+			bt_nrows++;
+		}
+	}
+	z_listbox_set_items(&bt_list, bt_nrows, bt_label, NULL);
+	for (int i = 0; i < bt_nrows; i++)
+		if (sel[0] && !strcmp(bt_rows[i].addr, sel)) z_listbox_select(&bt_list, i);
+	if (z_listbox_selected(&bt_list) < 0 && bt_nrows) z_listbox_select(&bt_list, 0);
+}
+
+// What the Dongle row says, when there is no controller to describe.
+static const char *bt_why_not(void) {
+	if (!strcmp(bt_state, "nobt")) return "needs bt and usbx on the card (the Base set)";
+	if (!strcmp(bt_state, "wait") || !bt_state[0]) return "asking bt...";
+	if (!strcmp(bt_state, "nousb")) return "the USB driver has no Bluetooth: usbx must be on the card";
+	if (!strcmp(bt_state, "none")) return "none: no USB dongle, and no ESP32 with Bluetooth";
+	if (!strcmp(bt_state, "starting")) return "starting...";
+	if (!strcmp(bt_state, "failed")) return "it does not answer -- unplug it and plug it in again";
+	return NULL;
+}
+
+static void bt_redraw(void) {
+	if (page != P_BT) return;
+	repaint();
+}
+
+// While the page is shown: bt running (started if it is on the card),
+// and its state asked again every second.
+static void bt_poll(void) {
+	uint32_t pid, t = bt_ms();
+	if (page != P_BT) return;
+	if (!z_pid_lookup(Z_BT_SERVICE, &pid)) {
+		if (!bt_started && z_exec_exists("bt")) {
+			bt_started = true;
+			z_proc_run("bt");
+			snprintf(bt_state, sizeof bt_state, "wait");
+		} else if (!bt_started) {
+			if (strcmp(bt_state, "nobt")) {
+				snprintf(bt_state, sizeof bt_state, "nobt");
+				bt_nrows = 0;
+				z_listbox_set_items(&bt_list, 0, bt_label, NULL);
+				bt_update_buttons();
+				bt_redraw();
+			}
+		}
+		bt_state_out = false;
+		return;
+	}
+	if (bt_state_out && t - bt_asked_at < 3000) return;
+	if (t - bt_asked_at < 1000 && bt_asked_at) return;
+	bt_asked_at = t;
+	bt_state_out = bt_send(BT_TAG_STATE, "state");
+}
+
+static void bt_ask_now(void) {
+	bt_asked_at = 0;
+	bt_state_out = false;
+	bt_poll();
+}
+
+static void bt_update_buttons(void) {
+	const bt_row_t *r = bt_selected();
+	bool ready = !strcmp(bt_state, "ready"), idle = !strcmp(bt_busy, "idle");
+	bool scanning = !strcmp(bt_busy, "scan"), pairing = !strcmp(bt_busy, "pair");
+	z_widget_t *w;
+
+	w = &widgets[W_BT_SEARCH];
+	w->label = scanning ? "Stop" : "Search";
+	w->enabled = ready && (idle || scanning);
+	w = &widgets[W_BT_PAIR];
+	w->label = pairing ? "Cancel" : "Pair";
+	w->enabled = ready && (pairing || (idle && r && !r->paired));
+	w = &widgets[W_BT_CONNECT];
+	w->label = r && r->paired && r->link ? "Disconnect" : "Connect";
+	w->enabled = ready && idle && r && r->paired;
+	w = &widgets[W_BT_FORGET];
+	w->enabled = ready && idle && r && r->paired;
+	for (int i = W_BT_SEARCH; i <= W_BT_FORGET; i++) widgets[i].dirty = true;
+}
+
+// Our request's answer (or a pairing's line before it).
+static void bt_reply(const z_msg_t *m) {
+	const z_bt_rep_t *r = (const z_bt_rep_t *)z_blob_data(&m->obj);
+	uint32_t n = z_blob_len(&m->obj);
+	const char *t;
+	char first[64];
+	int k;
+	if (!r || n < sizeof *r || r->len > n - sizeof *r) return;
+	t = (const char *)(r + 1);
+	for (k = 0; k < (int)r->len && k < (int)sizeof first - 1 && t[k] != '\n'; k++) first[k] = t[k];
+	first[k] = 0;
+	switch (m->tag) {
+	case BT_TAG_STATE:
+		bt_state_out = false;
+		bt_take_state(t, r->len);
+		break;
+	case BT_TAG_SCAN:
+		bt_scan_out = false;
+		set_status(r->result ? first : "search done");
+		bt_ask_now();
+		break;
+	case BT_TAG_PAIR:
+		if (r->flags & Z_BT_REP_MORE) {
+			if (!strncmp(first, "type ", 5)) {
+				snprintf(bt_passkey, sizeof bt_passkey, "%s", first);
+				bt_passkey[0] = 'T';
+			}
+			else set_status(first);
+		} else {
+			bt_pair_out = false;
+			bt_passkey[0] = 0;
+			set_status(first);
+			bt_ask_now();
+		}
+		break;
+	case BT_TAG_ACT:
+		set_status(first);
+		bt_ask_now();
+		break;
+	default:
+		return;
+	}
+	bt_update_buttons();
+	bt_redraw();
+}
+
+static void bt_action(int idx) {
+	const bt_row_t *r = bt_selected();
+	char line[48];
+	if (idx == W_BT_SEARCH) {
+		if (!strcmp(bt_busy, "scan")) { bt_send(BT_TAG_ACT, "cancel"); return; }
+		if (bt_send(BT_TAG_SCAN, "scan 5")) {
+			bt_scan_out = true;
+			snprintf(bt_busy, sizeof bt_busy, "scan");
+			set_status("searching -- put the keyboard or mouse in pairing mode");
+		}
+	} else if (idx == W_BT_PAIR) {
+		if (!strcmp(bt_busy, "pair")) { bt_send(BT_TAG_ACT, "cancel"); return; }
+		if (!r || r->paired) return;
+		snprintf(line, sizeof line, "pair %s", r->addr);
+		if (bt_send(BT_TAG_PAIR, line)) {
+			bt_pair_out = true;
+			snprintf(bt_busy, sizeof bt_busy, "pair");
+			set_status("pairing...");
+		}
+	} else if (idx == W_BT_CONNECT) {
+		if (!r || !r->paired) return;
+		snprintf(line, sizeof line, "%s %s", r->link ? "disconnect" : "connect", r->addr);
+		if (bt_send(r->link ? BT_TAG_ACT : BT_TAG_PAIR, line)) {
+			if (!r->link) { bt_pair_out = true; snprintf(bt_busy, sizeof bt_busy, "connect"); }
+			set_status(r->link ? "disconnecting" : "connecting...");
+		}
+	} else if (idx == W_BT_FORGET) {
+		if (!r || !r->paired) return;
+		snprintf(line, sizeof line, "forget %s", r->addr);
+		bt_send(BT_TAG_ACT, line);
+	}
+	bt_update_buttons();
+	bt_redraw();
+}
 
 // -- reading --
 
@@ -586,6 +891,20 @@ static void layout(void) {
 		place(W_SET_LANG, right_x(130), ys, 130, BTN_H);
 	}
 
+	{
+		// Bluetooth: the dongle, Search at its right, the devices, then
+		// what can be done with the one selected
+		int yl = y_page + 2 * LINE_H + 8;
+		int ys = y_status - BTN_H - 6;
+		int rows = (ys - 6 - yl - 2) / (z_font_5x8.h + 2);
+		if (rows < 3) rows = 3;
+		z_listbox_set_geom(&bt_list, PX, yl, pw, rows * (z_font_5x8.h + 2) + 2);
+		place(W_BT_SEARCH, right_x(56), y_page - 3, 56, EDIT_H);
+		place(W_BT_PAIR, PX, ys, 64, BTN_H);
+		place(W_BT_CONNECT, PX + 64 + GAP, ys, 84, BTN_H);
+		place(W_BT_FORGET, PX + 64 + 84 + 2 * GAP, ys, 64, BTN_H);
+	}
+
 	// Date & time: the zone and the clock, the list, then Set
 	int yl = y_page + 2 * LINE_H + 6;
 	int ys = y_status - BTN_H - 6;
@@ -614,6 +933,7 @@ static void layout(void) {
 	z_listbox_invalidate(&tz_list);
 	z_listbox_invalidate(&lang_list);
 	z_listbox_invalidate(&theme_list);
+	z_listbox_invalidate(&bt_list);
 
 }
 
@@ -827,6 +1147,16 @@ static void draw_page(void) {
 			"more come with the card's Languages set" : lang_live ?
 			"saved -- new windows use it now, all of it after a restart" :
 			"saved -- used from the next start");
+		break;
+	}
+
+	case P_BT: {
+		const char *why = bt_why_not();
+		draw_text(PX, y, "Dongle");
+		if (bt_passkey[0]) {
+			// The pairing's passkey: large, where it is looked for.
+			z_win_draw_text(&win, PX + 8, y + LINE_H - 1, bt_passkey, 1, &z_font_6x12);
+		} else draw_text(PX + 8, y + LINE_H, why ? why : bt_ctl);
 		break;
 	}
 
@@ -1518,6 +1848,7 @@ static void activate(int idx) {
 		focus_list(true);
 		return;
 	}
+	if (idx >= W_BT_SEARCH && idx <= W_BT_FORGET) { bt_action(idx); return; }
 	if (idx == W_PW_SET) { set_password(); return; }
 	if (idx == W_PW_REMOVE) { remove_password(); return; }
 	if (idx == W_LOCK_EDIT) { edit_lock(); return; }
@@ -1548,6 +1879,7 @@ static void focus_list(bool on) {
 	z_listbox_set_focus(&tz_list, list_focus && page == P_TIME);
 	z_listbox_set_focus(&lang_list, list_focus && page == P_LANG);
 	z_listbox_set_focus(&theme_list, list_focus && page == P_DISPLAY);
+	z_listbox_set_focus(&bt_list, list_focus && page == P_BT);
 	if (list_focus) z_widget_focus_set(ws, -1);
 	if (page_list()) {
 		z_widget_draw_all(ws, false);
@@ -1568,6 +1900,14 @@ static void list_event(int r) {
 		else lang_selection_changed();
 	} else if (page == P_DISPLAY) {
 		choose_theme(z_listbox_selected(&theme_list));
+	} else if (page == P_BT) {
+		// Enter or a double-click: pair a device found, connect a
+		// paired one.
+		int r_act = r;
+		const bt_row_t *rr = bt_selected();
+		bt_update_buttons();
+		if (r_act == Z_LIST_ACTIVATED && rr) bt_action(rr->paired ? W_BT_CONNECT : W_BT_PAIR);
+		z_widget_draw_all(ws, false);
 	}
 }
 
@@ -1590,6 +1930,7 @@ static void show_page(int p) {
 	z_widget_focus_set(ws, -1);
 	page = p;
 	ws = &psets[page];
+	if (page == P_BT) { bt_update_buttons(); bt_ask_now(); }
 	if (status_is_hint && page != P_TIME) { status[0] = 0; status_is_hint = false; }
 	else if (!status_is_hint) status[0] = 0;
 	repaint();
@@ -1602,7 +1943,7 @@ static void show_page(int p) {
 
 static int page_stops(int *out) {
 	int n = 0;
-	if (page == P_TIME || page == P_LANG) out[n++] = STOP_LIST;
+	if (page == P_TIME || page == P_LANG || page == P_BT) out[n++] = STOP_LIST;
 	for (int g = page_first[page]; g < page_first[page + 1]; g++)
 		if (widgets[g].enabled) out[n++] = g;
 	if (page == P_DISPLAY && page_list()) out[n++] = STOP_LIST;	// after the colours
@@ -1710,6 +2051,8 @@ static void handle_key(uint32_t keysym, uint8_t mods) {
 			"Ctrl+PgUp/Dn\tThe category before or after\n"
 			"Enter/Space\tPress the focused button\n"
 			"A-Z, 0-9\tDate & time: jump to a zone\n\n"
+			"Bluetooth: Search, choose a keyboard or mouse, Pair "
+			"(type the number shown on it, then Enter).\n\n"
 			"Display colours, desktop colour themes and the pointer "
 			"speed (< >) apply at once. Pick a time zone, then "
 			"Set time zone. System reloads the file after it was "
@@ -1902,6 +2245,15 @@ static void widgets_init(void) {
 	widgets[W_TOGGLE_JA].enabled = true;
 
 
+	widgets[W_BT_SEARCH].type = Z_WIDGET_BUTTON;
+	widgets[W_BT_SEARCH].label = "Search";
+	widgets[W_BT_PAIR].type = Z_WIDGET_BUTTON;
+	widgets[W_BT_PAIR].label = "Pair";
+	widgets[W_BT_CONNECT].type = Z_WIDGET_BUTTON;
+	widgets[W_BT_CONNECT].label = "Connect";
+	widgets[W_BT_FORGET].type = Z_WIDGET_BUTTON;
+	widgets[W_BT_FORGET].label = "Forget";
+
 	widgets[W_SET_LANG].type = Z_WIDGET_BUTTON;
 	widgets[W_SET_LANG].label = "Use this language";
 	widgets[W_SET_LANG].enabled = false;		// see lang_selection_changed()
@@ -1959,6 +2311,8 @@ static void startup(void) {
 	// by the caller, which the host test does itself).
 	z_listbox_init(&lang_list, &win);
 	z_listbox_init(&theme_list, &win);
+	z_listbox_init(&bt_list, &win);
+	z_listbox_set_items(&bt_list, 0, bt_label, NULL);
 	z_listbox_set_items(&theme_list, z_accent_theme_count + 1, theme_label, NULL);
 
 	icons_init();
@@ -2034,6 +2388,10 @@ int main(void) {
 						handle_mouse(msg.obj.val.uint32);
 					break;
 
+				case Z_BT_REPLY:
+					if (msg.obj.type == Z_BLOB) bt_reply(&msg);
+					break;
+
 				default:
 					on_dialog_msg(&msg, NULL);
 					break;
@@ -2042,9 +2400,10 @@ int main(void) {
 
 		}
 
-		// Nothing here polls anything, so block until something
-		// arrives rather than spinning.
-		z_proc_wait(0);
+		// Only the Bluetooth page polls (bt's state, every second);
+		// otherwise block until something arrives.
+		bt_poll();
+		z_proc_wait(page == P_BT ? Z_TICK_HZ / 4 : 0);
 
 	}
 

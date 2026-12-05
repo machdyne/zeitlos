@@ -25,6 +25,7 @@ on the right, as most systems lay out their preferences:
 | <) Sound     |                                   |
 |##Mouse#######| Applied at once, and saved        |
 | [] Keyboard  |                                   |
+| *  Bluetooth |                                   |
 | () Language  |                                   |
 | () Date&time | Pointer speed             [<][>]  |
 | [] Security  |   +3 faster: x1.68                |
@@ -42,6 +43,7 @@ on the right, as most systems lay out their preferences:
 | Mouse | Pointer speed `<` `>`, and its scale | `system.mouse.speed` | immediately, and saved; the kernel applies it at boot |
 | Keyboard | Keyboard layouts: Edit | `system.keyboard.layouts` | the next key pressed |
 | Keyboard | Japanese text: Turn on / off | `system.font.japanese` | at once -- `jfont` is started or stopped |
+| Bluetooth | Search; the devices; Pair (Cancel), Connect / Disconnect, Forget | none: the pairings are `bt`'s, in `/data/bt/bonds` | at once ([Bluetooth](#bluetooth)) |
 | Language | the list + Use this language | `system.language` | windows opened from then on, if the machine was in English; else the next start ([i18n.md](i18n.md)) |
 | Date & time | the list + Set time zone; the time now | `system.rtc.timezone` | clock, cal and `date`, within a second |
 | Security | Password: Set / Change, Remove | the flash key/value store, not the file | at once |
@@ -188,6 +190,41 @@ path: set, a wrong current password, two new passwords that differ,
 cancelling, a short password, the policy with good and bad minute
 counts and a wrong password, removal, and the read-only and old-kernel
 cases -- and renders the section.
+
+## Bluetooth
+
+A client of `bt` ([bluetooth.md](bluetooth.md)), as `bt` typed in a
+shell is. The page asks `bt state` every second while it is shown, so
+it follows keyboards connecting and going by themselves:
+
+```
+Dongle                                           [ Search ]
+  Qualcomm (CSR), CSR8510 A10, Bluetooth 4.0, LE
++------------------------------------------------------+
+| Rii i8+                   keyboard+mouse  connected  |
+| MX Keys Mini           LE keyboard        -52 dBm    |
+| Pixel 7                   phone           -70 dBm    |
++------------------------------------------------------+
+[ Pair ] [ Disconnect ] [ Forget ]
+```
+
+Paired devices first (connected, connecting, or paired), then what the
+last search found, with its signal. **Search** looks for five seconds
+of Classic and five of LE (**Stop** ends it early); put the keyboard
+or mouse in pairing mode first. **Pair** pairs the device selected;
+for a keyboard the line under Dongle turns into the passkey, large --
+*Type 482913 on the keyboard, then Enter* -- typed on the Bluetooth
+keyboard itself. **Cancel** gives the pairing up. Enter or a
+double-click on a row pairs a device found, or connects a paired one.
+
+Without a controller the page says so (*none: no USB dongle, and no
+ESP32 with Bluetooth*); without `usbx` on the card, that the USB driver
+has no Bluetooth; without `bt`, that both must be on the card. On the
+ULX3S and Kabellos the ESP32 is the controller when there is no dongle
+([bluetooth.md](bluetooth.md#the-esp32-as-a-controller)). If `bt` is on the card and not running, the page
+starts it.
+
+Nothing on this page is in `/sys/zeitlos.cfg`.
 
 ## Keyboard-only
 

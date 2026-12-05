@@ -26,6 +26,14 @@ What it does:
   page, and a WebSocket relay for the framebuffer stripes `net` sends
   it and the keyboard and mouse the browser sends back. See
   `docs/remote_desktop.md`.
+- Bluetooth: the ESP32's controller, controller only, for Zeitlos's
+  `bt` (`main/hcitun.c`): HCI packets cross the link as `ZNIC_HCI`
+  frames, and `bt` is the host. Started only when Zeitlos asks. ESP32:
+  Classic and LE; C3: LE only. See `docs/bluetooth.md`, "The ESP32 as a
+  controller". It made the ULX3S image larger than 1 MB, so the ULX3S
+  now uses the larger app partition as Kabellos does
+  (`sdkconfig.defaults`), and `sdkconfig.defaults.esp32` moves things
+  out of IRAM and DRAM to make room.
 - ULX3S only: the SD card pins shared with the FPGA (GPIO 2/4/12-15)
   are left as inputs. (Never on the C3, where GPIO12-17 are its flash.)
 - `ZTEST` CLI on the console -- UART0 (115200) on the ULX3S, USB on

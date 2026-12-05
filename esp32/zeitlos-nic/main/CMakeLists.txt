@@ -1,5 +1,5 @@
 idf_component_register(
-	SRCS "main.c" "znic.c" "gateway.c" "selftest.c" "tftpd.c" "screend.c"
+	SRCS "main.c" "znic.c" "gateway.c" "selftest.c" "tftpd.c" "screend.c" "hcitun.c"
 	INCLUDE_DIRS "."
 	EMBED_FILES "../web/index.html")
 

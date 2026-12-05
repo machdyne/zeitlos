@@ -38,6 +38,12 @@
 				   has now. Sent when n changes and once a
 				   second regardless (screend.c). */
 
+#define ZNIC_HCI       0x35	/* both ways: one H4 HCI packet (type byte --
+				   1 command, 2 ACL, 4 event -- then the packet).
+				   ESP32 -> Z unsolicited, as INPUT; Z -> ESP32
+				   unanswered. fw ver 3 (HELLO byte 8: caps) */
+#define ZNIC_HCI_CTL   0x36	/* Z -> ESP32: {on:u8} start the controller / stop forwarding */
+#define ZNIC_HCI_STATE 0x37	/* ESP32 -> Z: HCI_CTL's reply {status:u8, caps:u8} */
 #define ZNIC_STA_OK    0
 
 static inline uint16_t znic_crc16(const uint8_t *p, uint32_t n)

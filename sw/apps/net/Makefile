@@ -9,7 +9,7 @@ NETX ?= 0
 ifeq ($(NETX),1)
 APP = netx
 NET_SOCK_SLOTS ?= 4
-NETX_OBJ = netif.o netx.o nat.o dhcpd.o dnsfwd.o fw.o rmii_eth_b.o xlink_eth.o
+NETX_OBJ = netif.o netx.o nat.o dhcpd.o dnsfwd.o fw.o rmii_eth_b.o xlink_eth.o netbt.o
 else
 NETX_OBJ =
 endif
@@ -538,6 +538,9 @@ test:
 		-Wno-unused-const-variable -DNETX -I. -I../../common \
 		-o /tmp/test_netx_fw tests/test_netx_fw.c
 	/tmp/test_netx_fw
+	$(HOSTCC) --std=gnu99 -Wall -Wno-unused-function -Wno-int-to-pointer-cast -DNETX -I. \
+		-I../../common -o /tmp/test_netbt tests/test_netbt.c
+	/tmp/test_netbt
 	$(HOSTCC) --std=gnu99 -Wall -DNETX -I. -I../../common -o /tmp/test_netx_cfg \
 		tests/test_netx_cfg.c netcfg.c
 	/tmp/test_netx_cfg

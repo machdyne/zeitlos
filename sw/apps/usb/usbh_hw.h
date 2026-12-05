@@ -243,6 +243,15 @@ static inline void z_usbh_wb(uint32_t a, uint8_t v)
 #define Z_USBH_PB_CTGT(c)   (((uint32_t)(c) & 3) << 14)
 #define Z_USBH_PB_CHANGED   (1u << 16)
 #define Z_USBH_PB_STATUS(b) (((b) >> 17) & 7)
+// Version 3 of the controller (Z_USBH_CFG_VERSION >= 3), RAW slots:
+// HOLD keeps the slot from being polled while CHANGED is set, so a
+// packet software has not taken is never overwritten (a byte stream:
+// a Bluetooth dongle's HCI events and ACL data, usbh_bt.c); LEN is how
+// many bytes the last packet put in the buffer, 0 for a zero-length
+// one. docs/usb_host.md, "Auto-poll".
+#define Z_USBH_PB_HOLD      (1u << 20)
+#define Z_USBH_PB_LEN(b)    (((b) >> 21) & 0x7f)
+#define Z_USBH_VERSION_HOLD 3
 
 #define Z_USBH_MODE_OFF         0
 // Payload lands in the packet buffer and raises IRQ 9. For a hub's

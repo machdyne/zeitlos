@@ -26,6 +26,14 @@
 #define ZNIC_VIEWERS   0x34	/* ESP32 -> Z: {n:u8} WebSocket clients screend
 				   has now. Sent when n changes and once a
 				   second regardless (screend.c). */
+#define ZNIC_HCI       0x35	/* both ways: one H4 HCI packet (a type byte --
+				   1 command, 2 ACL, 4 event -- then the
+				   packet). ESP32 -> Z unsolicited, as INPUT is;
+				   Z -> ESP32 unanswered. fw ver 3. */
+#define ZNIC_HCI_CTL   0x36	/* Z -> ESP32: {on:u8}, start the controller
+				   (1) or stop forwarding (0) */
+#define ZNIC_HCI_STATE 0x37	/* ESP32 -> Z: the reply to HCI_CTL:
+				   {status:u8 (0 running), caps:u8} */
 #define ZNIC_STA_OK    0
 
 typedef struct {

@@ -959,10 +959,26 @@ module usb_host #(
     // device's interval is 8 to 10 frames, so a one-frame slip is
     // invisible. Round-robin would cost a counter to solve a problem
     // this design does not have.
+    //
+    // A slot whose HOLD bit (POLL_B bit 20) is set is not polled while
+    // its CHANGED bit (16) is: the buffer holds a packet software has
+    // not taken yet, and the next one would land on top of it. That is
+    // right for a mouse (the newest report wins) and wrong for a byte
+    // stream -- a Bluetooth dongle's HCI events and ACL data
+    // (docs/bluetooth.md). The device NAKs meanwhile and keeps its data,
+    // which is USB's own flow control. Software clears CHANGED when it
+    // has copied the packet, and the slot is polled again.
+    wire [3:0] poll_held = {
+        poll_b[3][20] & poll_b[3][16],
+        poll_b[2][20] & poll_b[2][16],
+        poll_b[1][20] & poll_b[1][16],
+        poll_b[0][20] & poll_b[0][16] };
+    wire [3:0] poll_avail = poll_pending & ~poll_held;
+
     wire [1:0] poll_next =
-        poll_pending[0] ? 2'd0 :
-        poll_pending[1] ? 2'd1 :
-        poll_pending[2] ? 2'd2 : 2'd3;
+        poll_avail[0] ? 2'd0 :
+        poll_avail[1] ? 2'd1 :
+        poll_avail[2] ? 2'd2 : 2'd3;
 
     wire [2:0] poll_mode = poll_b[poll_slot][13:11];
 
@@ -1099,7 +1115,7 @@ module usb_host #(
                     sched_nak <= xb_nak;
                     sched_start <= 1'b1;
 
-                end else if (ctrl[2] && (poll_pending != 4'd0) && !late_ls &&
+                end else if (ctrl[2] && (poll_avail != 4'd0) && !late_ls &&
                              !(pre_done && ctl_frame_en &&
                                poll_a[poll_next][13])) begin
                     if (poll_a[poll_next][13]) pre_done <= 1'b1;
@@ -1177,6 +1193,12 @@ module usb_host #(
                     // forever.
                     if (poll_mode == 3'd1) begin
                         poll_b[poll_slot][16] <= 1'b1;
+                        // LEN: how many bytes landed (0 for a
+                        // zero-length packet). A RAW slot's packets
+                        // are not all the endpoint's size, and a
+                        // stream's reader has to know where this one
+                        // ends.
+                        poll_b[poll_slot][27:21] <= x_act_len[6:0];
                         irqstat[3] <= 1'b1;
                     end else if (poll_mode != 3'd0) begin
                         hid_in_mode <= poll_mode[1:0];
@@ -1405,7 +1427,8 @@ module usb_host #(
                             dbg_eof, dbg_rx_bad, dbg_rx_ok };
                         A_CONFIG: wb_dat_o <= {
                             MAGIC, 4'd2, POLL_SLOTS[3:0],
-                            PORTS[3:0], 8'd2 };
+                            // version 3: POLL_B's HOLD bit and LEN
+                            PORTS[3:0], 8'd3 };
                         // Everything else in the block acks and reads
                         // zero. Not optional: an unacked address on
                         // this bus hangs picorv32_wb forever, so a

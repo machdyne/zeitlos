@@ -7,9 +7,9 @@ CC ?= cc
 COMMON = ../../../common
 CFLAGS = -std=gnu99 -Wall -O1 -g \
 	-fsanitize=alignment,address,undefined -fno-sanitize-recover=all \
-	-I$(COMMON) -DUSB_HOST_TEST -Wno-unused-result
+	-I$(COMMON) -DUSB_HOST_TEST -DUSBH_BT -Wno-unused-result
 
-test_usb: test_usb.c ../usb.c ../usbh.h $(COMMON)/zusbc.c $(COMMON)/zusbproto.h $(COMMON)/zusbnet.h $(COMMON)/zobj.c
+test_usb: test_usb.c ../usb.c ../usbh.h ../usbh_bt.h $(COMMON)/zusbc.c $(COMMON)/zusbproto.h $(COMMON)/zusbnet.h $(COMMON)/zusbbt.h $(COMMON)/zobj.c
 	$(CC) $(CFLAGS) -o $@ test_usb.c ../usb.c $(COMMON)/zusbc.c $(COMMON)/zobj.c
 	./test_usb
 

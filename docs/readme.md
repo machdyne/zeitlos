@@ -75,6 +75,7 @@ with [welcome](welcome.md); to program it, [kernel](kernel.md) and
 | [usb\_dev](usb_dev.md) | The USB-C socket as a USB device: console, network, and the SD card on the PC (`share`) |
 | [usb\_host](usb_host.md) | USB host controller |
 | [usb\_ethernet](usb_ethernet.md) | USB CDC-ECM ethernet |
+| [bluetooth](bluetooth.md) | Bluetooth keyboards and mice, Classic and LE, through a USB dongle or the ULX3S's / Kabellos's ESP32: pairing from the settings page or `bt pair`, reconnecting, Realtek dongle firmware, `bt trace` |
 | [netx](netx.md) | The full net, on the card: every interface at once, routing, a gateway, a firewall |
 | [netsettings](netsettings.md) | Network settings: netx's ports, gateway and firewall |
 | [xlink](xlink.md) | The network and the card on the carrier's USB (Sergei, Mozart) |

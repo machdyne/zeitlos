@@ -33,7 +33,27 @@ ifeq ($(USBH_DEBUG), 1)
 APP_CFLAGS += -DUSBH_DEBUG
 endif
 
+# A Bluetooth dongle's transport (usbh_bt.c, docs/bluetooth.md):
+# USBH_BT=1. It does not fit flash usb's budget (about 3.4KB compressed
+# more; the core region is full), so it is built into usbx, this
+# program on the card (sw/apps/usbx), which flash usb hands over to.
+# Never in the small build.
+USBH_BT ?= 0
+ifeq ($(USBH_BT), 1)
+ifneq ($(Z_SMALL), 1)
+APP_CFLAGS += -DUSBH_BT
+BT_OBJS = usbh_bt.o
+endif
+endif
+
+# usbx (sw/apps/usbx): APP is usbx, and it registers as usb0 itself.
+USBX ?= 0
+ifeq ($(USBX), 1)
+APP = usbx
+APP_CFLAGS += -DUSBX
+endif
+
 OBJS = zeitlos.o zobj.o usbh.o usbh_hid.o usbh_hub.o usbh_msc.o usbh_dig.o \
-	usbh_cdc.o usbh_cp210x.o usbh_ecm.o usb.o
+	usbh_cdc.o usbh_cp210x.o usbh_ecm.o $(BT_OBJS) usb.o
 
 include ../../common/app.mk

@@ -757,7 +757,11 @@ drifted from the code.
 
 Two users share 0x000, which is safe for a reason worth stating: mass
 storage and USB ethernet both run in the `usb` process, one request at
-a time, so neither can start while the other has data half-copied.
+a time, so neither can start while the other has data half-copied. A
+Bluetooth dongle's commands and ACL out are a third, for the same
+reason ([bluetooth.md](bluetooth.md)); its two receive slots land in
+an enumeration scratch area (`0x400` or `0x600`) it keeps while bound,
+so while one is plugged in, devices enumerate one at a time.
 (Until Phase 3 they ran with the scheduler held, for the same reason.)
 See [usb_ethernet.md](usb_ethernet.md).
 
@@ -812,6 +816,8 @@ interrupt-IN transfer every `interval` frames forever.
 | 15:14 | `ctgt` — compat block 0 or 1 |
 | 16 | `changed` (W1C) |
 | 19:17 | `last_status` |
+| 20 | `hold` -- RAW slots: not polled while `changed` is set (version 3) |
+| 27:21 | `len` -- RAW slots: bytes the last packet put in the buffer, 0 for a zero-length one; hardware's (version 3) |
 
 Modes:
 
@@ -844,6 +850,39 @@ Gamepads get `RAW` and are decoded in software. That is a strict
 improvement: `usb_hid_host` guesses among several pad layouts by
 heuristic, and a software driver can parse the actual report
 descriptor and write the result into `reg_usbN_pad`.
+
+### HOLD and LEN: a slot that carries a stream (version 3)
+
+A RAW slot fetches the endpoint's next packet whenever its interval
+comes round, `changed` set or not, and the new packet lands on top of
+the last. That is right for everything RAW was made for -- a hub's
+port-change bitmap, a digitizer's report: the newest is the one that
+matters. It is wrong for a **stream**, where every packet is a piece
+of something longer and none may be lost: a Bluetooth dongle's HCI
+events (16-byte pieces) and ACL data (64-byte pieces), see
+[bluetooth.md](bluetooth.md).
+
+**`hold`** (POLL_B bit 20) makes a RAW slot wait: while `changed` is
+set it is not scheduled at all, so the device is not asked, NAKs
+nothing, keeps its data, and the packet in the buffer stays as it is
+until software has copied it and cleared `changed`. That is USB's own
+flow control, and nothing is lost however late software comes.
+`rtl/usb/usb_host.v`: `poll_held`, and the scheduler picks from
+`poll_avail = poll_pending & ~poll_held`.
+
+**`len`** (bits 27:21) is how many bytes the packet was: a stream's
+packets are not all the endpoint's size, and the last piece of an
+event is shorter. Written by the hardware on every RAW completion with
+data (OK or short), with `changed`. A write to POLL_B writes it too,
+so software clears `changed` by writing back what it read, less that
+bit.
+
+The controller says it has both with **version 3** in CONFIG (bits
+7:0); `Z_USBH_VERSION_HOLD` in `usbh_hw.h`. Older software never sets
+`hold`, so every existing slot behaves exactly as before. Cost: 5 LUT4
+on the controller alone (yosys 0.33, `synth_ecp5 -abc9`: 2,749 ->
+2,754), no flip-flops. `make test_usb` case 11 checks it, and fails
+without it (three checks).
 
 ### Hot unplug
 
@@ -4069,7 +4108,7 @@ The first two are gateware defects that would have reached a board.
 
 Six targets, and each exists because something got through the others:
 
-    make test_usb           # 77 gateware checks against a device model
+    make test_usb           # 99 gateware checks against a device model
     make test_usb_cosim     # 19 checks, real driver against real RTL
     make test_usb_hub       # 35 checks, real driver incl. usbh_hub.c,
                             #   hub model, FS stick and LS mouse behind it
@@ -4083,6 +4122,10 @@ Six targets, and each exists because something got through the others:
     make test_usb_serial    # 72 checks, real driver incl. usbh_cdc.c and
                             #   usbh_cp210x.c, CP2102 and CDC-ACM models,
                             #   both directions byte for byte
+    make test_usb_bt        # real driver built with usbh_bt.c (USBH_BT),
+                            #   Bluetooth dongle model: HCI commands,
+                            #   events and ACL both ways, held slots,
+                            #   a full ring without loss (bluetooth.md)
     make test_usb_margin    # receive tolerance to device clock error
     make usb_fmax BOARD=x   # whole-SoC Fmax, place-and-route, ONE seed
     make usb_fmax_sweep BOARD=x [SEEDS="1 2 3 4 5"]
@@ -4263,6 +4306,6 @@ nearly is -- with none of the above applying.
 | Transaction translators | Meaningless for a full-speed host — see [Ports and hubs](#ports-hubs-and-topology) |
 | Hub depth beyond 3 | Spec allows 5; nothing real needs it and the tables cost RAM |
 | USB OTG / device mode | `rtl/ext/usb_cdc` on the USB-C socket already covers device mode |
-| Isochronous transfers | Audio and video over USB. No use case here, and the bandwidth reservation logic is substantial |
+| Isochronous transfers | Audio and video over USB. No use case here, and the bandwidth reservation logic is substantial. Bluetooth keyboards, mice and pads do not need them: only a dongle's voice (SCO) interface does ([bluetooth.md](bluetooth.md)) |
 | Runtime suspend/resume | Power saving on a board with no VBUS control saves nothing measurable |
 | Bus-mastering DMA | Revisit in Phase 7 with measurements. See [the packet buffer](#the-packet-buffer) |

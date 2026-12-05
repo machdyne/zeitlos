@@ -19,6 +19,6 @@
  * `make abi` and commit the result with the change.
  */
 
-#define Z_ABI_ID "1203765a65396f76"
+#define Z_ABI_ID "3ea1c5037dadddb1"
 
 #endif

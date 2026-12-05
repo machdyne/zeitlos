@@ -12,8 +12,9 @@
  * docs/usb_driver.md.
  *
  * The clients: `fs` for mass storage (its /usb volume), `net` for the
- * ethernet adapter, `serial` for a USB serial device, and the kernel
- * shell for `lsusb` and the debug commands. All through one small
+ * ethernet adapter, `serial` for a USB serial device, `bt` for a
+ * Bluetooth dongle (zusbbt.h), and the kernel shell for `lsusb` and the
+ * debug commands. All through one small
  * client, sw/common/zusbc.c.
  *
  * -- A request --
@@ -46,12 +47,13 @@
  * "look": the client asks. A client that reads its mail with
  * z_msg_read() should ignore what it does not know, and these are such.
  * The client of a kind is whoever last asked about it: MSC_INFO,
- * NET_OPEN, CDC_INFO or CDC_READ.
+ * NET_OPEN, CDC_INFO or CDC_READ, BT_INFO or BT_OPEN.
  *
  *   subject  Z_USB_KICK, obj none
  *
  * Sent by `net` to `usb` when it puts a frame into an empty send ring
- * (zusbnet.h). No reply.
+ * (zusbnet.h), and by `bt` when it puts a packet into its empty send
+ * ring (zusbbt.h). No reply.
  */
 
 #include <stdint.h>
@@ -71,6 +73,7 @@ Z_SUBJECTS_IN(Z_SUBJ_USB, Z_USB_KICK);
 #define Z_USBEV_MSC		1	// a drive came or went
 #define Z_USBEV_NET		2	// the adapter came or went, or frames wait
 #define Z_USBEV_CDC		4	// the serial device came or went, or bytes wait
+#define Z_USBEV_BT		8	// the Bluetooth dongle came or went, or packets wait
 
 // Operations (z_usbreq_t.op).
 #define Z_USBOP_MSC_INFO	1	//                         -> 0, a z_usb_msc_info_t
@@ -84,6 +87,9 @@ Z_SUBJECTS_IN(Z_SUBJ_USB, Z_USB_KICK);
 #define Z_USBOP_CDC_READ	9	// len                     -> bytes (0 none), the bytes
 #define Z_USBOP_CDC_WRITE	10	// data                    -> bytes written
 #define Z_USBOP_CMD			11	// data: a command line    -> 0; prints on the console
+#define Z_USBOP_BT_INFO		12	//                         -> 0, a z_usbbt_info_t
+#define Z_USBOP_BT_OPEN		13	// data: the ring          -> zusbbt.h
+#define Z_USBOP_BT_CLOSE	14	//                         -> 0
 
 // Sectors per MSC_READ / MSC_WRITE. A sector is one SCSI command on
 // the wire anyway (usbh_msc.c), so a bigger request would save only

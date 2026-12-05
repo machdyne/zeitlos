@@ -812,7 +812,9 @@ that dies forgotten. Not yet on hardware.
   takes the node off the air. Read-only display of it is in scope;
   writing it is not, until someone needs it.
 - **Firmware update of the node.** Same reason.
-- **BLE.** There is no Bluetooth on Zeitlos.
+- **BLE.** Zeitlos has no Bluetooth for this: a USB dongle is coming
+  for keyboards and mice ([bluetooth.md](bluetooth.md)), and a
+  Meshtastic node's BLE service would be a later use of it.
 - **FTDI, CH340, PL2303.** Each is its own vendor protocol
   (`docs/usb_host.md`, "CDC"). The CP210x work makes adding one a
   matter of a probe and a setup sequence, but none is needed here.

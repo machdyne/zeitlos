@@ -37,6 +37,13 @@ This guide covers the whole stack, kernel up to app:
   no interrupt behind it -- a keystroke or a pointer position handed
   to the machine by another process rather than by a HID controller.
 
+Bluetooth keyboards and mice arrive the same way as those handed over
+by another process: keys through `hid_inject()` (marked injected, as
+`automate`'s are: wm and the on-screen keyboard treat them as a
+keyboard's, `automate`'s idle check does not count them), the pointer
+through the virtual mouse. `bt` keeps Caps, Num and Scroll Lock for
+its keyboards itself ([bluetooth.md](bluetooth.md#keys-and-the-pointer)).
+
 Mouse input (`reg_usbN_cursor`, click hit-testing, dragging) is
 covered here only where it interacts with the dual-port story --
 `docs/window_manager.md` has the rest (focus, z-order, drag mechanics).

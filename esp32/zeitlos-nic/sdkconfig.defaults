@@ -11,4 +11,12 @@ CONFIG_LWIP_TCPIP_CORE_LOCKING=y
 CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=8192
 
 CONFIG_HTTPD_WS_SUPPORT=y
+
+# Bluetooth: the controller only, for Zeitlos's bt over the ZNIC link
+# (main/hcitun.c; docs/bluetooth.md, "The ESP32 as a controller"). No
+# host stack here: bt on Zeitlos is the host. The image no longer fits
+# the default 1 MB app partition, so the larger layout, as Kabellos has.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_CONTROLLER_ONLY=y
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 CONFIG_FREERTOS_HZ=1000

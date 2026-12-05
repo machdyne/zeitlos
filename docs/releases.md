@@ -640,6 +640,10 @@ is built, so a missing IDF costs seconds rather than an hour of
 place-and-route. `--no-nic-firmware` builds the release without it and
 says which targets that leaves without their firmware.
 
+The firmware includes the ESP32's **Bluetooth controller** (for `bt`,
+[bluetooth.md](bluetooth.md#the-esp32-as-a-controller)); it is started
+only when someone uses Bluetooth.
+
 It is always a **clean** build, from the tree's defaults.
 `esp32/zeitlos-nic/build-kabellos/sdkconfig` is where `idf.py
 menuconfig` leaves a developer's local changes -- a raised TX power, say

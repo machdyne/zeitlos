@@ -187,6 +187,17 @@ and the kernel (`-DZUSBC_KERNEL`, `zusb_cmd()` only) link.
   flash in the archive, or nothing at all as a card copy, instead of
   kernel space.
 
+- **Bluetooth** (`usbx`, the card build: `make USBH_BT=1`, [bluetooth.md](bluetooth.md)):
+  `BT_INFO`, `BT_OPEN` and `BT_CLOSE`, for `bt`. `BT_OPEN` sets up
+  rings as `NET_OPEN` does ([zusbbt.h](../sw/common/zusbbt.h)): events
+  and ACL from the dongle in one ring each, commands and ACL to it in
+  `bt`'s. `Z_USBEV_BT` wakes `bt`, `Z_USB_KICK` wakes `usb`. A `usb`
+  built without it answers these with `-Z_EINVAL`, which `bt` reports
+  as "the usb driver has no Bluetooth". `usbx` also starts `bt` when a
+  dongle appears and `bt` is not running. `usb` in flash hands over to
+  `/apps/usbx` at boot when the card has it, as `net` does to `netx`
+  (not in `Z_SMALL` builds).
+
 ### Ethernet: rings, not messages
 
 A message per frame would be a round trip per frame, about a

@@ -31,6 +31,9 @@
 #include "screen.h"
 #include "netcfg.h"
 #include "../../common/zfsapp.h"	/* fs_write_file() -- /data/net/net.ip on the card */
+#ifdef NETX
+#include "netbt.h"			/* the ESP32's Bluetooth controller, for bt */
+#endif
 
 #define UART1_LSR_DR    0x01
 #define UART1_LSR_THRE  0x20
@@ -556,6 +559,10 @@ static void znic_dispatch(void)
 		 * 5 int wdt, 6 task wdt, 7 wdt, 9 brownout */
 		peer_rst = (rx_msg_len >= 7) ? rx_msg[6] : 0;
 		peer_fw = (rx_msg_len >= 8) ? rx_msg[7] : 0;
+#ifdef NETX
+		/* fw 3: byte 8 says what Bluetooth the ESP32 has */
+		netbt_hello(peer_fw, rx_msg_len >= 9 ? rx_msg[8] : 0);
+#endif
 		if (!hello_ok) {
 			hello_ok = 1;
 			first_hello_tick = z_uptime_ticks();
@@ -708,6 +715,14 @@ static void znic_dispatch(void)
 		/* container marker: the frames it announces follow in the
 		 * stream and are read by whoever is draining it */
 		break;
+#ifdef NETX
+	case ZNIC_HCI:		/* unsolicited, from the Bluetooth controller */
+		netbt_from_esp(rx_msg, rx_msg_len);
+		break;
+	case ZNIC_HCI_STATE:
+		netbt_state(rx_msg, rx_msg_len);
+		break;
+#endif
 	case ZNIC_DATA_ACK:
 		if (tx_outstanding)
 			tx_outstanding--;
@@ -1010,6 +1025,27 @@ bool esp32link_send(const uint8_t *buf, uint16_t len)
 	tx_outstanding++;
 	return true;
 }
+
+#ifdef NETX
+/* For netbt.c: frames to the Bluetooth controller. Neither is
+ * answered in the stream (HCI_CTL's HCI_STATE comes when it comes and
+ * goes through the dispatch), so nothing here waits. */
+void esp32link_hci_send(const uint8_t *h4, uint16_t n)
+{
+	if (!hello_ok || n > ZNIC_MAX_PAYLOAD)
+		return;
+	znic_drain();
+	znic_tx_raw(ZNIC_HCI, h4, n);
+}
+
+void esp32link_hci_ctl(uint8_t on)
+{
+	if (!hello_ok)
+		return;
+	znic_drain();
+	znic_tx_raw(ZNIC_HCI_CTL, &on, 1);
+}
+#endif
 
 void esp32link_debug_dump(void)
 {

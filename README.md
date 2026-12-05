@@ -40,7 +40,7 @@ Because the hardware is an FPGA, the system can be easily customized and optimiz
 | Network | Ethernet (SPI/USB), Ethernet MAC (for RMII PHY) or [ESP32](docs/esp32link.md) (ULX3S on-board, or the [Kabellos](docs/kabellos.md) WiFi PMOD) |
 | Entropy | Ring-oscillator [TRNG](docs/trng.md) |
 | Crypto | Optional [Montgomery multiplier](docs/montmul.md) with register file (ECDSA for TLS, X25519/Ed25519 for SSH and zfed), [SHA-256](docs/sha256_hw.md) and [Keccak](docs/keccak_hw.md) (ML-KEM) blocks |
-| USB Host | [Dual-port USB host controller](docs/usb_host.md) (HID, MSC, CDC-ACM, [CDC-ECM](docs/usb_ethernet.md), hubs) |
+| USB Host | [Dual-port USB host controller](docs/usb_host.md) (HID, MSC, CDC-ACM, [CDC-ECM](docs/usb_ethernet.md), hubs; [Bluetooth dongles](docs/bluetooth.md)) |
 | USB Device | [USB CDC](docs/usb_cdc.md) serial console |
 | HID | USB keyboard ([22 layouts](docs/keyboard_layouts.md)) + optional USB mouse/[gamepad](docs/gamepad.md) |
 | I/O | Optional [GPIO](docs/gpio.md) on PMOD ports with bit-banged [I2C](docs/i2c.md) and [SPI](docs/spi.md), [stream engines](docs/gpio.md#stream-engines) that put zlink, SPI, UART or raw bits on any GPIO pin, an optional [I2C slave](docs/gpio.md#i2c-slave) that answers a real master from emulated chips, hardware SPI, 16550 UART, optional second [UART](docs/uart1.md) |
@@ -61,6 +61,7 @@ Build the hardware map from RTL with `make hwmap` (see [docs/hwmap.md](docs/hwma
  - International text: UTF-8 throughout, [22 keyboard layouts](docs/keyboard_layouts.md) (US, UK, German, French, Spanish, Italian, Portuguese, Nordic, Swiss, Belgian, Japanese and more) with dead keys and AltGr, switched with Super+Space; accented letters and the euro sign drawn by the hardware fonts ([ISO 8859-15](docs/text_encoding.md)); Japanese drawn from a public-domain 12x12 font and typed with a romaji [input method](docs/keyboard_layouts.md#japanese-input)
  - [Speech](docs/tts.md) for blind and headless use, and system-wide [captions](docs/captions.md)
  - [Touch](docs/touch.md): USB touch screens and pen tablets; a finger read as tap, drag and hold, wm's controls a finger's size, and the on-screen keyboard opening by itself when there is no keyboard
+ - [Bluetooth](docs/bluetooth.md) keyboards and mice, Classic and LE, through a USB dongle or the ESP32: paired from settings, back by themselves after a reboot; a host written from the Bluetooth specifications
  - Image decoding and [vector rendering](docs/svg.md) shared by every app (`sw/common`), and a [page rasterizer](docs/zcanvas.md) with [public-domain fonts](docs/fonts.md) (Hershey stroke fonts, misc-fixed) for drawing at any scale, on screen or for print
  - [Printing](docs/print.md) without drivers: to IPP Everywhere printers (as PDF or PWG raster) and PostScript lasers, or to PDF files, from any app through [one page description](docs/zpaper.md)
  - IP/ARP/ICMP/UDP/DHCP/NTP/DNS/TFTP/TCP/telnet/ssh [networking](docs/networking.md), and [servers](docs/netserve.md): SSH (password or keys), sftp and scp, telnet, and a static web server
@@ -141,7 +142,8 @@ board boots to a desktop with no sdcard ([core apps in flash](#core-apps-in-flas
 | [checkup](docs/checkup.md) | Tests this machine -- memory, the flash store, the TRNG, the clock, the card, the RAM disk, the network, crashes -- and saves the report where you choose |
 | [clock](docs/clock_app.md) | Analog and digital clock |
 | [cal](docs/cal_app.md) | Month calendar |
-| [settings](docs/settings_app.md) | System settings -- display colour, desktop colour themes, time zone, password; editor for [`/sys/zeitlos.cfg`](docs/config.md) |
+| [settings](docs/settings_app.md) | System settings -- display colour, desktop colour themes, time zone, password, Bluetooth; editor for [`/sys/zeitlos.cfg`](docs/config.md) |
+| [bt](docs/bluetooth.md) | Bluetooth keyboards and mice, Classic and LE: pairing, reconnecting, the HID host; with a USB dongle (through `usbx`, the USB driver with the dongle transport) or the ESP32 (through `netx`) |
 | [automate](docs/automate.md) | Plays scripted, narrated, captioned [demos](docs/demo.md) -- short, long and in-store |
 | [ask](docs/ask_app.md) | Local dataset search |
 | [play](docs/play_app.md) | WAV/AU/RAW audio file player |

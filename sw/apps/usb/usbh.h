@@ -70,6 +70,7 @@ int usb_putchar(int c);
 #define Z_USBH_CLASS_CDC    4
 #define Z_USBH_CLASS_ECM    5   // USB ethernet, usbh_ecm.c
 #define Z_USBH_CLASS_DIG    6   // a touch screen or a pen tablet, usbh_dig.c
+#define Z_USBH_CLASS_BT     7   // a Bluetooth dongle, usbh_bt.c
 
 // Set up the controller: enable ports, start the frame timer, unmask
 // interrupts. Safe to call when Z_FEATURE2_USB_HOST is clear -- it
@@ -185,6 +186,7 @@ void z_usbh_cap_dump(void);
 #define Z_USBH_NOTE_MSC     1
 #define Z_USBH_NOTE_NET     2
 #define Z_USBH_NOTE_CDC     4
+#define Z_USBH_NOTE_BT      8
 #ifdef Z_USBH_COSIM
 #define usbh_notify(what)   ((void)0)
 #else
