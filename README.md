@@ -163,6 +163,7 @@ board boots to a desktop with no sdcard ([core apps in flash](#core-apps-in-flas
 |-----|-------------|
 | [chess](docs/chess_app.md) | Chess, with a [built-in engine](docs/chess_engine.md) |
 | [mahjong](docs/mahjong_app.md) | Mahjong solitaire: stacked tiles in depth, four layouts and your own, every deal winnable; 64 colours full screen |
+| [billiards](docs/billiards_app.md) | Pool, snooker and carom from above, on [realistic physics](docs/billiards_physics.md): spin, swerve, throw, rattling pockets; [WPA](docs/billiards_rules.md) 8-ball and 9-ball against [the computer](docs/billiards_ai.md) or a friend, one rack or a match |
 | [chip8](docs/chip8_app.md) | CHIP-8 game emulator |
 | [mausrun](docs/mausrun.md) | Maus Run: a side-scrolling platformer for children -- eight levels in four themes, cheese, stars, cats |
 | [mausrun3d](docs/mausrun3d.md) | Port of Maus Run to the T2 3D engine |

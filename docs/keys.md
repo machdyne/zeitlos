@@ -51,7 +51,8 @@ The app is told through the usual rect messages: the top bit of their
 keeps it in `z_win_t.bare`, and `z_win_content_rect()` (zwin.c) then
 starts the content at the top edge. Apps need no code for it.
 
-**Game mode.** An app with a game mode -- `space3d`, `chess`, the casino
+**Game mode.** An app with a game mode -- `space3d`, `chess`, `mahjong`,
+`billiards`, the casino
 tables, `kidgames`, `basic`, `chip8`, `snake`, `blocks`, `bricks` --
 creates its window with `Z_WIN_FLAG_GAME_MODE`, and F11 goes to it: game
 mode, and F11 again back to the window. Esc leaves game mode too, armed

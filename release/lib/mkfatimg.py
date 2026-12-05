@@ -149,7 +149,7 @@ APP_SET = {
     "blackjack": "games", "slots": "games", "craps": "games",
     "snake": "games", "blocks": "games", "bricks": "games",
     "mausrun": "games", "planedemo": "games", "chess": "games", "kidgames": "games",
-    "mahjong": "games",
+    "mahjong": "games", "billiards": "games",
     "chip8": "games", "space3d": "games", "gpu3d": "games", "gldemo": "games",
     "mausrun3d": "games", "mauskart3d": "games", "launcher": "games",
     "gpudemo": "games",
@@ -405,6 +405,7 @@ GAMES_DEMOS = [
     (zcard("Z_DIR_APPS", "chip8"), "sw/apps/chip8/chip8.bin"),
     (zcard("Z_DIR_APPS", "chess"), "sw/apps/chess/chess.bin"),
     (zcard("Z_DIR_APPS", "mahjong"), "sw/apps/mahjong/mahjong.bin"),
+    (zcard("Z_DIR_APPS", "billiards"), "sw/apps/billiards/billiards.bin"),
     (zcard("Z_DIR_APPS", "kidgames"), "sw/apps/kidgames/kidgames.bin"),
     (zcard("Z_DIR_APPS", "basic"), "sw/apps/basic/basic.bin"),
 ]

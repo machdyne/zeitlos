@@ -190,7 +190,7 @@ static uint8_t dock_side = DK_SIDE_BOTTOM;
 // names, and the groups' names -- nothing of an icon it does not show.
 // Also where wm.cfg is read to before it is parsed, which is why
 // wm.cfg may be at most this size.
-#define DOCK_STORE_MAX  4096
+#define DOCK_STORE_MAX  4608
 static uint8_t dock_store[DOCK_STORE_MAX];
 static uint32_t dock_store_used;
 static int dock_zic_count;		// entries read, 0 when there was no usable file

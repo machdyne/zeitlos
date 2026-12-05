@@ -20,6 +20,7 @@
 ask
 backup
 basic       "BASIC"
+billiards   "Billiards"
 blackjack                       hidden
 blocks      "Blocks"
 bricks      "Bricks"

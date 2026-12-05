@@ -93,6 +93,7 @@ APPS = casino poker roulette blackjack slots craps \
 	basic \
 	chess \
 	mahjong \
+	billiards \
 	kidgames \
 	ask \
 	jfont \

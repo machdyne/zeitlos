@@ -393,7 +393,7 @@ shares):
 
 | | bytes | |
 |---|---|---|
-| `dock_store` | 4,096 | the icons (compressed) and spoken names the dock shows, and the groups' names; the built-in files use 4,002 (with cinema and the Media group; the wm test prints it), which leaves 94 bytes: the next icon or two will need the store made larger |
+| `dock_store` | 4,608 | the icons (compressed) and spoken names the dock shows, and the groups' names; the built-in files use 4,136 (with billiards in Games; the wm test prints it), which leaves 472 bytes, three or four more icons. It was 4,096 until billiards' icon was the one that did not fit |
 | `dock_apps` | 1,248 | the row and its groups: 52 names, with where each one's icon and name are in the store |
 | `dock_scratch` | 2,144 | the parser, then `dock.zic`'s table (64 entries), then the process table for the dots -- one at a time, sharing the space; while the icons are read, the parser's space is the read buffer |
 

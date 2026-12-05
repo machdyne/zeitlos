@@ -17,7 +17,8 @@ when:
     instead of by meaning;
   - anything binds F9 (reserved);
   - Z_KEY_COLOUR is used outside the arcade runtime (zarcade_sys.c),
-    the dual apps (view, poker, chess, the casino tables), learn,
+    the dual apps (view, poker, chess, mahjong, billiards, the casino
+    tables), learn,
     cinema and wm (its Super+F10, desktop colour): the colour key is
     theirs, the same in every one;
   - Z_KEY_APP_HOME is used outside the apps with a home (term, web,
@@ -51,7 +52,7 @@ HOME_OK = ('apps/term/', 'apps/web/', 'apps/files/')
 # colour window (docs/cinema_app.md)
 COLOUR_OK = ('common/games/zarcade_sys.c', 'apps/view/', 'apps/poker/',
              'apps/chess/', 'apps/blackjack/', 'apps/craps/', 'apps/roulette/',
-             'apps/slots/', 'apps/mahjong/', 'apps/wm/', 'apps/learn/',
+             'apps/slots/', 'apps/mahjong/', 'apps/billiards/', 'apps/wm/', 'apps/learn/',
              'apps/cinema/')
 
 NUMBERED = re.compile(r'\bZ_KEY_F(1|2|3|4|9|10|11|12)\b')

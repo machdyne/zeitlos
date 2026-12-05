@@ -260,6 +260,10 @@ with [welcome](welcome.md); to program it, [kernel](kernel.md) and
 | [chess\_app](chess_app.md) | `chess` |
 | [chess\_engine](chess_engine.md) | The chess engine |
 | [mahjong\_app](mahjong_app.md) | `mahjong`: mahjong solitaire, a dual app; stacked tiles in depth, layouts of your own |
+| [billiards\_app](billiards_app.md) | `billiards`: pool, snooker and carom from above, a dual app; 8-ball and 9-ball against the computer or a friend, matches, practice, replay |
+| [billiards\_ai](billiards_ai.md) | The computer player in `billiards`: shots found by geometry, corrected for throw, played out and valued; eight levels; what thinking costs on the board |
+| [billiards\_physics](billiards_physics.md) | The physics under `billiards` (in progress): balls, cloth, cushions and pockets in fixed point; the board and the build machine compute the same shots |
+| [billiards\_rules](billiards_rules.md) | The rules under `billiards`: WPA 8-ball and 9-ball judged from a shot report; calls, push outs, the choices the rules give, matches; the casebook |
 | [chip8\_app](chip8_app.md) | `chip8` |
 | [mausrun](mausrun.md) | `mausrun` |
 | [planedemo](planedemo.md) | `planedemo`: a one-minute demo in 256 colours and eight voices; planes as layers |
