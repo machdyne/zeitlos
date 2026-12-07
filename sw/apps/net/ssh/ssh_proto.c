@@ -14,6 +14,9 @@
 #include "../../../ext/monocypher/monocypher.h"
 #include "../../../ext/monocypher/monocypher-ed25519.h"
 #include "../../../common/z25519.h"	// the montmul block when there is one (docs/z25519.md)
+#ifdef SSH_PQ
+#include "../../../common/zmlkem.h"	// ML-KEM-768: netx's post-quantum half (docs/mlkem.md)
+#endif
 
 // -- message numbers (RFC 4253 / 4252 / 4254) --
 
@@ -67,10 +70,19 @@ enum {
 
 #define CLIENT_ID "SSH-2.0-Zeitlos_1.0"
 
-// Our one algorithm per slot. See ssh_proto.h on why there is no
-// preference ordering: with a single candidate, "negotiation" is just
-// asking whether the server's list contains it.
-#define ALG_KEX      "curve25519-sha256"
+// Our one algorithm per slot, but for the key exchange in netx: there,
+// mlkem768x25519-sha256 (RFC 10042) first -- X25519 and ML-KEM-768
+// together, so a recording of the session stays safe while either
+// holds -- then curve25519-sha256 for servers that have nothing newer,
+// with a warning, as OpenSSH 10.1 gives. Flash net (no SSH_PQ) stays
+// classical: it is the fallback for boards without a card (docs/ssh.md).
+#define ALG_KEX_CL   "curve25519-sha256"
+#ifdef SSH_PQ
+#define ALG_KEX_PQ   "mlkem768x25519-sha256"
+#define ALG_KEX      ALG_KEX_PQ "," ALG_KEX_CL
+#else
+#define ALG_KEX      ALG_KEX_CL
+#endif
 #define ALG_HOSTKEY  "ssh-ed25519"
 #define ALG_CIPHER   "chacha20-poly1305@openssh.com"
 #define ALG_MAC      "none"
@@ -221,12 +233,29 @@ static bool send_kexinit(ssh_proto_t *s) {
 
 static bool send_kex_ecdh_init(ssh_proto_t *s) {
 
-	uint8_t buf[64];
 	ssh_wr w;
 
 	s->random(s->user, s->eph_secret, 32);
 	z_x25519_public_key(s->eph_public, s->eph_secret);
 
+#ifdef SSH_PQ
+	if (s->kex_hybrid) {
+		// KEX_HYBRID_INIT (30): string(C_INIT), C_INIT = the ML-KEM-768
+		// encapsulation key || our X25519 public key (RFC 10042, 2.1)
+		static uint8_t buf[1 + 4 + 1184 + 32];
+		uint8_t coins[64];
+		s->random(s->user, coins, sizeof(coins));
+		zmlkem_keypair(s->kem_ek, s->kem_dk, coins);
+		crypto_wipe(coins, sizeof(coins));
+		ssh_wr_init(&w, buf, sizeof(buf));
+		ssh_wr_u8(&w, MSG_KEX_ECDH_INIT);
+		ssh_wr_u32(&w, ZMLKEM_EK_BYTES + 32);
+		ssh_wr_bytes(&w, s->kem_ek, ZMLKEM_EK_BYTES);
+		ssh_wr_bytes(&w, s->eph_public, 32);
+		return ssh_wr_ok(&w) && send_packet(s, buf, ssh_wr_len(&w));
+	}
+#endif
+	uint8_t buf[64];
 	ssh_wr_init(&w, buf, sizeof(buf));
 	ssh_wr_u8(&w, MSG_KEX_ECDH_INIT);
 	ssh_wr_string(&w, s->eph_public, 32);
@@ -265,10 +294,24 @@ static void handle_kexinit(ssh_proto_t *s, const uint8_t *pl, uint32_t len) {
 	// nothing they can act on; "this server does not offer ChaCha20"
 	// tells them exactly what is wrong and that it is not their
 	// network.
+	// Our first key exchange the server has: we are the client, so our
+	// order decides (RFC 4253, 7.1).
+#ifdef SSH_PQ
+	s->kex_hybrid = ssh_namelist_has(kex, kex_n, ALG_KEX_PQ);
+	if (!s->kex_hybrid) {
+		if (!ssh_namelist_has(kex, kex_n, ALG_KEX_CL)) {
+			fail(s, "ssh: server offers neither mlkem768x25519-sha256 nor curve25519-sha256 key exchange");
+			return;
+		}
+		status(s, "ssh: WARNING: this server offers no post-quantum key exchange; a recording of "
+			"this session could be decrypted later");
+	}
+#else
 	if (!ssh_namelist_has(kex, kex_n, ALG_KEX)) {
 		fail(s, "ssh: server does not offer curve25519-sha256 key exchange");
 		return;
 	}
+#endif
 	if (!ssh_namelist_has(hk, hk_n, ALG_HOSTKEY)) {
 		fail(s, "ssh: server has no ssh-ed25519 host key");
 		return;
@@ -305,7 +348,17 @@ static void handle_kex_reply(ssh_proto_t *s, const uint8_t *pl, uint32_t len) {
 	q_s = ssh_rd_string(&r, &q_s_n);	// server ephemeral public
 	sig = ssh_rd_string(&r, &sig_n);	// signature blob
 
-	if (r.bad || q_s_n != 32) {
+	// The hybrid's S_REPLY: the ML-KEM-768 ciphertext, then the
+	// server's X25519 public key (RFC 10042, 2.2).
+	uint32_t want = 32;
+	const uint8_t *x_s = q_s;
+#ifdef SSH_PQ
+	if (s->kex_hybrid) {
+		want = ZMLKEM_CT_BYTES + 32;
+		x_s = q_s + ZMLKEM_CT_BYTES;
+	}
+#endif
+	if (r.bad || q_s_n != want) {
 		fail(s, "ssh: malformed KEX_ECDH_REPLY");
 		return;
 	}
@@ -331,7 +384,7 @@ static void handle_kex_reply(ssh_proto_t *s, const uint8_t *pl, uint32_t len) {
 	}
 
 	// Shared secret.
-	z_x25519(shared, s->eph_secret, q_s);
+	z_x25519(shared, s->eph_secret, x_s);
 
 	// A peer public key that drives X25519 to an all-zero output is a
 	// small-order point, and accepting it means the "shared" secret is
@@ -346,6 +399,26 @@ static void handle_kex_reply(ssh_proto_t *s, const uint8_t *pl, uint32_t len) {
 		return;
 	}
 
+	// The hybrid: K = SHA-256(K_PQ || K_CL), and K is a STRING in the
+	// hash and the keys, not an mpint (RFC 10042, 2.2).
+#ifdef SSH_PQ
+	if (s->kex_hybrid) {
+		uint8_t k_pq[32], k[32];
+		zmlkem_decaps(k_pq, q_s, s->kem_dk);			// a bad ciphertext: another K, and no match
+		crypto_wipe(s->kem_dk, sizeof(s->kem_dk));
+		ssh_sha256_ctx kc;
+		ssh_sha256_init(&kc);
+		ssh_sha256_update(&kc, k_pq, 32);
+		ssh_sha256_update(&kc, shared, 32);
+		ssh_sha256_final(&kc, k);
+		crypto_wipe(k_pq, sizeof(k_pq));
+		ssh_wr w;
+		ssh_wr_init(&w, s->k_mpint, sizeof(s->k_mpint));
+		ssh_wr_string(&w, k, 32);
+		s->k_mpint_len = ssh_wr_len(&w);
+		crypto_wipe(k, sizeof(k));
+	} else
+#endif
 	// K as mpint -- see ssh_wire.h on why the encoding, not the raw
 	// 32 bytes, is what gets hashed.
 	{
@@ -368,11 +441,28 @@ static void handle_kex_reply(ssh_proto_t *s, const uint8_t *pl, uint32_t len) {
 	ssh_sha256_update(&s->hash, lenbuf, 4);
 	ssh_sha256_update(&s->hash, k_s, k_s_n);
 
+#ifdef SSH_PQ
+	if (s->kex_hybrid) {
+		// string(C_INIT), string(S_REPLY) in the places of Q_C and Q_S
+		uint32_t ci = ZMLKEM_EK_BYTES + 32;
+		lenbuf[0] = (uint8_t)(ci >> 24); lenbuf[1] = (uint8_t)(ci >> 16);
+		lenbuf[2] = (uint8_t)(ci >> 8);  lenbuf[3] = (uint8_t)ci;
+		ssh_sha256_update(&s->hash, lenbuf, 4);
+		ssh_sha256_update(&s->hash, s->kem_ek, ZMLKEM_EK_BYTES);
+		ssh_sha256_update(&s->hash, s->eph_public, 32);
+		lenbuf[0] = (uint8_t)(q_s_n >> 24); lenbuf[1] = (uint8_t)(q_s_n >> 16);
+		lenbuf[2] = (uint8_t)(q_s_n >> 8);  lenbuf[3] = (uint8_t)q_s_n;
+		ssh_sha256_update(&s->hash, lenbuf, 4);
+		ssh_sha256_update(&s->hash, q_s, q_s_n);
+	} else
+#endif
+	{
 	lenbuf[0] = 0; lenbuf[1] = 0; lenbuf[2] = 0; lenbuf[3] = 32;
 	ssh_sha256_update(&s->hash, lenbuf, 4);
 	ssh_sha256_update(&s->hash, s->eph_public, 32);
 	ssh_sha256_update(&s->hash, lenbuf, 4);
 	ssh_sha256_update(&s->hash, q_s, 32);
+	}
 
 	ssh_sha256_update(&s->hash, s->k_mpint, s->k_mpint_len);
 	ssh_sha256_final(&s->hash, s->exchange_hash);

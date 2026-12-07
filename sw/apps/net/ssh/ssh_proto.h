@@ -190,6 +190,14 @@ struct ssh_proto {
 	uint8_t k_mpint[40];
 	uint32_t k_mpint_len;
 	bool rekeying;
+#ifdef SSH_PQ
+	// mlkem768x25519-sha256 (netx only; docs/ssh.md): the ML-KEM-768
+	// key pair, held from our KEX_HYBRID_INIT to the server's reply --
+	// the encapsulation key goes into the exchange hash there.
+	bool kex_hybrid;
+	uint8_t kem_ek[1184];
+	uint8_t kem_dk[2400];
+#endif
 
 	// -- ciphers --
 	ssh_cipher tx_cipher;

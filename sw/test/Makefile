@@ -74,6 +74,12 @@ test-ssh: | $(BUILD_DIR)
 	$(CC) $(SSH_CFLAGS) -o $(BUILD_DIR)/t_session test_ssh_session.c $(SSH_DIR)/ssh_proto.c \
 		$(SSH_CORE) ../common/z25519.c $(MONO)/monocypher-ed25519.c
 	./$(BUILD_DIR)/t_session
+	@# again as netx builds the client (SSH_PQ): it offers mlkem768x25519-sha256
+	@# first, and against this test's curve25519-only server falls back to it
+	$(CC) $(SSH_CFLAGS) -DSSH_PQ -DKYBER_K=3 -o $(BUILD_DIR)/t_session_pq test_ssh_session.c $(SSH_DIR)/ssh_proto.c \
+		$(SSH_CORE) ../common/z25519.c $(MONO)/monocypher-ed25519.c ../common/zmlkem.c ../common/zfips202.c \
+		../common/zkeccak.c $(patsubst %,../ext/mlkem/%.c,kem indcpa polyvec poly ntt cbd reduce verify symmetric-shake)
+	./$(BUILD_DIR)/t_session_pq
 
 test-all: $(TEST_EXE) $(ADDITIONAL_TEST_EXE)
 	@echo "Running main test suite..."

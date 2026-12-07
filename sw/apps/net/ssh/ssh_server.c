@@ -15,6 +15,7 @@
 #include "../../../ext/monocypher/monocypher.h"
 #include "../../../ext/monocypher/monocypher-ed25519.h"
 #include "../../../common/z25519.h"	// the montmul block when there is one (docs/z25519.md)
+#include "../../../common/zmlkem.h"	// ML-KEM-768, the post-quantum half (docs/mlkem.md)
 
 #define MSG_DISCONNECT            1
 #define MSG_IGNORE                2
@@ -29,6 +30,7 @@
 #define MSG_USERAUTH_REQUEST     50
 #define MSG_USERAUTH_FAILURE     51
 #define MSG_USERAUTH_SUCCESS     52
+#define MSG_USERAUTH_BANNER      53
 #define MSG_USERAUTH_PK_OK       60
 #define MSG_EXT_INFO              7
 #define MSG_GLOBAL_REQUEST       80
@@ -69,7 +71,15 @@ enum {
 // list is never used -- the AEAD authenticates -- but the negotiation
 // still has to find a name in common, and OpenSSH's client lists no
 // "none": offering the usual names is what lets it proceed.
-#define KEX_OFFER  "curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-s-v00@openssh.com"
+//
+// Key exchange (docs/netserve.md, "SSH"): mlkem768x25519-sha256 (RFC
+// 10042), X25519 and ML-KEM-768 together -- a recording of the session,
+// password included, stays safe while either holds -- and the classical
+// curve25519-sha256 for clients older than OpenSSH 9.9, logged and
+// warned about, or refused when apps.netserve.ssh_kex is "pq". The
+// client's order decides between them (RFC 4253, 7.1).
+#define KEX_HYBRID "mlkem768x25519-sha256"
+#define KEX_OFFER  KEX_HYBRID ",curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-s-v00@openssh.com"
 #define ALG_HOSTKEY "ssh-ed25519"
 #define ALG_CIPHER "chacha20-poly1305@openssh.com"
 #define MAC_OFFER  "hmac-sha2-256-etm@openssh.com,hmac-sha2-256,umac-128-etm@openssh.com,none"
@@ -190,10 +200,25 @@ static bool send_kexinit(ssh_server_t *s) {
 	return send_packet(s, s->i_s, s->i_s_len);
 }
 
-// The first name in a comma list, for the guessed-packet rule.
-static bool first_is(const uint8_t *list, uint32_t n, const char *name) {
-	uint32_t k = (uint32_t)strlen(name);
-	return n >= k && !memcmp(list, name, k) && (n == k || list[k] == ',');
+
+// The client's first key exchange we also have (RFC 4253, 7.1): 1 the
+// hybrid, 2 curve25519, 0 none. *first: whether it is the first on the
+// client's list (a guessed packet is right only then).
+static int choose_kex(const uint8_t *kex, uint32_t n, bool *first) {
+	uint32_t i = 0;
+	*first = true;
+	while (i < n) {
+		uint32_t b = i;
+		while (i < n && kex[i] != ',') i++;
+		const uint8_t *name = kex + b;
+		uint32_t k = i - b;
+		if (ssh_str_eq(name, k, KEX_HYBRID)) return 1;
+		if (ssh_str_eq(name, k, "curve25519-sha256") || ssh_str_eq(name, k, "curve25519-sha256@libssh.org"))
+			return 2;
+		*first = false;
+		i++;
+	}
+	return 0;
 }
 
 static void handle_kexinit(ssh_server_t *s, const uint8_t *pl, uint32_t len, uint32_t seq) {
@@ -218,21 +243,28 @@ static void handle_kexinit(ssh_server_t *s, const uint8_t *pl, uint32_t len, uin
 	guess = ssh_rd_bool(&r);
 	if (r.bad) { disconnect_code(s, DISC_PROTOCOL_ERROR, "ssh: malformed KEXINIT"); return; }
 
-	bool kex_ok = ssh_namelist_has(kex, kex_n, "curve25519-sha256") ||
-		ssh_namelist_has(kex, kex_n, "curve25519-sha256@libssh.org");
-	if (!kex_ok || !ssh_namelist_has(hk, hk_n, ALG_HOSTKEY) ||
+	bool kex_first;
+	int kex_choice = choose_kex(kex, kex_n, &kex_first);
+	if (kex_choice == 2 && s->pq_only) {
+		disconnect_code(s, DISC_KEY_EXCHANGE_FAILED,
+			"ssh: this server requires post-quantum key exchange (mlkem768x25519-sha256: "
+			"OpenSSH 9.9 or later)");
+		return;
+	}
+	if (!kex_choice || !ssh_namelist_has(hk, hk_n, ALG_HOSTKEY) ||
 			!ssh_namelist_has(c_cs, c_cs_n, ALG_CIPHER) || !ssh_namelist_has(c_sc, c_sc_n, ALG_CIPHER) ||
 			!ssh_namelist_has(z_cs, z_cs_n, ALG_COMP) || !ssh_namelist_has(z_sc, z_sc_n, ALG_COMP)) {
 		disconnect_code(s, DISC_KEY_EXCHANGE_FAILED,
-			"ssh: no algorithms in common (this server has curve25519, ed25519, chacha20-poly1305)");
+			"ssh: no algorithms in common (this server has mlkem768x25519, curve25519, ed25519, "
+			"chacha20-poly1305)");
 		return;
 	}
 	(void)m_cs; (void)m_sc; (void)m_cs_n; (void)m_sc_n;    // the AEAD authenticates
 
 	// A guessed kex packet follows, and the guess was not ours: ignore it.
-	if (guess && !first_is(kex, kex_n, "curve25519-sha256") &&
-			!first_is(kex, kex_n, "curve25519-sha256@libssh.org"))
+	if (guess && !kex_first)
 		s->ignore_next = true;
+	s->kex_hybrid = kex_choice == 1;
 
 	// RFC 8308: the client takes extensions. It is how server-sig-algs
 	// reaches it -- without which OpenSSH will not offer an RSA key.
@@ -267,17 +299,26 @@ static void handle_ecdh_init(ssh_server_t *s, const uint8_t *pl, uint32_t len) {
 	ssh_rd r;
 	const uint8_t *q_c;
 	uint32_t q_c_n;
-	uint8_t q_s[32], shared[32], zero[32], sig[64], buf[256];
+	uint8_t q_s[32], shared[32], zero[32], sig[64];
+	static uint8_t buf[SSHS_TX_BUF];
 	ssh_wr w;
 
 	ssh_rd_init(&r, pl, len);
 	ssh_rd_u8(&r);
 	q_c = ssh_rd_string(&r, &q_c_n);
-	if (r.bad || q_c_n != 32) { disconnect_code(s, DISC_PROTOCOL_ERROR, "ssh: malformed KEX_ECDH_INIT"); return; }
+	// The hybrid's C_INIT is the client's ML-KEM-768 encapsulation key,
+	// then its X25519 public key (RFC 10042, 2.1).
+	uint32_t want = s->kex_hybrid ? ZMLKEM_EK_BYTES + 32 : 32;
+	if (r.bad || q_c_n != want) {
+		disconnect_code(s, DISC_PROTOCOL_ERROR, s->kex_hybrid ? "ssh: malformed KEX_HYBRID_INIT" :
+			"ssh: malformed KEX_ECDH_INIT");
+		return;
+	}
+	const uint8_t *x_c = s->kex_hybrid ? q_c + ZMLKEM_EK_BYTES : q_c;
 
 	s->random(s->user, s->eph_secret, 32);
 	z_x25519_public_key(q_s, s->eph_secret);
-	z_x25519(shared, s->eph_secret, q_c);
+	z_x25519(shared, s->eph_secret, x_c);
 	crypto_wipe(s->eph_secret, sizeof(s->eph_secret));
 
 	// A small-order public value drives the result to zero, a secret
@@ -288,15 +329,48 @@ static void handle_ecdh_init(ssh_server_t *s, const uint8_t *pl, uint32_t len) {
 		disconnect_code(s, DISC_KEY_EXCHANGE_FAILED, "ssh: degenerate key exchange value");
 		return;
 	}
-	ssh_wr_init(&w, s->k_mpint, sizeof(s->k_mpint));
-	ssh_wr_mpint(&w, shared, 32);
+
+	// S_REPLY: for the hybrid, the ML-KEM ciphertext, then our X25519
+	// public key; K = SHA-256(K_PQ || K_CL), and goes into the hash and
+	// the keys as a STRING, not an mpint (RFC 10042, 2.2). Classical: Q_S
+	// alone, and K the mpint it always was.
+	static uint8_t s_reply[ZMLKEM_CT_BYTES + 32];
+	uint32_t s_reply_n = 32;
+	if (s->kex_hybrid) {
+		uint8_t m[32], k_pq[32], k[32];
+		s->random(s->user, m, sizeof(m));
+		bool ok = zmlkem_encaps(s_reply, k_pq, q_c, m);		// FIPS 203's key check first
+		crypto_wipe(m, sizeof(m));
+		if (!ok) {
+			crypto_wipe(shared, sizeof(shared));
+			disconnect_code(s, DISC_KEY_EXCHANGE_FAILED, "ssh: the client's ML-KEM key fails FIPS 203's check");
+			return;
+		}
+		memcpy(s_reply + ZMLKEM_CT_BYTES, q_s, 32);
+		s_reply_n = ZMLKEM_CT_BYTES + 32;
+		ssh_sha256_ctx kc;
+		ssh_sha256_init(&kc);
+		ssh_sha256_update(&kc, k_pq, 32);
+		ssh_sha256_update(&kc, shared, 32);
+		ssh_sha256_final(&kc, k);
+		crypto_wipe(k_pq, sizeof(k_pq));
+		ssh_wr_init(&w, s->k_mpint, sizeof(s->k_mpint));
+		ssh_wr_string(&w, k, 32);
+		crypto_wipe(k, sizeof(k));
+	} else {
+		memcpy(s_reply, q_s, 32);
+		ssh_wr_init(&w, s->k_mpint, sizeof(s->k_mpint));
+		ssh_wr_mpint(&w, shared, 32);
+		log_line(s, "ssh: classical key exchange (curve25519): the client is older than OpenSSH 9.9");
+	}
 	s->k_mpint_len = ssh_wr_len(&w);
 	crypto_wipe(shared, sizeof(shared));
 
-	// H = hash(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K)
+	// H = hash(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K), the
+	// hybrid's C_INIT and S_REPLY in the places of Q_C and Q_S
 	hash_string(s, s->host_blob, sizeof(s->host_blob));
-	hash_string(s, q_c, 32);
-	hash_string(s, q_s, 32);
+	hash_string(s, q_c, q_c_n);
+	hash_string(s, s_reply, s_reply_n);
 	ssh_sha256_update(&s->hash, s->k_mpint, s->k_mpint_len);
 	ssh_sha256_final(&s->hash, s->exchange_hash);
 	if (!s->have_session_id) {
@@ -308,9 +382,9 @@ static void handle_ecdh_init(ssh_server_t *s, const uint8_t *pl, uint32_t len) {
 	crypto_ed25519_sign(sig, s->host_secret, s->exchange_hash, SSH_SHA256_DIGEST);
 
 	ssh_wr_init(&w, buf, sizeof(buf));
-	ssh_wr_u8(&w, MSG_KEX_ECDH_REPLY);
+	ssh_wr_u8(&w, MSG_KEX_ECDH_REPLY);			// = SSH_MSG_KEX_HYBRID_REPLY, 31
 	ssh_wr_string(&w, s->host_blob, sizeof(s->host_blob));
-	ssh_wr_string(&w, q_s, 32);
+	ssh_wr_string(&w, s_reply, s_reply_n);
 	ssh_wr_u32(&w, 4 + 11 + 4 + 64);
 	ssh_wr_cstr(&w, ALG_HOSTKEY);
 	ssh_wr_string(&w, sig, 64);
@@ -510,6 +584,23 @@ static void handle_userauth(ssh_server_t *s, const uint8_t *pl, uint32_t len) {
 	if (r.bad || !ssh_str_eq(service, service_n, "ssh-connection")) {
 		disconnect_code(s, DISC_PROTOCOL_ERROR, "ssh: bad userauth request");
 		return;
+	}
+	// Before anything is typed: a classical exchange can be recorded and
+	// decrypted later, password and all. Once per connection; OpenSSH
+	// shows a banner above its prompt.
+	if (!s->kex_hybrid && !s->kex_warned) {
+		static const char warn[] =
+			"WARNING: this connection does not use post-quantum key exchange. A recording\r\n"
+			"of it -- your password included -- could be decrypted later. Use OpenSSH 9.9\r\n"
+			"or later (mlkem768x25519-sha256).\r\n";
+		uint8_t b[300];
+		ssh_wr bw;
+		ssh_wr_init(&bw, b, sizeof(b));
+		ssh_wr_u8(&bw, MSG_USERAUTH_BANNER);
+		ssh_wr_cstr(&bw, warn);
+		ssh_wr_cstr(&bw, "");
+		s->kex_warned = true;
+		if (!ssh_wr_ok(&bw) || !send_packet(s, b, ssh_wr_len(&bw))) return;
 	}
 	if (user_n > sizeof(s->username) - 1) user_n = sizeof(s->username) - 1;
 	memcpy(s->username, user, user_n);

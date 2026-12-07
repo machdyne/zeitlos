@@ -298,6 +298,16 @@ endif
 ifeq ($(SSH_ENABLE), 1)
 SSH_OBJ = monocypher.o monocypher-ed25519.o z25519.o \
 	zsha256.o ssh_wire.o ssh_crypto.o ssh_proto.o ssh.o
+# netx's client offers mlkem768x25519-sha256 (RFC 10042) first: ML-KEM-768
+# beside X25519 (docs/ssh.md). Flash net stays classical: it is the
+# fallback for boards without a card, and stays small (docs/freeze.md,
+# rule 7).
+ifeq ($(NETX),1)
+override CFLAGS += -DSSH_PQ
+MLKEM = ../../ext/mlkem
+MLKEM_SRCS = kem indcpa polyvec poly ntt cbd reduce verify symmetric-shake
+SSH_OBJ += zmlkem.o zfips202.o zkeccak.o $(patsubst %,mlkem_%.o,$(MLKEM_SRCS))
+endif
 else
 SSH_OBJ =
 endif
@@ -418,6 +428,16 @@ MONO = ../../ext/monocypher
 
 monocypher.o: $(MONO)/monocypher.c $(MONO)/monocypher.h
 	$(CC) $(CFLAGS) -DZ_CHACHA_ROUNDS=z_chacha20_rounds -c $(MONO)/monocypher.c -o monocypher.o
+
+# ML-KEM-768 (netx): sw/common/zmlkem.c over sw/ext/mlkem (docs/mlkem.md)
+zmlkem.o: ../../common/zmlkem.c
+	$(CC) $(CFLAGS) -DKYBER_K=3 -c $< -o $@
+zfips202.o: ../../common/zfips202.c
+	$(CC) $(CFLAGS) -DKYBER_K=3 -c $< -o $@
+zkeccak.o: ../../common/zkeccak.c
+	$(CC) $(CFLAGS) -c $< -o $@
+mlkem_%.o: $(MLKEM)/%.c
+	$(CC) $(CFLAGS) -DKYBER_K=3 -c $< -o $@
 
 # X25519 and Ed25519 checks on montmul's register file (docs/z25519.md)
 z25519.o: ../../common/z25519.c ../../common/z25519.h
@@ -571,8 +591,13 @@ CLEAN_EXTRA = .net_phy_selected .net_config_selected
 
 # 32KB. A few relays, eight port sends in flight each way, each a
 # heap copy until acked. Stays off LARGE: net is a core app and
-# stays small. The old per-message leak is fixed.
+# stays small. The old per-message leak is fixed. netx (on the card)
+# 64KB: its SSH client's ML-KEM-768 goes ~15KB deep (docs/mlkem.md).
+ifeq ($(NETX),1)
+APP_STACK = 64K
+else
 APP_STACK = 32K
+endif
 # A driver (ZEXE flags bit 15, docs/userspace_drivers.md "Drivers"): it
 # drives the Ethernet MACs, takes Z_IRQ_ETH with z_irq_bind(), and is
 # preferred by the scheduler when woken.

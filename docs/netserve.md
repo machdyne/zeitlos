@@ -47,6 +47,7 @@ apps.netserve.allow: subnet
 |---|---|---|
 | `apps.netserve.ssh` | `off` | one or more **listeners** (below); `22 posix0` by default. Needs the same password -- and a seeded TRNG |
 | `apps.netserve.ssh_auth` | `both` | `both`, `key` (only keys in `/data/netserve/authkeys`; no password needed at all) or `password`. Not for `noauth` listeners, which take anyone |
+| `apps.netserve.ssh_kex` | `any` | `any`: post-quantum key exchange (`mlkem768x25519-sha256`) for clients that have it, classical `curve25519-sha256` for older ones, warned and logged; `pq`: post-quantum only -- clients older than OpenSSH 9.9 are refused, told why ("SSH", below) |
 | `apps.netserve.ssh_sessions` | `2` | SSH sessions at a time, 1 to 4; about 10 KB of netserve's memory each ("Cost", below) |
 | `apps.netserve.sftp` | `on` | sftp and scp on the SSH listeners that log people in: `on`, `read` (copying from this machine only) or `off`. Never on a `noauth` listener ("Copying files: sftp and scp") |
 | `apps.netserve.telnet` | `off` | one or more **listeners**: a port, then a port name to connect sessions to -- `repl0`, `posix0`, `console0`, `serial0`, `bbs0`, or any zport provider. The port defaults to 23, the name to `repl0` |
@@ -233,10 +234,24 @@ the backend started on demand -- encrypted, and with the password
 never on the wire. `sw/apps/net/ssh/ssh_server.c` is the protocol;
 netserve binds it to a session.
 
-- **One suite**, the client's (docs/ssh.md) from the other side:
-  curve25519-sha256 key exchange, an ssh-ed25519 host key,
-  chacha20-poly1305@openssh.com. Every current OpenSSH, PuTTY and
-  Dropbear client has all three.
+- **Key exchange: post-quantum first.** `mlkem768x25519-sha256` (RFC
+  10042): ML-KEM-768 and X25519 together, so a recording of the
+  session -- the password typed into it included -- stays safe while
+  either holds, against a quantum computer or new mathematics for
+  elliptic curves alike. OpenSSH has it from 9.9 and uses it by default
+  from 10.0. For older clients (Ubuntu 24.04's 9.6, Debian 12's 9.2)
+  there is still `curve25519-sha256`: the server logs it, and before
+  the password prompt the user sees a banner saying that this
+  connection could be decrypted later and what to upgrade to.
+  `apps.netserve.ssh_kex: pq` refuses those clients instead, with a
+  message that says why. As always, the client's order decides
+  between methods both sides have (RFC 4253, 7.1).
+- **The rest of the suite**, the client's (docs/ssh.md) from the other
+  side: an ssh-ed25519 host key, chacha20-poly1305@openssh.com. Every
+  current OpenSSH, PuTTY and Dropbear client has both. (Post-quantum
+  host keys -- `ssh-mldsa44-ed25519`, OpenSSH 10.6 -- are a later step:
+  forging a host key takes an attacker in the middle at the time,
+  where a recorded session can be broken at leisure.)
 - **Strict KEX** whenever the client offers it (OpenSSH 9.6 and later),
   which is the fix for the **Terrapin** attack (CVE-2023-48795) against
   exactly this cipher: sequence numbers reset at each NEWKEYS, only key
@@ -279,9 +294,11 @@ users to click through the warning).
 
 **Cost:** the key exchange is three curve25519 operations and an
 Ed25519 signature, about a second or two of this CPU, during which
-netserve's other sessions wait. netserve's image is about 191 KB with
-SSH and its key checking in (RSA verification comes from `web`), 29 KB
-of it sftp and scp with the fs driver's client.
+netserve's other sessions wait; the post-quantum one adds an ML-KEM-768
+encapsulation, 145 ms with the Keccak block and 282 ms without
+(docs/cryptobench.md). netserve's image is about 208 KB with SSH and
+its key checking in (RSA verification comes from `web`; ML-KEM-768 is
+~12 KB), 29 KB of it sftp and scp with the fs driver's client.
 
 **SSH sessions** come from a pool allocated when netserve starts,
 `apps.netserve.ssh_sessions` of them -- 2 by default, 4 at most -- each
@@ -773,11 +790,11 @@ sftp and scp tests run before `test_netserve.c`:
 | `net/tests/test_relay.c` | 41 | the real `tcp.c` and `relay.c`: the window in the SYN-ACK, the offer, early data, both directions, holding, the window closing and reopening, a close with several segments still queued, the peer leaving mid-offer, REFUSED, a takeover, every relay busy, a relay waiting for its listener's acks, a listener killed mid-session, one restarted on its old pid |
 | `net/netserve/tests/test_e2e.c` | 7 | end to end: a TCP client, the real tcp.c, relay.c and netserve.c, a scripted posix: `help`'s 1.4 KB and two 4 KB messages reach the client under real flow control; the board's echo test, 3,000 bytes in and all back, with and without the client's FIN on the last segment |
 | `net/netserve/tests/test_authkeys.c` | 25 | the authkeys parser with OpenSSL-made keys and Python-computed expectations: every line form, every refusal, fingerprints as ssh-keygen prints them, Ed25519 agreeing with OpenSSL, RSA and Ed25519 signatures good and tampered |
-| `net/ssh/tests/test_ssh_server.c` | 56 | the server engine against the REAL client engine: the handshake, the fingerprint, a wrong password then the right one, 40 KB out within the client's window, the server's own window, three failures, the kernel's refusal, a flipped bit, strict KEX (offered, Terrapin's IGNORE-first refused, non-kex mid-exchange refused), no algorithms in common, HTTP on the SSH port, an absurd length, a client sending past the window, channel data before logging in; public keys: the PK_OK question, Ed25519 and RSA logins, an unlisted key (not counted), SHA-1 ssh-rsa refused (by the engine itself), bad signatures counted, keys only, passwords only, server-sig-algs; `noauth` (SSHS_AUTH_ANY): `none` in with no password asked, any password (the hook never called), keyboard-interactive, an unknown method (its name made printable for the log), a key asked about (PK_OK) and a key in no list signed |
+| `net/ssh/tests/test_ssh_server.c` | 64, twice | built as netx's client (`SSH_PQ`) and as flash net's; the server engine against the REAL client engine: the handshake -- `mlkem768x25519-sha256` with netx's client, `curve25519-sha256` with net's, then the banner and the log line; the client's order deciding; `ssh_kex: pq` refusing an OpenSSH 9.6 list by name and taking a 10.0 one; a hybrid INIT of the wrong size and an ML-KEM key failing FIPS 203's check, refused; the fingerprint, a wrong password then the right one, 40 KB out within the client's window, the server's own window, three failures, the kernel's refusal, a flipped bit, strict KEX (offered, Terrapin's IGNORE-first refused, non-kex mid-exchange refused), no algorithms in common, HTTP on the SSH port, an absurd length, a client sending past the window, channel data before logging in; public keys: the PK_OK question, Ed25519 and RSA logins, an unlisted key (not counted), SHA-1 ssh-rsa refused (by the engine itself), bad signatures counted, keys only, passwords only, server-sig-algs; `noauth` (SSHS_AUTH_ANY): `none` in with no password asked, any password (the hook never called), keyboard-interactive, an unknown method (its name made printable for the log), a key asked about (PK_OK) and a key in no list signed |
 | `net/netserve/tests/test_netserve.c` | 256 | the real `netserve.c`: the policy, listening, echo, the subnet rule, option negotiation (and no loops), the password never echoed, a wrong one, three wrong, the kernel's delay, the login timeout, starting repl once for two sessions, CONNECT answers matched in order, Enter normalised, 0xFF both ways, backpressure, a 4 KB message and a 600-byte paste, a stranger's DATA, the terminal handoff and its call-back and fallback, a peer that vanishes; echo finishing a half-close; HTTP: files, indexes, types, %-decoding, every refusal (`..` in each disguise, `%00`, 404, 405, 408, 414/431, 400), HEAD, a 5 KB file streamed, a request in pieces, half-closes before and after the request, no file handle free, no handle or session left behind; SSH through netserve with the real client engine: host key made once and kept, off without a seeded TRNG, login, keystrokes to repl, 4 KB back, a 3 KB paste through the window, repl quitting, three wrong passwords, the login timeout, the engine wiped and released; SSH policy (keys only needs no password, the default needs one) and `/data/netserve/authkeys` (none, listed, unlisted, an edit taking effect, a refused line reported once); a backend dying silently under telnet (told, closed, its sends freed, nothing sent to it), under SSH (the message inside the channel), and during a handoff (waits for the call-back); a CONNECT answered after its session ended (the slot kept for the answer, a late CONNECTED closed, never given to the next session; a late REFUSED); listener lists (flags in any order, defaults, every refused entry, a port taken, four at most, the password rule per listener, noauth SSH without a password or with no TRNG, the old one-entry form); the subnet rule per listener both ways, and ports kept listened on across a re-read; a noauth telnet session (no banner or prompt, `bbs` started, its identity map, typeahead, its screen) beside a password one (`auth system`); a noauth SSH session from the internet with no password (never checked; identity with the user name; the BBS's screen through the channel); `z_port_ident()` and `z_port_refuse_unauthenticated()` on every kind of argument; `apps.netserve.ssh_sessions` (limits, the pool as the limit, not replaced while in use); sftp and scp offered on a login listener, not on a `noauth` one, and `apps.netserve.sftp` `read` and `off` |
 | `net/tests/test_tcp_pool.c` | 73 | networking.md, "Connections" |
 | `net/netserve/tests/test_xfer.c` | 77 | sftp and scp by hand, under AddressSanitizer: paths (`.`, `..`, `~`, too long, control bytes), a 50,000-byte WRITE split at every 1, 7 and 1,000 bytes (the old file kept until CLOSE), READ in 2 KB, at and past the end, a closed handle, RENAME refusing to replace and posix-rename replacing, EXCL, a missing file, SETSTAT's size, unknown requests and extensions, a request too long to assemble (and the next answered), the fifth open file, an upload not closed (old file, no `.part`), an impossible length, read-only; scp: commands refused, a folder and a file with a quoted path, `../` in a name, a transfer stopped part way, `-d` onto a file, read-only, a file fetched step by step |
-| `net/netserve/tests/test_openssh.sh` | 67 | the real OpenSSH `sftp`, `scp` and `scp -O` against the same code (`tests/xfer_host.c`): files of every awkward size both ways, byte for byte; a file replaced; folders both ways with every protocol; mkdir, rename, rm, rmdir, `ls -l`, `df`; resuming with `reput` and `reget`; several files into a folder, `-rp` repeatedly, a pattern, a missing file, a folder without `-r`, a missing target folder; `ssh host ls` and another subsystem refused; an sftp and an scp upload killed part way (the old file, no `.part`); read-only. Skipped without OpenSSH |
+| `net/netserve/tests/test_openssh.sh` | 67 | the real OpenSSH `sftp`, `scp` and `scp -O` against the same code (`tests/xfer_host.c`) -- with OpenSSH 10.x, over `mlkem768x25519-sha256`: files of every awkward size both ways, byte for byte; a file replaced; folders both ways with every protocol; mkdir, rename, rm, rmdir, `ls -l`, `df`; resuming with `reput` and `reget`; several files into a folder, `-rp` repeatedly, a pattern, a missing file, a folder without `-r`, a missing target folder; `ssh host ls` and another subsystem refused; an sftp and an scp upload killed part way (the old file, no `.part`); read-only. Skipped without OpenSSH |
 
 A connection netserve should have accepted and did not is reported as
 a failure at the test's own line (`conn_since()`); the tests used to

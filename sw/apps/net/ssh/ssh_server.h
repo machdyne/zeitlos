@@ -70,7 +70,8 @@
 #define SSHS_MAX_PACKET   4096      // a client's KEXINIT is ~1.5 KB
 #endif
 #define SSHS_LOCAL_WINDOW 1024      // the owner must hold this much, for sshs_feed()'s DATA
-#define SSHS_TX_MAX       1200      // the largest packet we build
+#define SSHS_TX_MAX       1200      // the largest packet we build, but for one:
+#define SSHS_TX_BUF       1400      // the hybrid key exchange's reply, ~1,270 bytes
 #define SSHS_SEND_OVERHEAD 48       // what a CHANNEL_DATA packet adds to its data
 
 typedef enum {
@@ -147,6 +148,9 @@ typedef struct {
 	bool kexing;                    // between KEXINITs and NEWKEYS: no channel data
 	bool our_kexinit_sent;          // in this exchange
 	bool ignore_next;               // the client guessed its kex packet wrong
+	bool kex_hybrid;                // this exchange: mlkem768x25519-sha256, not curve25519
+	bool pq_only;                   // refuse classical key exchange (apps.netserve.ssh_kex = pq)
+	bool kex_warned;                // the classical-exchange banner has been sent
 
 	// version exchange
 	char v_c[256];
@@ -157,7 +161,7 @@ typedef struct {
 	uint32_t rx_len, rx_need, rx_payload;
 	bool rx_header_done;
 
-	uint8_t tx[SSHS_TX_MAX + SSH_AEAD_TAG_LEN + 8];
+	uint8_t tx[SSHS_TX_BUF + SSH_AEAD_TAG_LEN + 8];
 
 	// key exchange
 	ssh_sha256_ctx hash;

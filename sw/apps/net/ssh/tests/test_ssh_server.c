@@ -14,6 +14,7 @@
 
 #include "../ssh_server.h"
 #include "../ssh_wire.h"
+#include "../../../../common/zmlkem.h"
 // The client engine is INCLUDED, not linked: the public-key tests (6)
 // speak for it -- it has no publickey method of its own -- through its
 // own encrypted send_packet(), which is static.
@@ -58,6 +59,8 @@ static struct {
 	char fp[64], why[128];
 	uint8_t got[65536]; uint32_t got_n;
 	const char *password;
+	int banners; char banner[512];
+	char status[1024];
 } C;
 
 static void ev_client(void *u, ssh_event_t ev, const uint8_t *d, uint32_t n, const char *t) {
@@ -73,6 +76,13 @@ static void ev_client(void *u, ssh_event_t ev, const uint8_t *d, uint32_t n, con
 		if (C.password) ssh_proto_password(&cli, C.password);
 		break;
 	case SSH_EV_READY: C.ready++; break;
+	case SSH_EV_BANNER:
+		C.banners++;
+		snprintf(C.banner, sizeof(C.banner), "%.*s", (int)n, (const char *)d);
+		break;
+	case SSH_EV_STATUS:
+		if (t && strlen(C.status) + strlen(t) + 2 < sizeof(C.status)) { strcat(C.status, t); strcat(C.status, "\n"); }
+		break;
 	case SSH_EV_DATA:
 		if (C.got_n + n <= sizeof(C.got)) { memcpy(C.got + C.got_n, d, n); C.got_n += n; }
 		break;
@@ -296,6 +306,16 @@ int main(void) {
 		return 1;
 	}
 	CK(!srv.strict, "our own client does not ask for strict kex (OpenSSH does: see 4)");
+#ifdef SSH_PQ
+	// Built twice (netserve's Makefile): this build's client is netx's.
+	CK(srv.kex_hybrid && cli.kex_hybrid, "netx's client and the server agree on mlkem768x25519-sha256");
+	CK(C.banners == 0 && !strstr(S.log, "classical"), "and no warning, on either side");
+#else
+	// ...and this one's is flash net's, classical only.
+	CK(!srv.kex_hybrid, "flash net's client: curve25519-sha256, as before");
+	CK(C.banners == 1 && strstr(C.banner, "post-quantum") && strstr(S.log, "classical"),
+		"the server warns the user, in a banner before the password, and logs it");
+#endif
 
 	/* client -> server */
 	CK(ssh_proto_send(&cli, (const uint8_t *)"ls\r", 3), "the client sends a line");
@@ -424,6 +444,60 @@ int main(void) {
 		n = raw_packet(buf, sreq, ssh_wr_len(&w));
 		sshs_feed(&srv, buf, n);
 		CK(S.closed == 1 && strstr(S.why, "strict"), "strict: a non-kex message mid-kex is refused");
+
+		/* the client's order decides: curve25519 first, hybrid second */
+		memset(&S, 0, sizeof(S));
+		sshs_init(&srv, host_seed, 0, w_server, ev_server, r_server, auth_server);
+		sshs_feed(&srv, (const uint8_t *)"SSH-2.0-OpenSSH_9.9\r\n", 21);
+		n = client_kexinit(buf, "curve25519-sha256,mlkem768x25519-sha256");
+		sshs_feed(&srv, buf, n);
+		CK(!S.closed && !srv.kex_hybrid, "a client preferring curve25519 gets it (RFC 4253, 7.1)");
+		memset(&S, 0, sizeof(S));
+		sshs_init(&srv, host_seed, 0, w_server, ev_server, r_server, auth_server);
+		sshs_feed(&srv, (const uint8_t *)"SSH-2.0-OpenSSH_10.0\r\n", 22);
+		n = client_kexinit(buf, "mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256");
+		sshs_feed(&srv, buf, n);
+		CK(!S.closed && srv.kex_hybrid, "OpenSSH 10's list: mlkem768x25519-sha256");
+
+		/* apps.netserve.ssh_kex = pq: classical refused, by name */
+		memset(&S, 0, sizeof(S));
+		sshs_init(&srv, host_seed, 0, w_server, ev_server, r_server, auth_server);
+		srv.pq_only = true;
+		sshs_feed(&srv, (const uint8_t *)"SSH-2.0-OpenSSH_9.6\r\n", 21);
+		n = client_kexinit(buf, "sntrup761x25519-sha512,curve25519-sha256");
+		sshs_feed(&srv, buf, n);
+		CK(S.closed == 1 && strstr(S.why, "requires post-quantum"),
+			"post-quantum only: an OpenSSH 9.6 client is refused, told why");
+		memset(&S, 0, sizeof(S));
+		sshs_init(&srv, host_seed, 0, w_server, ev_server, r_server, auth_server);
+		srv.pq_only = true;
+		sshs_feed(&srv, (const uint8_t *)"SSH-2.0-OpenSSH_10.0\r\n", 22);
+		n = client_kexinit(buf, "mlkem768x25519-sha256,curve25519-sha256");
+		sshs_feed(&srv, buf, n);
+		CK(!S.closed && srv.kex_hybrid, "and a 10.0 client is let in");
+
+		/* a hybrid INIT of the wrong size, and an ek that fails FIPS 203's check */
+		{
+			static uint8_t pkt[2000], pl[1300];
+			for (int bad = 0; bad < 2; bad++) {
+				memset(&S, 0, sizeof(S));
+				sshs_init(&srv, host_seed, 0, w_server, ev_server, r_server, auth_server);
+				sshs_feed(&srv, (const uint8_t *)"SSH-2.0-OpenSSH_10.0\r\n", 22);
+				n = client_kexinit(buf, "mlkem768x25519-sha256");
+				sshs_feed(&srv, buf, n);
+				ssh_wr w;
+				ssh_wr_init(&w, pl, sizeof(pl));
+				ssh_wr_u8(&w, 30);
+				uint32_t len = bad ? ZMLKEM_EK_BYTES + 32 : 32;
+				ssh_wr_u32(&w, len);
+				for (uint32_t i = 0; i < len; i++) ssh_wr_u8(&w, 0xFF);	// every coefficient >= q
+				n = raw_packet(pkt, pl, ssh_wr_len(&w));
+				sshs_feed(&srv, pkt, n);
+				CK(S.closed == 1 && strstr(S.why, bad ? "FIPS 203" : "malformed"),
+					bad ? "an ML-KEM key failing FIPS 203's check: refused" :
+					"a hybrid INIT of curve25519's size: refused");
+			}
+		}
 
 		/* no algorithm in common */
 		memset(&S, 0, sizeof(S));

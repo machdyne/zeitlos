@@ -98,6 +98,7 @@ static uint8_t host_seed[32];
 #define AUTHKEYS_PATH Z_PATH_NETSERVE_AUTHKEYS
 #define AUTHKEYS_MAX 8192           // the file; RSA-4096 lines are ~740 bytes
 static uint32_t ssh_methods;        // SSHS_AUTH_*, from apps.netserve.ssh_auth (not noauth listeners)
+static bool ssh_pq_only;            // apps.netserve.ssh_kex = pq: no classical key exchange
 // apps.netserve.sftp: sftp and scp on the listeners that log people in
 // -- never on a noauth one, whose users nobody has checked.
 enum { XFER_OFF = 0, XFER_READ, XFER_ON };
@@ -1118,6 +1119,7 @@ static void on_connect(const z_msg_t *m) {
 	if (kind == K_SSH) {
 		sshs_init(&s->ssh->eng, host_seed, s, ssh_write, ssh_event, ssh_random, ssh_auth);
 		sshs_set_auth(&s->ssh->eng, s->noauth ? SSHS_AUTH_ANY : ssh_methods, ssh_pk_check, ssh_pk_verify);
+		s->ssh->eng.pq_only = ssh_pq_only;
 		if (!s->noauth && xfer_mode != XFER_OFF)
 			sshs_set_services(&s->ssh->eng, SSHS_SVC_SFTP | SSHS_SVC_SCP);
 	}
@@ -1679,6 +1681,10 @@ static void read_config(void) {
 			if (!strcmp(v, "key") || !strcmp(v, "keys")) ssh_methods = SSHS_AUTH_PUBLICKEY;
 			else if (!strcmp(v, "password")) ssh_methods = SSHS_AUTH_PASSWORD;
 		}
+		// Key exchange: "any" (the default) takes mlkem768x25519-sha256
+		// and, for clients older than OpenSSH 9.9, curve25519 -- warned
+		// about and logged; "pq" refuses curve25519 (docs/netserve.md, "SSH").
+		ssh_pq_only = z_cfg_get("apps.netserve.ssh_kex", v, sizeof(v)) && !strcmp(v, "pq");
 		// sftp and scp: "on" (the default), "read" (copying from here
 		// only) or "off".
 		xfer_mode = XFER_ON;

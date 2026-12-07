@@ -16,7 +16,19 @@ APP_LISTING = 0
 # in place from ../ssh and sw/ext/monocypher -- no copies.
 MONO = ../../../ext/monocypher
 SSH_OBJS = ssh_server.o ssh_wire.o ssh_crypto.o zsha256.o monocypher.o monocypher-ed25519.o z25519.o zrng.o \
-	authkeys.o rsa.o bignum.o
+	authkeys.o rsa.o bignum.o $(MLKEM_OBJS)
+# ML-KEM-768: mlkem768x25519-sha256's post-quantum half (docs/netserve.md, "SSH")
+MLKEM = ../../../ext/mlkem
+MLKEM_SRCS = kem indcpa polyvec poly ntt cbd reduce verify symmetric-shake
+MLKEM_OBJS = zmlkem.o zfips202.o zkeccak.o $(patsubst %,mlkem_%.o,$(MLKEM_SRCS))
+zmlkem.o: ../../../common/zmlkem.c
+	$(CC) $(CFLAGS) -DKYBER_K=3 -c $< -o $@
+zfips202.o: ../../../common/zfips202.c
+	$(CC) $(CFLAGS) -DKYBER_K=3 -c $< -o $@
+zkeccak.o: ../../../common/zkeccak.c
+	$(CC) $(CFLAGS) -c $< -o $@
+mlkem_%.o: $(MLKEM)/%.c
+	$(CC) $(CFLAGS) -DKYBER_K=3 -c $< -o $@
 
 # sftp and scp (docs/netserve.md, "Copying files: sftp and scp"): the
 # protocols in xfer.c, sftp.c and scp.c, the files through the fs
@@ -56,7 +68,11 @@ HOSTCC ?= cc
 # them: it reads the TRNG's registers; the tests bring their own.
 TEST_SSH = ../ssh/ssh_server.c ../ssh/ssh_wire.c ../ssh/ssh_crypto.c ../../../common/zsha256.c \
 	$(MONO)/monocypher.c $(MONO)/monocypher-ed25519.c ../../../common/z25519.c \
-	authkeys.c ../../web/rsa.c ../../web/bignum.c
+	authkeys.c ../../web/rsa.c ../../web/bignum.c $(TEST_MLKEM)
+# ML-KEM-768, the hybrid key exchange's post-quantum half
+MLKEM_DIR = ../../../ext/mlkem
+TEST_MLKEM = ../../../common/zmlkem.c ../../../common/zfips202.c ../../../common/zkeccak.c \
+	$(patsubst %,$(MLKEM_DIR)/%.c,kem indcpa polyvec poly ntt cbd reduce verify symmetric-shake) -DKYBER_K=3
 # sftp and scp, with a host directory for the card (tests/nsfs_posix.c)
 TEST_XFER = xfer.c sftp.c scp.c tests/nsfs_posix.c
 .PHONY: test
@@ -66,9 +82,14 @@ test:
 	/tmp/test_zlisten
 	$(HOSTCC) --std=gnu99 -O2 -Wall -o /tmp/test_authkeys tests/test_authkeys.c $(TEST_SSH)
 	/tmp/test_authkeys
-	$(HOSTCC) --std=gnu99 -O2 -w -I../ssh -o /tmp/test_ssh_server ../ssh/tests/test_ssh_server.c \
+	@# Twice: the client engine as netx builds it (SSH_PQ: the hybrid key
+	@# exchange), then as flash net does (classical, and the server's warning).
+	$(HOSTCC) --std=gnu99 -O2 -w -I../ssh -DSSH_PQ -o /tmp/test_ssh_server ../ssh/tests/test_ssh_server.c \
 		$(TEST_SSH)
 	/tmp/test_ssh_server
+	$(HOSTCC) --std=gnu99 -O2 -w -I../ssh -o /tmp/test_ssh_server_cl ../ssh/tests/test_ssh_server.c \
+		$(TEST_SSH)
+	/tmp/test_ssh_server_cl
 	$(HOSTCC) --std=gnu99 -O1 -g -fsanitize=address,undefined -Wall -I../../../common -o /tmp/test_xfer \
 		tests/test_xfer.c $(TEST_XFER)
 	/tmp/test_xfer

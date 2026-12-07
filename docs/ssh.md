@@ -12,11 +12,12 @@ Depends on the TRNG (`docs/trng.md`) and refuses to run without it.
 
 ## Algorithms
 
-One per slot, because that is what `sw/ext/monocypher` provides:
+One per slot, because that is what `sw/ext/monocypher` provides --
+but for the key exchange in `netx`:
 
 | Slot | Algorithm |
 |---|---|
-| kex | `curve25519-sha256` |
+| kex | `netx`: `mlkem768x25519-sha256`, then `curve25519-sha256`; flash `net`: `curve25519-sha256` |
 | host key | `ssh-ed25519` |
 | cipher | `chacha20-poly1305@openssh.com` |
 | mac | implicit in the AEAD |
@@ -24,6 +25,21 @@ One per slot, because that is what `sw/ext/monocypher` provides:
 
 There is therefore no algorithm negotiation worth the name — we send
 one name per slot and check the server's list contains it.
+
+**The key exchange in `netx`** (the card's net, docs/netx.md) offers
+`mlkem768x25519-sha256` (RFC 10042) first: ML-KEM-768 and X25519
+together, so a recording of the session stays safe while either holds
+(docs/mlkem.md). A server without it -- OpenSSH before 9.9 -- gets
+`curve25519-sha256`, and the client says, before anything is typed:
+
+    ssh: WARNING: this server offers no post-quantum key exchange; a recording of this session could be decrypted later
+
+**Flash `net` stays classical** (`curve25519-sha256` only): it is the
+fallback for boards without a card, and stays small; `netx` takes over
+from it whenever the card has one. Cryptography is never frozen
+(docs/freeze.md, rule 7): the up-to-date client is the one `update`
+replaces. `netx` is built with `SSH_PQ` and ML-KEM-768, ~14 KB more,
+and a 64 KB stack for ML-KEM's ~15 KB.
 
 **Monocypher has no AES**, so every `aes*-ctr` and `aes*-gcm` suite is
 unavailable and ChaCha20 is the only option. OpenSSH enables it by

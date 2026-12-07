@@ -19,7 +19,9 @@ cc --std=gnu99 -O2 -w -I"$COMMON" -o "$T/xfer_host" \
 	"$HERE/tests/xfer_host.c" "$HERE/tests/nsfs_posix.c" \
 	"$HERE/xfer.c" "$HERE/sftp.c" "$HERE/scp.c" \
 	"$HERE/../ssh/ssh_server.c" "$HERE/../ssh/ssh_wire.c" "$HERE/../ssh/ssh_crypto.c" \
-	"$COMMON/zsha256.c" "$MONO/monocypher.c" "$MONO/monocypher-ed25519.c" "$COMMON/z25519.c" || exit 1
+	"$COMMON/zsha256.c" "$MONO/monocypher.c" "$MONO/monocypher-ed25519.c" "$COMMON/z25519.c" \
+	"$COMMON/zmlkem.c" "$COMMON/zfips202.c" "$COMMON/zkeccak.c" -DKYBER_K=3 \
+	$(for f in kem indcpa polyvec poly ntt cbd reduce verify symmetric-shake; do echo "$HERE/../../../ext/mlkem/$f.c"; done) || exit 1
 
 R=$T/card
 L=$T/local
