@@ -204,6 +204,18 @@ static int publish(const char *net) {
 	return 0;
 }
 
+// Checked as members will check it, and nothing more.
+static int check_only(const char *net) {
+	char err[160];
+	fnet_list_t *check = fnet_scratch();
+	if (fnet_parse(net, (const uint8_t *)g_js, (uint32_t)g_len, check, err, sizeof(err))) {
+		say("fed: the list would be refused: %s", err);
+		return 1;
+	}
+	say("ok: %s can be added", net);
+	return 0;
+}
+
 // key=, sysop=, addr=, name= words: each set on the entry `who`.
 static bool fields(const char *who, int argc, char **argv, int from) {
 	char name[FNET_NAME_MAX + 2];
@@ -427,7 +439,11 @@ int fadmin(const fadmin_io_t *the_io, const char *network, int argc, char **argv
 	const char *net = cfg.networks[ni].name;
 	if (load_list(net) < 0) return 1;
 
-	if (!strcmp(cmd, "add")) {
+	if (!strcmp(cmd, "add") || !strcmp(cmd, "check-add")) {
+		// check-add: everything add checks, and the list it would make
+		// checked as members will -- and nothing published (a BBS's join
+		// form: a request reaches the sysop only if adding it would work)
+		bool dry = !strcmp(cmd, "check-add");
 		uint8_t id[32], pin[32];
 		char idh[65], pinh[65];
 		if (argc < 3) { say("usage: fed add NAME KEY-LINE [sysop=NAME] [addr=HOST:PORT]"); return 2; }
@@ -449,11 +465,11 @@ int fadmin(const fadmin_io_t *the_io, const char *network, int argc, char **argv
 			g_len = snprintf(g_js, sizeof(g_js), "{\"network\": \"%s\",\n \"nodes\": [\n  {\"id\": \"%s\", \"keys\": \"%s\", \"name\": \"%s\"}]}\n",
 				net, m.id, mypin, self);
 			if (!parse()) return 1;
-			say("%s's first list: this node on it too, as %s", net, self);
-			if (!strcmp(idh, m.id)) return fields(self, argc, argv, 3) ? publish(net) : 2;
+			if (!dry) say("%s's first list: this node on it too, as %s", net, self);
+			if (!strcmp(idh, m.id)) return fields(self, argc, argv, 3) ? (dry ? check_only(net) : publish(net)) : 2;
 		}
 		if (!add_entry(idh, pinh, name) || !fields(name, argc, argv, 3)) return 2;
-		return publish(net);
+		return dry ? check_only(net) : publish(net);
 	}
 	if (!strcmp(cmd, "set")) {
 		if (argc < 3) { say("usage: fed set NAME [sysop=NAME] [addr=HOST:PORT] [name=NEW] [key=KEY-LINE]"); return 2; }

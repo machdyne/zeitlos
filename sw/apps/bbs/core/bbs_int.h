@@ -7,6 +7,7 @@
  * bbs -- what the core's files share. Not for the platforms.
  */
 #include "bbs.h"
+#include "../../../common/zjson.h"
 
 // ------------------------------------------------------------------
 // configuration: <datadir>/bbs.cfg, "key: value" lines (cfg.c)
@@ -191,6 +192,18 @@ int fed_mail(const msg_t *m, const char *body, uint32_t blen, int sig);
 // What signing with FED_ALG_* costs on this node, in seconds, as fed said
 // (0 until it has); -1 if bbs.cfg does not allow it or fed cannot sign with it.
 int fed_sign_cost(int alg);
+// A question to fed whose answer comes later (the sysop's network
+// screens): fn(node, tag, the answer's line, its data) -- the line "ERR
+// fed is not connected" if the link drops first. ASK_DATA: an answer "OK
+// n" with n bytes after it (LIST); ASK_DATA2: "OK code n" (ADMIN).
+enum { ASK_LINE, ASK_DATA, ASK_DATA2 };
+typedef void (*fed_answer_fn)(int node, uint32_t tag, const char *line, const char *data, uint32_t len);
+bool fed_ask(int node, uint32_t tag, int kind, const char *req, fed_answer_fn fn);
+// Does this BBS's fed hold the network's publisher key -- and which is it
+// ("slh-dsa-sha2-128s:<hex>"); NULL if not, or not known yet.
+const char *fed_publisher(void);
+const char *fed_key_line(void);              // this node's key line; "" not yet known
+bool fed_up(void);
 // An OBJ line's labels ("ml-dsa-65,ed25519 radio air", "unsigned") as IDX_* bits.
 uint32_t fed_labels(const char *s);
 bool fed_node_known(const char *name);		// a node in the network's list, by name
@@ -241,6 +254,9 @@ typedef enum {
 	N_ARRIVE,          // after login: what is new, last callers, one-liners (social.c)
 	N_ONELINERS, N_ONELINER_ADD, N_ONELINER_DEL,
 	N_AREAS_BAR,       // the forum list, a bar on one
+	// network.c: joining the network, and the sysop's network screens
+	N_JOIN, N_JOIN_LINE, N_JOIN_NAME, N_JOIN_ADDR, N_JOIN_SYSOP, N_JOIN_WAIT, N_JOIN_CONFIRM,
+	N_NET_WAIT, N_NET, N_NET_CONFIRM, N_NET_REVIEW,
 	N_BYE,             // closing once the output has gone
 } nstate_t;
 
@@ -329,6 +345,12 @@ typedef struct {
 	bool rd_jump, rd_help;             // J: a number being typed (rd_go); ?: the keys shown
 	char rd_go[8];
 
+	// network.c: the join form; the sysop's network screens
+	struct { char line[140], name[34], addr[80], sysop[40]; } jn;
+	uint32_t net_tag;                  // the question to fed this node waits on
+	int net_req;                       // the join request on the screen
+	char net_confirm;                  // N_NET_CONFIRM: 'D' disable, 'E' enable, 'X' remove, 'Y' approve
+
 	// sysop: the user being edited
 	user_t edit;
 
@@ -347,6 +369,26 @@ void reader_show(node_t *n, int a, int num);
 void reader_write(node_t *n, int a);
 bool reader_can_read(node_t *n, int a);
 bool reader_can_write(node_t *n, int a);
+
+// network.c: joining the network (any user, by SSH), and the sysop's
+// screens: the node list, disabling and removing, the join requests
+void join_show(node_t *n);
+void sysop_menu(node_t *n);                  // session.c: the sysop's menu again
+void network_show(node_t *n);
+void network_key(node_t *n, uint32_t k);
+void network_field(node_t *n);
+int join_pending(void);                      // join requests waiting for the sysop
+
+// social.c: small text files, a record a line, fields separated by tabs.
+// tab_load(): the last `max` lines (pointers into one shared buffer, good
+// until the next tab_load); tab_store(): those lines and one more, the
+// last `keep` of them, written to a new file and renamed into place.
+int tab_load(const char *rel, char **lines, int max);
+void tab_store(const char *rel, char **lines, int k, const char *more, int keep);
+void tab_field(const char *line, int f, char *out, size_t cap);
+void tab_flat(char *dst, size_t cap, const char *src);    // no tabs, no line ends
+const char *fed_self(void);                  // this node's id (64 hex); "" not yet known
+zjson_tok_t *fed_tokens(int *cap);           // the link's JSON tokens, for a moment's parsing
 
 // social.c: around a call
 void notice_show(node_t *n);           // text/notice.txt, framed, on the welcome screen
@@ -372,7 +414,7 @@ void ui_begin(node_t *n, int id);
 void ui_add(node_t *n, char key, const char *label, const char *right);
 void ui_draw(node_t *n, int row, const char *status);
 uint32_t ui_key(node_t *n, uint32_t k);
-enum { UI_MAIN = 1, UI_PROFILE, UI_SYSOP, UI_FORUMS };
+enum { UI_MAIN = 1, UI_PROFILE, UI_SYSOP, UI_FORUMS, UI_NETWORK };
 
 // msglist.c: the message list of forum a (0: the mail), the bar on `num`
 // (0: the first new one, else the last)

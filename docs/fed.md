@@ -232,11 +232,15 @@ the publisher already trusts. So joining is not a protocol message:
 1. On the new node, `fed key` prints its key line and fingerprint, without
    starting it.
 2. Its sysop sends the line to the publisher over a channel the publisher
-   trusts -- for Machdyne, the BBS itself -- and they compare fingerprints.
-3. The publisher runs `fed add NAME LINE [sysop=S] [addr=H:P]`. Every
-   member takes the new list at its next session.
+   trusts. **Through the publisher's BBS**, that is a form: `J` on its
+   main menu, by SSH, checked by fed before the publisher sees it; the
+   publisher approves with one key, and the new node's sysop gets a
+   letter with the two lines below ([bbs.md](bbs.md), "The network").
+3. The publisher runs `fed add NAME LINE [sysop=S] [addr=H:P]` -- or its
+   BBS does, on approval. Every member takes the new list at its next
+   session.
 4. On the new node: `fed.cfg` (`network:` with the publisher key, `peer:`
-   with the publisher's key line), then start `fed`.
+   with the publisher's key line and address), then start `fed`.
 
 A node that tries before it is listed is refused, and waits before trying
 again -- doubling from 30 seconds to at most ten minutes.
@@ -643,6 +647,12 @@ MAIL <node> <type> <len> [sig=NAME]\n then the letter -- sealed to that node, pu
 OPEN <len>\n then a sealed payload
     -> OK <len>\n then the letter | ERR not a letter to this node, or tampered with\n
 CANCELLED <id>\n             -> OK yes | OK no
+PUBLISHER <network>\n        -> OK yes <alg>:<key> | OK no   this node holds the network's publisher key?
+ADMIN <network> <command> <words>\n
+    -> OK <code> <len>\n then what it said: one of the commands below, run
+       by the running fed -- add, set, remove, nodes, and check-add (all
+       that add checks, the new list checked as members will, nothing
+       published). code: 0 done, 1 refused, 2 used wrongly
 ```
 
 **Delivery is at least once**: an object counts as delivered when its
@@ -745,7 +755,7 @@ The code is `sw/apps/fed`:
 | `live_mail.py` | 11 | keys spreading by themselves; a letter only its node can open |
 | `live_cancel.py` | 11 | authors, others, moderators; a cancel before its target |
 | `live_profile.py` | 14 | a mixed network: required signatures, the network's limit, link limits at either end |
-| `live_admin.py` | 21 | the commands; a list saved and loaded; the publisher key replaced, and members following |
+| `live_admin.py` | 32 | the commands; the same through ADMIN, and every refusal check-add makes; a list saved and loaded; the publisher key replaced, and members following |
 
 `tests/gen_fed_vectors.py`, `gen_handshake_kat.py` and `gen_mail_kat.py`
 regenerate the known answers.

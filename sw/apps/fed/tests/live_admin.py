@@ -38,6 +38,38 @@ try:
     bad = bytearray(open(save, "rb").read()); bad[-5] ^= 1
     open(save + ".bad", "wb").write(bytes(bad))
     ck(net.run("r", "list", "load", save + ".bad").returncode != 0, "a record whose signature fails: refused")
+    # the same commands through the local interface: a BBS's sysop screens
+    from fedlive import Client
+    ca, cb = Client(net.dirs["a"]), Client(net.dirs["b"])
+    def admin(c, words):
+        l = c.req("ADMIN t " + words)
+        if not l or not l.startswith("OK "): return None, l
+        code, n = l.split(" ")[1:3]
+        return int(code), c.data(int(n)).decode()
+    pa = ca.req("PUBLISHER t")
+    ck(pa and pa.startswith("OK yes slh-dsa-sha2-128s:") and pa.split(" ")[2] in open(os.path.join(net.dirs["a"], "fed.cfg")).read()
+       and cb.req("PUBLISHER t") == "OK no", "PUBLISHER: a holds t's key -- and says which -- b does not")
+    before = net.run("a", "nodes").stdout
+    code, out = admin(ca, "check-add rr %s sysop=rita" % net.lines["r"])
+    ck(code == 0 and "can be added" in out, "ADMIN check-add: r could be added (%s)" % out)
+    time.sleep(1)
+    ck(net.run("a", "nodes").stdout == before, "and nothing was published")
+    code, out = admin(ca, "check-add bea %s" % net.lines["r"])
+    ck(code == 1 and "on the list already" in out, "check-add: a name taken -- refused, said why")
+    code, out = admin(ca, "check-add other %s" % net.lines["b"])
+    ck(code == 1 and "on the list already, as bea" in out, "check-add: a node on the list already, under another name")
+    code, out = admin(ca, "check-add x zfed2:00:11")
+    ck(code == 1 and "not a key line" in out, "check-add: not a key line")
+    code, out = admin(ca, "check-add Bad_Name %s" % net.lines["r"])
+    ck(code == 1 and "a name is" in out, "check-add: a name the list cannot hold")
+    code, out = admin(ca, "add rr %s sysop=rita" % net.lines["r"])
+    ck(code == 0 and "published" in out and "rita" in net.run("a", "nodes").stdout, "ADMIN add: published, as fed add does")
+    code, out = admin(cb, "add zz %s" % net.lines["r"])
+    ck(code == 1 and "does not hold" in out, "ADMIN add on a node without the publisher key: refused")
+    code, out = admin(ca, "remove rr")
+    ck(code == 0 and "rita" not in net.run("a", "nodes").stdout, "ADMIN remove")
+    code, out = admin(ca, "publisher keygen")
+    ck(code == 2, "ADMIN: only the list's commands -- no keygen, no trust")
     # the publisher key replaced: the old one moved away, a new one made, trusted
     os.rename(os.path.join(net.dirs["a"], "publisher.key"), os.path.join(net.dirs["a"], "publisher.old"))
     out = net.run("a", "publisher", "keygen").stdout

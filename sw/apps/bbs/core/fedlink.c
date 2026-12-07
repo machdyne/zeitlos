@@ -44,7 +44,7 @@
 #define NAMES_MAX   200
 #define BACK        500					// messages looked through for a repeat or a parent
 
-enum { Q_KEY = 1, Q_SUB, Q_PUB, Q_MAIL, Q_OPEN, Q_CANCELLED, Q_COST };
+enum { Q_KEY = 1, Q_SUB, Q_PUB, Q_MAIL, Q_OPEN, Q_CANCELLED, Q_COST, Q_PUBLISHER, Q_ASK };
 
 static bool fl_up;
 static uint8_t fl_in[FL_IN_MAX];
@@ -53,6 +53,12 @@ static uint8_t fl_out[FL_OUT_MAX];
 static uint32_t fl_out_head, fl_out_len;
 static char fl_self[65];					// this node's key, from KEY
 static char fl_sid[17], fl_node[33];		// ... its short id (its mail topic) and name
+static char fl_line[160];					// ... its key line
+static char fl_pubkey[100];					// the publisher key, if this node holds it ("" not)
+// questions whose answers go back to a node's screen (fed_ask), in order
+#define ASKS 8
+static struct { fed_answer_fn fn; int node; uint32_t tag; int kind; } fl_ask[ASKS];
+static int fl_nask;
 // a letter handed to fed to OPEN: acknowledged once it is stored
 static struct { bool on; uint32_t pos, time, flags; char id[65], origin[65]; } fl_open;
 // What signing costs here, per FED_ALG_*, from COST: seconds; -1 fed
@@ -689,6 +695,26 @@ static void reply_line(const char *l) {
 			size_t nl = strcspn(nm, " ");
 			if (nl == 1 && nm[0] == '-') nl = 0;
 			if (nl < sizeof(fl_node)) { memcpy(fl_node, nm, nl); fl_node[nl] = 0; } else fl_node[0] = 0;
+			// then the key line, up to its space
+			const char *kl = nm + nl;
+			if (*kl == ' ') kl++;
+			size_t kll = strcspn(kl, " ");
+			if (kll < sizeof(fl_line) && !strncmp(kl, "zfed2:", 6)) { memcpy(fl_line, kl, kll); fl_line[kll] = 0; }
+		}
+	}
+	else if (req == Q_PUBLISHER) {
+		// "OK yes <alg>:<key>" -- this node can add nodes to the list
+		if (!strncmp(l, "OK yes ", 7)) snprintf(fl_pubkey, sizeof(fl_pubkey), "%.99s", l + 7);
+		else fl_pubkey[0] = 0;
+	}
+	else if (req == Q_ASK) {
+		// a one-line answer (the data-carrying ones are taken in bbs_fed_input)
+		if (fl_nask) {
+			fed_answer_fn fn = fl_ask[0].fn;
+			int node = fl_ask[0].node;
+			uint32_t tag = fl_ask[0].tag;
+			memmove(fl_ask, fl_ask + 1, sizeof(fl_ask[0]) * (size_t)--fl_nask);
+			fn(node, tag, l, NULL, 0);
 		}
 	}
 	else if (req == Q_COST) {
@@ -742,7 +768,36 @@ const char *bbs_fed_target(void) {
 	return bbs_fed_network[0] ? bbs_cfg.fed : "";
 }
 
+// Every question still waiting: answered "not connected" -- a screen
+// waiting for fed is never left waiting for ever.
+static void asks_fail(void) {
+	while (fl_nask) {
+		fed_answer_fn fn = fl_ask[0].fn;
+		int node = fl_ask[0].node;
+		uint32_t tag = fl_ask[0].tag;
+		memmove(fl_ask, fl_ask + 1, sizeof(fl_ask[0]) * (size_t)--fl_nask);
+		fn(node, tag, "ERR fed is not connected", NULL, 0);
+	}
+}
+
+bool fed_ask(int node, uint32_t tag, int kind, const char *req, fed_answer_fn fn) {
+	if (!fl_up || fl_nask >= ASKS || !fl_put(req, (uint32_t)strlen(req), Q_ASK)) return false;
+	fl_ask[fl_nask].fn = fn;
+	fl_ask[fl_nask].node = node;
+	fl_ask[fl_nask].tag = tag;
+	fl_ask[fl_nask].kind = kind;
+	fl_nask++;
+	return true;
+}
+
+const char *fed_publisher(void) { return fl_pubkey[0] ? fl_pubkey : NULL; }
+const char *fed_key_line(void) { return fl_line; }
+const char *fed_self(void) { return fl_self; }
+zjson_tok_t *fed_tokens(int *cap) { *cap = FL_TOKENS; return fl_tok; }
+bool fed_up(void) { return fl_up; }
+
 void bbs_fed_up(bool up) {
+	asks_fail();
 	fl_up = up;
 	fl_in_len = 0;
 	fl_out_head = fl_out_len = 0;
@@ -754,6 +809,13 @@ void bbs_fed_up(bool up) {
 	if (!up) return;
 	char sub[200];
 	fl_put("KEY\n", 4, Q_KEY);
+	{
+		// can this node add nodes to its network's list (the sysop's screens)?
+		char l[60];
+		int ln = snprintf(l, sizeof(l), "PUBLISHER %s\n", bbs_fed_network);
+		fl_pubkey[0] = 0;
+		fl_put(l, (uint32_t)ln, Q_PUBLISHER);
+	}
 	// what each signature bbs.cfg allows costs here, or whether fed can at all
 	fl_costqn = 0;
 	for (int i = 0; i < FED_ALGS; i++) {
@@ -822,6 +884,21 @@ void bbs_fed_input(const uint8_t *d, uint32_t n) {
 			got_letter((const char *)fl_in + used, ln);
 			used += ln;
 			if (fl_open.on) { ack(fl_open.pos); fl_open.on = false; }
+		} else if (fl_qn && fl_q[0] == Q_ASK && fl_nask && fl_ask[0].kind != ASK_LINE && !strncmp(line, "OK ", 3)) {
+			// an answer with data after it: "OK n" (LIST) or "OK code n" (ADMIN)
+			char *e;
+			unsigned long a1 = strtoul(line + 3, &e, 10), ln = fl_ask[0].kind == ASK_DATA2 ? strtoul(e, NULL, 10) : a1;
+			if (ln > FL_IN_MAX - 600) { bbs_logf("fed: an answer too big -- the link is reset"); bbs_fed_up(false); return; }
+			if (fl_in_len < used + ln) return;			// the rest is on its way
+			memmove(fl_q, fl_q + 1, (size_t)--fl_qn);
+			fl_wait_since = plat_ms();
+			fed_answer_fn fn = fl_ask[0].fn;
+			int node = fl_ask[0].node;
+			uint32_t tag = fl_ask[0].tag;
+			memmove(fl_ask, fl_ask + 1, sizeof(fl_ask[0]) * (size_t)--fl_nask);
+			// the data handed over as it is in the buffer: copied by whoever keeps it
+			fn(node, tag, line, (const char *)fl_in + used, (uint32_t)ln);
+			used += (uint32_t)ln;
 		} else if (!strcmp(line, "HIST END")) {
 			if (fl_hist[0]) topics_taken();
 		} else {

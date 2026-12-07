@@ -149,8 +149,11 @@ sudo ufw enable
 ## 8. Adding a node -- another server, or a Zeitlos board
 
 1. **The new node's key line:** `sudo fed key` on a server, `run fed
-   key` on a board. Compare fingerprints with its sysop.
-2. **On the publisher:** `sudo fed add newnode <its key line>`.
+   key` on a board.
+2. **On the publisher:** its sysop asks on your BBS (`J`, "Join the
+   network", by SSH), and you approve under Sysop, Network, `R` -- they
+   get a letter with the lines for their `fed.cfg`. Or by hand, after
+   comparing fingerprints: `sudo fed add newnode <its key line>`.
 3. **On the new node:** its `fed.cfg` as in step 3 ("Joining"), and its
    BBS as in step 4. On a board the files ship ready in `/data/fed` and
    `/data/bbs`: fill in the three commented lines of `/data/fed/fed.cfg`,

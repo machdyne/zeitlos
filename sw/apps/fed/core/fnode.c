@@ -22,6 +22,7 @@
 #include "fnet.h"
 #include "fmail.h"
 #include "fradio.h"
+#include "fadmin.h"
 #include "../../../common/zsha256.h"
 #include "../../../common/zjson.h"
 #include "../../../common/zplat.h"
@@ -922,6 +923,114 @@ static int cost(const char *name) {
 	return -1;
 }
 
+// -- fed's commands, run here: ADMIN (a BBS's sysop screens) --
+//
+// fadmin.c is what `fed add` runs; it asks the running fed for KEY, LIST
+// and PUB. Here those are answered in-process, so the BBS and the command
+// line edit a list the same way, checked the same way.
+
+static char g_admin_out[4096];
+static int g_admin_len;
+
+static void admin_out(const char *line, void *ctx) {
+	(void)ctx;
+	int l = (int)strlen(line);
+	if (g_admin_len + l + 2 > (int)sizeof(g_admin_out)) return;
+	memcpy(g_admin_out + g_admin_len, line, (size_t)l);
+	g_admin_len += l;
+	g_admin_out[g_admin_len++] = '\n';
+}
+
+static int key_reply(char *reply, int cap) {
+	char h[65], sid[17], ln[FKEYS_LINE + 1], algs[160];
+	fbundle_t b;
+	uint32_t bl;
+	const uint8_t *bb = fkeys_bundle(&bl);
+	int m = 0;
+	algs[0] = 0;
+	if (!fbundle_parse(bb, bl, &b))
+		for (int i = 0; i < b.n; i++) m += snprintf(algs + m, sizeof(algs) - (size_t)m, "%s%s", m ? "," : "", b.k[i].name);
+	fobj_hex(fkeys_id(), 32, h);
+	fobj_short_id(fkeys_id(), sid);
+	fkeys_line(ln);
+	return snprintf(reply, (size_t)cap, "OK %s %s %s %s %s\n", h, sid, g_cfg.name[0] ? g_cfg.name : "-", ln, algs);
+}
+
+static int admin_request(const char *req, const uint8_t *payload, int plen, char *line, int lcap,
+		uint8_t *data, int dcap, void *ctx) {
+	(void)ctx;
+	char w[8][FOBJ_TOPIC_MAX + 1];
+	int k = 0;
+	for (const char *s = req; *s && *s != '\n' && k < 8; ) {
+		while (*s == ' ') s++;
+		size_t l = strcspn(s, " \n");
+		if (!l) break;
+		snprintf(w[k++], sizeof(w[0]), "%.*s", (int)l, s);
+		s += l;
+	}
+	line[0] = 0;
+	if (k == 1 && !strcmp(w[0], "KEY")) key_reply(line, lcap);
+	else if (k == 2 && !strcmp(w[0], "LIST")) {
+		int nn = -1, n = 0;
+		for (int i = 0; i < g_cfg.nnetworks; i++) if (!strcmp(g_cfg.networks[i].name, w[1])) nn = i;
+		if (nn < 0) { snprintf(line, (size_t)lcap, "ERR this node does not follow a network called %s", w[1]); return 0; }
+		char topic[FOBJ_TOPIC_MAX + 1];
+		fobj_t o;
+		fsigs_t sg;
+		list_topic(nn, topic, sizeof(topic));
+		int got = fstore_state_get(topic, g_cfg.networks[nn].publisher, "list", g_rec, sizeof(g_rec));
+		if (got > 0 && !fstore_rec_parse(g_rec, (uint32_t)got, 0, &o, &sg) && (int)o.len <= dcap) {
+			memcpy(data, o.payload, o.len);
+			n = (int)o.len;
+		}
+		snprintf(line, (size_t)lcap, "OK %d", n);
+		return n;
+	} else if (k == 7 && !strcmp(w[0], "PUB")) {
+		publish(w[1], w[2], w[3], w[4], w[5], payload, (uint32_t)plen, NULL, false, line, lcap);
+	} else snprintf(line, (size_t)lcap, "ERR not here");
+	line[strcspn(line, "\n")] = 0;
+	return 0;
+}
+
+static bool admin_cfg(char *text, int cap, void *ctx) {
+	(void)ctx;
+	char p[200];
+	snprintf(p, sizeof(p), "%s/fed.cfg", g_dir);
+	int h = plat_open(p, PLAT_READ);
+	if (h < 0) return false;
+	int n = plat_read(h, text, cap - 1);
+	plat_close(h);
+	if (n < 0) return false;
+	text[n] = 0;
+	return true;
+}
+static bool admin_no_seed(uint8_t seed[32], void *ctx) { (void)seed; (void)ctx; return false; }
+static bool admin_no_cfg(const char *text, void *ctx) { (void)text; (void)ctx; return false; }
+static bool admin_no_secret(const char *name, const char *text, void *ctx) { (void)name; (void)text; (void)ctx; return false; }
+static int admin_no_read(const char *path, uint8_t *buf, int cap, void *ctx) { (void)path; (void)buf; (void)cap; (void)ctx; return -1; }
+static bool admin_no_write(const char *path, const uint8_t *buf, int n, void *ctx) { (void)path; (void)buf; (void)n; (void)ctx; return false; }
+
+// Only what a sysop screen needs: the list read, and changed.
+static int admin(const char *network, int argc, char **argv) {
+	static const fadmin_io_t io = {
+		admin_request, admin_no_seed, false, admin_cfg, admin_no_cfg, admin_no_secret,
+		admin_no_read, admin_no_write, admin_out, "", "", "", NULL };
+	g_admin_len = 0;
+	const char *cmd = argv[0];
+	if (strcmp(cmd, "add") && strcmp(cmd, "check-add") && strcmp(cmd, "remove") && strcmp(cmd, "set") && strcmp(cmd, "nodes")) {
+		admin_out("fed: ADMIN takes add, check-add, set, remove, nodes", NULL);
+		return 2;
+	}
+	int r = fadmin(&io, network, argc, argv);
+	if (strcmp(cmd, "nodes")) {
+		char l[160];
+		snprintf(l, sizeof(l), "fed: %s %s through the local interface%s", cmd, argc > 1 ? argv[1] : "",
+			r ? ": refused" : !strcmp(cmd, "check-add") ? ": it could be added" : "");
+		plat_log(l);
+	}
+	return r;
+}
+
 // -- mail between nodes (docs/fed.md, "Mail") --
 
 // A node by its id (64 hex), short id (16 hex), or name in a network's
@@ -1221,7 +1330,7 @@ void fnode_client_input(int id, const uint8_t *d, uint32_t n) {
 		uint8_t *nl = memchr(c->in, '\n', c->in_len);
 		if (!nl) return;
 		uint32_t ll = (uint32_t)(nl - c->in);
-		char line[256];
+		char line[512];						// ADMIN carries a key line: ~300
 		if (ll >= sizeof(line)) { say(c, "ERR line too long\n", 18); c->in_len = 0; return; }
 		memcpy(line, c->in, ll);
 		line[ll] = 0;
@@ -1327,24 +1436,37 @@ void fnode_client_input(int id, const uint8_t *d, uint32_t n) {
 		} else if (k == 3 && !strcmp(a[0], "SIGN")) {
 			r = sign_again(a[1], a[2], reply, sizeof(reply));
 			say(c, reply, r);
+		} else if (k >= 3 && !strcmp(a[0], "ADMIN")) {
+			// ADMIN <network> <command> <words>: one of fed's commands, run
+			// here (`fed add`, `remove`, `nodes`, and check-add) -- for a
+			// BBS's sysop screens. OK <code> <len>, then what it said.
+			r = admin(a[1], k - 2, a + 2);
+			char head[40];
+			int hl = snprintf(head, sizeof(head), "OK %d %d\n", r, g_admin_len);
+			say(c, head, hl);
+			say_raw(c, g_admin_out, g_admin_len);
+		} else if (k == 2 && !strcmp(a[0], "PUBLISHER")) {
+			// does this node hold the network's publisher key?
+			int nn = -1;
+			for (int i = 0; i < g_cfg.nnetworks; i++) if (!strcmp(g_cfg.networks[i].name, a[1])) nn = i;
+			// -- and with it, the key members trust: what a joining node's
+			// fed.cfg needs, for the BBS's letter
+			uint8_t sk[64];
+			bool yes = nn >= 0 && publisher_key(nn, sk);
+			crypto_wipe(sk, sizeof(sk));
+			if (yes) {
+				char pkh[65];
+				fobj_hex(g_cfg.networks[nn].publisher, 32, pkh);
+				r = snprintf(reply, sizeof(reply), "OK yes %s:%s\n", g_cfg.networks[nn].alg, pkh);
+				say(c, reply, r);
+			} else say(c, "OK no\n", 6);
 		} else if (k == 2 && !strcmp(a[0], "COST")) {
 			int s = cost(a[1]);
 			r = s < 0 ? snprintf(reply, sizeof(reply), "OK 0 nosign\n") : snprintf(reply, sizeof(reply), "OK %d sign\n", s);
 			say(c, reply, r);
 		} else if (k == 1 && !strcmp(a[0], "KEY")) {
 			// this node's id, short id, name, key line and algorithms
-			char h[65], sid[17], ln[FKEYS_LINE + 1], algs[160];
-			fbundle_t b;
-			uint32_t bl;
-			const uint8_t *bb = fkeys_bundle(&bl);
-			int m = 0;
-			algs[0] = 0;
-			if (!fbundle_parse(bb, bl, &b))
-				for (int i = 0; i < b.n; i++) m += snprintf(algs + m, sizeof(algs) - (size_t)m, "%s%s", m ? "," : "", b.k[i].name);
-			fobj_hex(fkeys_id(), 32, h);
-			fobj_short_id(fkeys_id(), sid);
-			fkeys_line(ln);
-			r = snprintf(reply, sizeof(reply), "OK %s %s %s %s %s\n", h, sid, g_cfg.name[0] ? g_cfg.name : "-", ln, algs);
+			r = key_reply(reply, sizeof(reply));
 			say(c, reply, r);
 		} else if (k == 2 && !strcmp(a[0], "ACK")) {
 			uint32_t p = (uint32_t)strtoul(a[1], NULL, 10);

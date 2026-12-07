@@ -305,7 +305,9 @@ void field(node_t *n, nstate_t st, const char *prompt, int max, bool mask, const
 	out_mci(n, prompt);
 	n->field_on = true;
 	n->field_mask = mask;
-	n->field_max = max > 0 && max < FIELD_MAX / 4 ? max : FIELD_MAX / 4;
+	// in characters; the bytes are checked as each is typed, so a field of
+	// 4-byte characters stops when its buffer is full (a key line: 135)
+	n->field_max = max > 0 && max < FIELD_MAX ? max : FIELD_MAX / 4;
 	n->field[0] = 0;
 	if (prefill && *prefill) {
 		utf8_copy(n->field, sizeof(n->field), prefill);
@@ -520,6 +522,9 @@ static void who_line(node_t *n, int i, char *out, size_t cap) {
 	case N_MENU: case N_ANYKEY: case N_ARRIVE: doing = "at the menu"; break;
 	case N_ONELINERS: case N_ONELINER_ADD: case N_ONELINER_DEL: doing = "at the one-liners"; break;
 	case N_AREAS_BAR: doing = "reading messages"; break;
+	case N_JOIN: case N_JOIN_LINE: case N_JOIN_NAME: case N_JOIN_ADDR: case N_JOIN_SYSOP: case N_JOIN_WAIT:
+	case N_JOIN_CONFIRM: doing = "asking to join"; break;
+	case N_NET_WAIT: case N_NET: case N_NET_CONFIRM: case N_NET_REVIEW: doing = "in the sysop's menu"; break;
 	case N_AREA_MENU: case N_READ: doing = "reading messages"; break;
 	case N_POST_TO: case N_POST_SUBJ: case N_QUOTE_ASK: case N_SEND: case N_EDIT: case N_ZETTA: doing = "writing a message"; break;
 	case N_BYE: doing = "leaving"; break;
@@ -861,7 +866,7 @@ void item(node_t *n, char key, const char *what) {
 }
 
 void show_menu(node_t *n) {
-	char right[100], cn[4][8];
+	char right[100], cn[5][8];
 	set_state(n, N_MENU);
 	n->scan = n->scan_me = false;
 	n->ui_n = 0;
@@ -889,7 +894,12 @@ void show_menu(node_t *n) {
 	ui_add(n, 'W', "Who is online", cn[3]);
 	ui_add(n, 'U', "Users", NULL);
 	ui_add(n, 'P', "Profile and terminal", NULL);
-	if (n->user.flags & USER_F_SYSOP) ui_add(n, 'S', "Sysop", NULL);
+	if (fed_publisher()) ui_add(n, 'J', "Join the network with your node", NULL);
+	if (n->user.flags & USER_F_SYSOP) {
+		int j = join_pending();
+		snprintf(cn[4], sizeof(cn[4]), "%d", j > 999 ? 999 : j);
+		ui_add(n, 'S', "Sysop", j ? cn[4] : NULL);
+	}
 	ui_add(n, 'G', "Goodbye", NULL);
 	ui_draw(n, 4, NULL);
 }
@@ -902,6 +912,9 @@ static void menu_key(node_t *n, uint32_t k) {
 		return;
 	case 'Y':
 		replies_start(n);
+		return;
+	case 'J':
+		if (fed_publisher()) join_show(n);
 		return;
 	case 'C':
 		callers_show(n);
@@ -1039,6 +1052,13 @@ static void sysop_show(node_t *n) {
 	ui_begin(n, UI_SYSOP);
 	ui_add(n, 'U', "A user: level, password, disable", NULL);
 	ui_add(n, 'K', "Disconnect a node", NULL);
+	if (fed_publisher()) {
+		// the network's list is this BBS's to keep: its nodes, and who asks to join
+		static char cnt[8];
+		int j = join_pending();
+		snprintf(cnt, sizeof(cnt), "%d", j);
+		ui_add(n, 'N', "Network: nodes, join requests", j ? cnt : NULL);
+	}
 	ui_add(n, 'Q', "Back to the menu", NULL);
 	ui_draw(n, 5, NULL);
 }
@@ -1062,9 +1082,14 @@ static void sys_user_show(node_t *n) {
 	key_prompt(n, "|15Your choice|07: ");
 }
 
+void sysop_menu(node_t *n) { sysop_show(n); }
+
 static void sysop_key(node_t *n, uint32_t k) {
 	if (!(k = ui_key(n, k))) return;
 	switch (upper(k)) {
+	case 'N':
+		if (fed_publisher()) network_show(n);
+		return;
 	case 'U': out_nl(n); field(n, N_SYS_PICK, "|15Handle|07: ", BBS_HANDLE_MAX, false, NULL); return;
 	case 'K': out_nl(n); field(n, N_SYS_KICK, "|15Node|07: ", 2, false, NULL); return;
 	case 'Q': case K_ESC: show_menu(n); return;
@@ -1204,6 +1229,9 @@ static void on_field(node_t *n) {
 	case N_ONELINER_ADD: case N_ONELINER_DEL:
 		oneliners_field(n);
 		return;
+	case N_JOIN_LINE: case N_JOIN_NAME: case N_JOIN_ADDR: case N_JOIN_SYSOP:
+		network_field(n);
+		return;
 	default:
 		reader_field(n);
 		return;
@@ -1224,6 +1252,8 @@ static void on_key(node_t *n, uint32_t k) {
 		return;
 	case N_NEW_CONFIRM: new_confirm(n, k); return;
 	case N_ARRIVE: arrive_key(n, k); return;
+	case N_JOIN: case N_JOIN_CONFIRM: case N_NET: case N_NET_CONFIRM: case N_NET_REVIEW: network_key(n, k); return;
+	case N_JOIN_WAIT: case N_NET_WAIT: return;			// waiting for fed
 	case N_ONELINERS: oneliners_key(n, k); return;
 	case N_PROFILE: profile_key(n, k); return;
 	case N_SYSOP: sysop_key(n, k); return;

@@ -28,7 +28,7 @@
 static char sbuf[8192];
 
 // The file's lines into lines[], at most `max`, the LAST ones kept; how many.
-static int load(const char *rel, char **lines, int max) {
+int tab_load(const char *rel, char **lines, int max) {
 	char p[BBS_PATH_MAX];
 	sbuf[0] = 0;
 	if (!bbs_path(p, rel)) return 0;
@@ -53,7 +53,7 @@ static int load(const char *rel, char **lines, int max) {
 }
 
 // The lines, and one more, written back: the last `keep` of them.
-static void store(const char *rel, char **lines, int k, const char *more, int keep) {
+void tab_store(const char *rel, char **lines, int k, const char *more, int keep) {
 	char p[BBS_PATH_MAX], tmp[BBS_PATH_MAX], tr[48];
 	snprintf(tr, sizeof(tr), "%s.new", rel);
 	if (!bbs_path(p, rel) || !bbs_path(tmp, tr)) return;
@@ -71,7 +71,7 @@ static void store(const char *rel, char **lines, int k, const char *more, int ke
 }
 
 // A field of a stored line, by number (0-based), into out.
-static void field_of(const char *line, int f, char *out, size_t cap) {
+void tab_field(const char *line, int f, char *out, size_t cap) {
 	const char *s = line;
 	for (int i = 0; i < f && s; i++) { s = strchr(s, '\t'); if (s) s++; }
 	if (!s) { out[0] = 0; return; }
@@ -82,7 +82,7 @@ static void field_of(const char *line, int f, char *out, size_t cap) {
 }
 
 // Text for a stored line: no tabs, no line ends.
-static void flat(char *dst, size_t cap, const char *src) {
+void tab_flat(char *dst, size_t cap, const char *src) {
 	utf8_copy(dst, cap, src);
 	for (char *p = dst; *p; p++) if (*p == '\t' || *p == '\n' || *p == '\r') *p = ' ';
 }
@@ -129,7 +129,7 @@ static int shown_chars(const char *s) {
 
 void notice_show(node_t *n) {
 	char *lines[24];
-	int k = load("text/notice.txt", lines, 24);
+	int k = tab_load("text/notice.txt", lines, 24);
 	if (!k) return;
 	const char *title = NULL;
 	if (!strncmp(lines[0], "# ", 2)) { title = lines[0] + 2; memmove(lines, lines + 1, sizeof(char *) * (size_t)--k); }
@@ -168,23 +168,23 @@ void notice_show(node_t *n) {
 
 void callers_add(node_t *n) {
 	char *lines[CALLERS_KEEP], line[200], h[USER_HANDLE_BYTES], loc[sizeof(n->user.location)];
-	int k = load("callers", lines, CALLERS_KEEP);
-	flat(h, sizeof(h), n->user.handle);
-	flat(loc, sizeof(loc), n->user.location);
+	int k = tab_load("callers", lines, CALLERS_KEEP);
+	tab_flat(h, sizeof(h), n->user.handle);
+	tab_flat(loc, sizeof(loc), n->user.location);
 	snprintf(line, sizeof(line), "%u\t%s\t%s\t%s", (unsigned)plat_now(), h, loc, n->transport);
-	store("callers", lines, k, line, CALLERS_KEEP);
+	tab_store("callers", lines, k, line, CALLERS_KEEP);
 }
 
 // The last `max` callers, newest first, from the cursor's row on.
 static void callers_rows(node_t *n, int max) {
 	char *lines[CALLERS_KEEP], h[USER_HANDLE_BYTES], loc[64], how[12], t[16], w[24], cell[80];
-	int k = load("callers", lines, CALLERS_KEEP);
+	int k = tab_load("callers", lines, CALLERS_KEEP);
 	if (!k) { out_text(n, "   Nobody yet."); out_nl(n); return; }
 	for (int i = k - 1, shown = 0; i >= 0 && shown < max; i--, shown++) {
-		field_of(lines[i], 0, t, sizeof(t));
-		field_of(lines[i], 1, h, sizeof(h));
-		field_of(lines[i], 2, loc, sizeof(loc));
-		field_of(lines[i], 3, how, sizeof(how));
+		tab_field(lines[i], 0, t, sizeof(t));
+		tab_field(lines[i], 1, h, sizeof(h));
+		tab_field(lines[i], 2, loc, sizeof(loc));
+		tab_field(lines[i], 3, how, sizeof(how));
 		when((uint32_t)strtoul(t, NULL, 10), w);
 		out_text(n, "   ");
 		utf8_pad(cell, sizeof(cell), h, 14); out_text(n, cell);
@@ -207,11 +207,11 @@ void callers_show(node_t *n) {
 
 static void oneliner_rows(node_t *n, int max, bool numbered) {
 	char *lines[ONELINERS_KEEP], h[USER_HANDLE_BYTES], text[ONELINER_MAX * 4 + 1], cell[80];
-	int k = load("oneliners", lines, ONELINERS_KEEP);
+	int k = tab_load("oneliners", lines, ONELINERS_KEEP);
 	if (!k) { out_text(n, "   Nobody has written one yet."); out_nl(n); return; }
 	for (int i = k > max ? k - max : 0; i < k; i++) {
-		field_of(lines[i], 1, h, sizeof(h));
-		field_of(lines[i], 2, text, sizeof(text));
+		tab_field(lines[i], 1, h, sizeof(h));
+		tab_field(lines[i], 2, text, sizeof(text));
 		if (numbered) { snprintf(cell, sizeof(cell), "%3d ", i + 1); out_text(n, cell); }
 		else out_text(n, "   ");
 		out_bold(n, true);
@@ -254,21 +254,21 @@ void oneliners_field(node_t *n) {
 	char *lines[ONELINERS_KEEP];
 	if (n->state == N_ONELINER_ADD && n->field[0]) {
 		char line[ONELINER_MAX * 4 + USER_HANDLE_BYTES + 32], h[USER_HANDLE_BYTES], t[ONELINER_MAX * 4 + 1];
-		int k = load("oneliners", lines, ONELINERS_KEEP);
-		flat(h, sizeof(h), n->user.handle);
-		flat(t, sizeof(t), n->field);
+		int k = tab_load("oneliners", lines, ONELINERS_KEEP);
+		tab_flat(h, sizeof(h), n->user.handle);
+		tab_flat(t, sizeof(t), n->field);
 		bool blank = true;
 		for (const char *p = t; *p; p++) if (*p != ' ') blank = false;
 		if (!blank) {
 			snprintf(line, sizeof(line), "%u\t%s\t%s", (unsigned)plat_now(), h, t);
-			store("oneliners", lines, k, line, ONELINERS_KEEP);
+			tab_store("oneliners", lines, k, line, ONELINERS_KEEP);
 			bbs_logf("node %d: %s added a one-liner", node_index(n) + 1, n->user.handle);
 		}
 	} else if (n->state == N_ONELINER_DEL && n->field[0] && (n->user.flags & USER_F_SYSOP)) {
-		int k = load("oneliners", lines, ONELINERS_KEEP), which = atoi(n->field);
+		int k = tab_load("oneliners", lines, ONELINERS_KEEP), which = atoi(n->field);
 		if (which >= 1 && which <= k) {
 			memmove(lines + which - 1, lines + which, sizeof(char *) * (size_t)(k - which));
-			store("oneliners", lines, k - 1, NULL, ONELINERS_KEEP);
+			tab_store("oneliners", lines, k - 1, NULL, ONELINERS_KEEP);
 			bbs_logf("node %d: %s deleted one-liner %d", node_index(n) + 1, n->user.handle, which);
 		}
 	}
@@ -306,6 +306,9 @@ void arrive_show(node_t *n) {
 	if (mail) snprintf(parts[np++], 48, "%d new letter%s", mail, mail == 1 ? "" : "s");
 	if (msgs) snprintf(parts[np++], 48, "%d new message%s in %d forum%s", msgs, msgs == 1 ? "" : "s", forums, forums == 1 ? "" : "s");
 	if (rep) snprintf(parts[np++], 48, "%d repl%s to you", rep, rep == 1 ? "y" : "ies");
+	char jp[48];
+	int jn = (u->flags & USER_F_SYSOP) ? join_pending() : 0;
+	if (jn) snprintf(jp, sizeof(jp), "%d pending join request%s", jn, jn == 1 ? "" : "s");
 	out_bold(n, true);
 	out_text(n, "  For you   ");
 	if (!np) { out_bold(n, false); out_text(n, u->prev_login ? "nothing new since your last call" : "nothing waiting for you yet"); }
@@ -315,6 +318,7 @@ void arrive_show(node_t *n) {
 	}
 	out_bold(n, false);
 	out_nl(n);
+	if (jn) { out_text(n, "            "); out_bold(n, true); out_text(n, jp); out_bold(n, false); out_text(n, " -- Sysop, then Network"); out_nl(n); }
 	out_nl(n);
 
 	// the room left, shared by the two lists

@@ -101,6 +101,23 @@ class Caller:
         self.type("\r"); self.type("q"); self.type("q")
         return text
 
+class SshCaller(Caller):
+    """A caller by SSH, as sshd's ForceCommand (bbs --connect) presents one:
+    on the BBS's socket, "ZBBS1 ssh <peer> -" first."""
+    def __init__(self, bbsdir):
+        self.s = socket.socket(socket.AF_UNIX); self.s.connect(os.path.join(bbsdir, "bbs.sock"))
+        self.s.sendall(b"ZBBS1 ssh 192.0.2.9 -\n")
+        self.s.settimeout(0.2); self.screen = b""
+        until = time.time() + 10
+        answered = False
+        while time.time() < until and b"NEW to join" not in self.screen:
+            self.drain(0.2)
+            if not answered and b"\x1b[6n" in self.screen:
+                self.s.sendall(b"\x1b[1;1R"); answered = True
+    def now(self):
+        """What came after the screen was last cleared, as text."""
+        return self.screen.split(b"\x1b[2J")[-1].decode("utf-8", "replace")
+
 def mail(c, to, subject, lines):
     # the mail's menu, W: zetta with To first; Ctrl-S sends
     c.type("m"); c.type("w"); c.type(to + "\r"); c.type(subject + "\r")
@@ -167,7 +184,7 @@ def fed_pub(fdir, topic, payload):
 try:
     start("fed-a", [FED, "--dir", FA, "--bind", "127.0.0.1"], os.path.join(FA, "fed.sock"))
     start("fed-b", [FED, "--dir", FB, "--bind", "127.0.0.1"], os.path.join(FB, "fed.sock"))
-    ck(subprocess.run([FED, "--dir", FA, "add", "alpha", ka], capture_output=True).returncode == 0 and
+    ck(subprocess.run([FED, "--dir", FA, "add", "alpha", ka, "addr=127.0.0.1:%d" % pa], capture_output=True).returncode == 0 and
        subprocess.run([FED, "--dir", FA, "add", "beta", kb], capture_output=True).returncode == 0, "alpha publishes the list")
     start("bbs-a", [BBS, "-d", BA, "-t", str(ta)], os.path.join(BA, "bbs.sock"))
     start("bbs-b", [BBS, "-d", BB, "-t", str(tb)], os.path.join(BB, "bbs.sock"))
@@ -309,6 +326,81 @@ try:
     ck(wait_for(lambda: "the history of 1 forum taken" in open(os.path.join(base, "bbs-b.log")).read(), 10),
        "and says so: the history of 1 forum taken")
     ck(log_of(BB, "general").count("only once") == 1, "general, carried all along, not sent again")
+    # -- joining the network from the BBS: asked by SSH, approved by the sysop --
+    FC, FD = os.path.join(base, "fed-c"), os.path.join(base, "fed-d")
+    for d in (FC, FD): os.makedirs(d)
+    kc, kd = key(FC), key(FD)
+    tel = Caller(ta); tel.join("tess")
+    tel.type("j", 0.6)
+    ck("needs a call by SSH" in tel.screen.decode("utf-8", "replace"), "join over telnet: refused, saying why (SSH)")
+    carl = SshCaller(BA); carl.join("carl")
+    carl.type("j", 0.6)
+    ck("fed key" in carl.now() and "Key line" in carl.now(), "join by SSH: the form, asking for the key line")
+    carl.type("zfed2:12\r")
+    ck("That is not a key line" in carl.now(), "a malformed key line: said at once")
+    carl.type(kc + "\r"); carl.type("alpha\r"); carl.type("\r"); carl.type("\r", 1.5)
+    ck("That would not work" in carl.now() and "alpha is on the list already" in carl.now(),
+       "a name already on the list: refused by fed's own check, before the sysop sees it")
+    carl.type("y"); carl.type(kc + "\r"); carl.type("gamma\r"); carl.type("\r"); carl.type("\r", 1.5)
+    fp = kc[6:10] + " " + kc[10:14]
+    ck("Send it to the sysop?" in carl.now() and fp in carl.now(), "checked by fed: shown with its fingerprint, to send")
+    carl.type("y", 0.6)
+    ck("Your request is with the sysop" in carl.now(), "sent")
+    ck("gamma" in open(os.path.join(BA, "join-requests")).read(), "kept in join-requests")
+    # a second, to be declined
+    dora = SshCaller(BA); dora.join("dora")
+    dora.type("j", 0.6); dora.type(kd + "\r"); dora.type("delta\r"); dora.type("\r"); dora.type("\r", 1.5); dora.type("y", 0.6)
+    # the sysop: told at the menu, and the requests in the Network screen
+    for c in (tel, carl, dora): c.s.close()			# four callers at once, here: room for the sysop
+    time.sleep(1)
+    sys_ = SshCaller(BA)
+    sys_.type("phil\r"); sys_.type("hunter22\r", 1.0)
+    for _ in range(5):
+        if "pending join request" in sys_.screen.decode("utf-8", "replace") or "Main menu" in sys_.now(): break
+        sys_.type("\r", 0.3)
+    ck("2 pending join requests" in sys_.screen.decode("utf-8", "replace"), "the sysop, arriving: 2 pending join requests")
+    for _ in range(3):
+        if "Main menu" in sys_.now(): break
+        sys_.type("\r", 0.3)
+    sys_.type("s"); sys_.type("n", 1.5)
+    ck("Network: t" in sys_.now() and "alpha" in sys_.now() and "beta" in sys_.now() and "2 requests" in sys_.now(),
+       "Sysop, Network: the node list, and 2 requests")
+    sys_.type("r", 0.6)
+    ck("Join request 1 of 2" in sys_.now() and "carl" in sys_.now() and "gamma" in sys_.now() and fp in sys_.now(),
+       "R: the first request -- who, the node, its fingerprint")
+    sys_.type("s", 0.6)
+    ck("Join request 2 of 2" in sys_.now() and "delta" in sys_.now(), "S: skipped for later, the next one")
+    sys_.type("n", 0.8)
+    ck("Join request 1 of 1" in sys_.now() and "gamma" in sys_.now(), "N: declined; the skipped one is still there")
+    sys_.type("y", 4.0)
+    ck(wait_for(lambda: "gamma" in subprocess.run([FED, "--dir", FA, "nodes"], capture_output=True, text=True).stdout, 10),
+       "Y: gamma on the network's list, published by alpha's fed")
+    ck(not os.path.exists(os.path.join(BA, "join-requests")) or "gamma" not in open(os.path.join(BA, "join-requests")).read(),
+       "and the request gone")
+    lm = log_of(BA, "mail")
+    ck("Your request to join the network" in lm and "delta" in lm and "declined" in lm, "dora told: declined")
+    ck("Your node is on the network" in lm, "carl told: approved")
+    net_line = re.search(r"^network: t \S+$", lm, re.M)
+    peer_line = re.search(r"^peer: zfed2:\S+ 127\.0\.0\.1:%d$" % pa, lm, re.M)
+    ck(net_line is not None and peer_line is not None and net_line.group(0) == "network: t " + pub,
+       "the letter: the network line with the publisher key, and the peer line with alpha's key line and address")
+    # gamma's sysop does what the letter says: those two lines, and starts fed
+    if net_line and peer_line:
+        open(os.path.join(FC, "fed.cfg"), "w").write("name: gamma\npoll_seconds: 1\nsubscribe: t/*\n%s\n%s\n" %
+                                                    (net_line.group(0), peer_line.group(0)))
+        start("fed-c", [FED, "--dir", FC, "--bind", "127.0.0.1"], os.path.join(FC, "fed.sock"))
+        ck(wait_for(lambda: in_fed_store(FC, b"Hello from Alpha"), 40), "gamma, set up from the letter alone: the forum arrives")
+    # disable, and enable again: one key each, through fed
+    ck("gamma" in sys_.now() and "Network: t" in sys_.now(), "after the last request: the node list again, gamma on it")
+    for _ in range(2): sys_.type("\x1b[B")
+    sys_.type("d"); sys_.type("y", 4.0)
+    ck(wait_for(lambda: "gamma" not in subprocess.run([FED, "--dir", FA, "nodes"], capture_output=True, text=True).stdout, 10)
+       and "(disabled)" in sys_.now(), "D: gamma off the network's list, shown here as disabled")
+    sys_.type("d"); sys_.type("y", 4.0)
+    ck(wait_for(lambda: "gamma" in subprocess.run([FED, "--dir", FA, "nodes"], capture_output=True, text=True).stdout, 10)
+       and "(disabled)" not in sys_.now(), "D again: enabled -- back on the list, with the same key")
+    sys_.type("\x1b[A"); sys_.type("\x1b[A"); sys_.type("x", 0.4)
+    ck("Not this node" in sys_.now(), "X on alpha itself: refused")
 finally:
     for n in list(procs):
         try: stop(n)

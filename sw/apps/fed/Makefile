@@ -120,7 +120,7 @@ test: $(HOST_PQ)
 	/tmp/test_fsess
 	$(TCC) -o /tmp/test_handshake tests/test_handshake.c $(HOST_SRC)
 	/tmp/test_handshake
-	$(TCC) -std=gnu99 -o /tmp/test_fnode tests/test_fnode.c core/fnode.c $(HOST_SRC)
+	$(TCC) -std=gnu99 -o /tmp/test_fnode tests/test_fnode.c core/fnode.c core/fadmin.c $(HOST_SRC)
 	/tmp/test_fnode
 	$(TCC) -o /tmp/test_fnet tests/test_fnet.c core/fnet.c $(COMMON)/zjson.c
 	/tmp/test_fnet

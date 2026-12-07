@@ -585,7 +585,7 @@ names for lists of up to ~110 fully described nodes, keyed by the first
 
 ### Testing
 
-- `make -C sw/apps/bbs live` (`tests/live_fed.py`, 49 checks): two
+- `make -C sw/apps/bbs live` (`tests/live_fed.py`, 71 checks): two
   nodes, each a `fed` and `bbs-linux`, callers on telnet in zetta. Posts
   both ways, as `handle@node`; signed with the default and labelled so on
   the other node, and on screen; one sent unsigned, labelled so; a radio
@@ -595,7 +595,12 @@ names for lists of up to ~110 fully described nodes, keyed by the first
   being one message; letters across nodes -- signed, sealed, never in
   either fed store in the clear -- and back; a letter to nobody, and to
   no such node; cancels honoured only where they should be; a forum
-  carried later getting its history once.
+  carried later getting its history once. And joining: refused over
+  telnet; by SSH a malformed line and a taken name refused by fed's
+  check; two requests; the sysop told, the list and the requests shown,
+  one skipped, one declined (a letter), one approved (a letter); a third
+  `fed` set up from that letter alone, and the forum arriving there;
+  disabled and enabled again through fed; this node not removable.
 - `tests/test_zport_fed.c` (in `make test`, 50 checks): the real `bbs.c`
   against a scripted kernel and `fed` -- the connect, an object in two
   pieces, a caller whose connection id is `fed`'s, `fed` closing, dying,
@@ -603,6 +608,48 @@ names for lists of up to ~110 fully described nodes, keyed by the first
   `COST` asked and kept; `sig=` and `radio` on `PUB` and `MAIL`; the
   link waiting out a slow signature; labels stored, and taken again when
   a signature is added, without bringing a deleted message back.
+
+## The network
+
+Where this BBS's `fed` holds its network's publisher key (it asks fed,
+`PUBLISHER`, when it connects), the BBS adds nodes to the network --
+with the sysop's yes, and no other work. fed owns the list: every change
+is fed's own `add` or `remove`, run through its local interface (`ADMIN`,
+fed.md, "The local interface") and checked as members check it. The BBS
+owns the requests: they are from its users.
+
+**Asking: `J` on the main menu**, "Join the network with your node" --
+any user, **by SSH** (over telnet anyone in between could swap the key
+line for their own; the screen says so). A form: the node's key line
+(from `fed key` there), its name, its address (`host:port`, or none for
+a node that only connects out), its sysop (their handle, one word).
+**fed checks it as it would add it** (`ADMIN ... check-add`): a name or
+key already on the list, a malformed line, an address the list cannot
+hold -- refused there, with fed's reason, and asked again. Only a
+request that would work reaches the sysop. Then its fingerprint, to
+compare with what `fed key` showed, and "Send it to the sysop?". One
+request per user: asking again replaces it, and `W` withdraws it.
+
+**The sysop: Sysop, `N` Network** -- told on the arriving screen and by
+a count beside Sysop on the main menu when requests are waiting:
+
+- **The node list**: name, sysop, address, fingerprint; this node marked
+  `*`; disabled ones last.
+- **`R`: the requests**, one at a time -- who asked (since when, how many
+  calls), the node, its address and fingerprint -- and **`Y`** approve:
+  fed adds it, and the requester gets a letter from `postmaster` with the
+  two lines their `fed.cfg` needs (`network:` with the publisher key,
+  `peer:` with this node's key line and address); **`N`** decline, and
+  they are told; **`S`** skip, to decide later. A screen warns when this
+  node has no address on the list, which the letter needs.
+- **`D`: disable**, and `D` again to enable: off the network's list,
+  remembered here with its key line, sysop and address, so putting it
+  back is one key. **`X`: remove** (for a disabled node: forget it).
+  This node itself is neither. Every change is logged.
+
+Kept in `<datadir>/join-requests` and `<datadir>/nodes-disabled`, text,
+a record a line. The screens wait for fed's answers without holding the
+BBS up; if the link drops, they say so.
 
 ## Users
 
