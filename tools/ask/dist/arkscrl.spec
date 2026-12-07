@@ -4,14 +4,15 @@
 # a parallel scale of our own. `arkscrl` because a card directory is
 # 8.3 and `arkscroll` is nine.
 #
-# The Scroll is topic summaries rather than depth -- worth having when
-# nothing else fits, and superseded by arklite when something does.
+# The Scroll r2 is the Essentials of every Ark Codex r2 entry -- worth
+# having when nothing else fits, and superseded by arklite when
+# something does. `level=2`: one document per entry, not per part.
 
 include = common
 
 version     = 1
 name        = arkscrl
-description = Ark Scroll R1
+description = Ark Scroll R2
 
 # Datasets whose text is MODEL-WRITTEN rather than written by people.
 #
@@ -26,4 +27,4 @@ description = Ark Scroll R1
 # index.md, and in the manifest.
 generated   = scroll
 
-source = scroll @ark/data/scroll-r1.gz
+source = scroll @ark/data/scroll-r2.xz  level=2

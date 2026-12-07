@@ -15,7 +15,7 @@ include = common
 version     = 1
 name        = cmp
 pack        = cmp
-description = Ark Lite (Codex + selected texts) + Ark Scroll
+description = Ark Lite r2 (Codex r2 + selected texts)
 
 # Datasets whose text is MODEL-WRITTEN rather than written by people.
 #
@@ -28,8 +28,10 @@ description = Ark Lite (Codex + selected texts) + Ark Scroll
 #
 # Marked in the pack index (pack.py's DS_GENERATED), in the generated
 # index.md, and in the manifest.
-generated   = codex, scroll
+generated   = codex
 
-source = codex  @ark/data/arklite/codex.tgz
-source = books  @ark/data/arklite/books  split=262144
-source = scroll @ark/data/scroll-r1.gz
+# Ark Lite r2 (ark data/arklite_r2). The Scroll r2 is not added: it is
+# the Codex r2's Essentials again, and would answer every question
+# twice. Ark Lite r0 (data/arklite, scroll-r1.gz) is kept upstream.
+source = codex  @ark/data/arklite_r2/codex.txz
+source = books  @ark/data/arklite_r2/books  split=262144

@@ -16,6 +16,7 @@
 import glob
 import html
 import gzip
+import lzma
 import os
 import re
 import tarfile
@@ -90,7 +91,9 @@ def strip_gutenberg(text):
 
 
 def _read(path):
-    opener = gzip.open if path.endswith(".gz") else open
+    # Ark Lite r0 compresses with gzip; r2 (and scroll-r2) with xz.
+    opener = gzip.open if path.endswith(".gz") else \
+        lzma.open if path.endswith(".xz") else open
     with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
         return fh.read()
 
@@ -310,15 +313,18 @@ def load_books(path, opts):
 # top-level heading rather than kept whole: a 4MB single document would
 # be one entry in the doc table and every chunk of it would carry the
 # same title, so a result would say "Ark Scroll R1" and nothing more.
-
-_H1 = re.compile(r"^# +(.+)$", re.M)
+#
+# `level=2` splits at `## ` instead: the Scroll r2 has a `# Part N`
+# heading per part and a `## ` heading per entry, and an entry is the
+# document a result should name.
 
 
 @adapter("scroll")
 def load_scroll(path, opts):
     src = opts.get("prefix", "scroll")
     text = _read(path)
-    marks = list(_H1.finditer(text))
+    level = int(opts.get("level", "1"))
+    marks = list(re.finditer(r"^%s +(.+)$" % ("#" * level), text, re.M))
     if not marks:
         return [Document(os.path.basename(path), "Ark Scroll", text, src)]
     docs = []

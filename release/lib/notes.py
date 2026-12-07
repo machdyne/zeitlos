@@ -33,7 +33,7 @@ import textwrap
 
 PACK_DESC = {
     "zdocs": "the Zeitlos documentation",
-    "arklite": "Ark Lite (the Codex, selected books, the Scroll)",
+    "arklite": "Ark Lite r2 (the Ark Codex r2 and selected books)",
     "arkmed": "Ark Medium (Wikipedia's 10K vital articles, the Gutenberg "
               "CD-ROM, MedlinePlus, the CIA Factbook, and all of Ark Lite)",
 }

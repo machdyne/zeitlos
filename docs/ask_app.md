@@ -204,8 +204,8 @@ vocabularies for the same content is a reliable way to end up with a
 | pack | contents | text |
 |---|---|---|
 | `zdocs` | Zeitlos `docs/` | 1.7 MB |
-| `arkscrl` | Ark Scroll R1 | 0.4 MB |
-| `arklite` | Ark Codex + selected texts + Scroll | 18 MB |
+| `arkscrl` | Ark Scroll R2 | 0.8 MB |
+| `arklite` | Ark Lite r2: Ark Codex r2 + selected texts | 28 MB |
 | `arkmed` | **Ark Medium** — Wikipedia 10K vital, Gutenberg CD-ROM, CIA Factbook, MedlinePlus, plus Lite | hundreds of MB |
 
 `zdocs` is deliberately its own pack rather than a component of the
@@ -336,7 +336,7 @@ A distribution is not one monolithic thing. It is a set of **packs**,
 each self-contained, each installed by unzipping it onto the card:
 
 ```
-/data/ask/arklite/index.zak      Codex + Scroll R1 + docs
+/data/ask/arklite/index.zak      Ark Lite r2: Codex r2 + books + docs
 /data/ask/arkmed/index.zak       Ark Medium
 /data/ask/recipes/index.zak      something you built yourself
 ```

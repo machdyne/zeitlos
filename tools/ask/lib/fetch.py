@@ -113,7 +113,14 @@ def resolve(loc, repos, recipe_dir):
             raise FetchError(
                 "source refers to @%s but the recipe has no "
                 "`repo = %s <url>` line" % (name, name))
-        return os.path.join(repos[name]["path"], rest)
+        full = os.path.join(repos[name]["path"], rest)
+        # A source file kept in git-lfs (ark's *.txz, such as the Ark
+        # Codex r2) arrives in a plain clone as a pointer. Pull it here,
+        # as `fetch lfs=` does, rather than fail inside tarfile.
+        if is_lfs_pointer(full):
+            lfs_pull(repos[name]["path"])
+            check_lfs(full)
+        return full
     if os.path.isabs(loc):
         return loc
     return os.path.normpath(os.path.join(recipe_dir, loc))

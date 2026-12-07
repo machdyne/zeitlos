@@ -308,7 +308,7 @@ The complete mapping from the pre-v0.0.6 card. Destinations under
 | `/ark/zdocs/` | `/opt/ark/zdocs/` | |
 | `/ask/<pack>/` (arklite, arkmed) | `/data/ask/<pack>/` | ask |
 | `/ark/<pack>/` | `/opt/ark/<pack>/` | |
-| `/ark/scrollr1.md` (the Ark scroll, `sw/data/ark`) | `/opt/ark/scrollr1.md` | |
+| `/ark/scrollr2.md` (the Ark Scroll r2, `sw/data/ark`) | `/opt/ark/scrollr2.md` | |
 | (new) | `/opt/ark/edu-zeitlos/` (learn's courses about Zeitlos) | learn |
 | (new) | `/opt/ark/edu/`, `/opt/ark/edu-*/` (the Ark's course packs) | learn |
 | (new) | `/data/chip8/roms/redoct.ch8` | chip8 |

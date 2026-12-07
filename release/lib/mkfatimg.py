@@ -83,7 +83,7 @@ LABEL = "ZEITLOS"
 #   zeitlos.img.gz            zdocs only. Keeps the name v0.0.1 and
 #                             v0.0.2 shipped, which the project README's
 #                             releases/latest/download/ URL points at.
-#   zeitlos-arklite.img.gz    + Ark Lite (Codex, selected books, Scroll)
+#   zeitlos-arklite.img.gz    + Ark Lite r2 (Codex r2, selected books)
 #   zeitlos-arkmedium.img.gz  + Ark Medium (Wikipedia 10K vital, the
 #                             Gutenberg CD, MedlinePlus, the Factbook,
 #                             and Lite). arkmed CONTAINS Lite, so this

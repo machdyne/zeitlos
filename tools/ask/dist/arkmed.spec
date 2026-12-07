@@ -133,11 +133,12 @@ fetch = medline lfs=ark/data/medline-2024-06-15.tgz
 #
 # Marked in the pack index (pack.py's DS_GENERATED), in the generated
 # index.md, and in the manifest.
-generated   = codex, scroll
+generated   = codex
 
-source = codex  @ark/data/arklite/codex.tgz
-source = books  @ark/data/arklite/books  split=262144
-source = scroll @ark/data/scroll-r0.gz
+# Ark Lite r2, as in arklite.spec (no Scroll: the Scroll r2 is the
+# Codex r2's Essentials again).
+source = codex  @ark/data/arklite_r2/codex.txz
+source = books  @ark/data/arklite_r2/books  split=262144
 
 # Everything scripts/build.sh fetches. `listed` reads a
 # `relpath<space>title` list beside a directory of texts, which is the
