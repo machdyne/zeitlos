@@ -533,6 +533,7 @@ bool msg_log_path(int a, char *out) {
 void lastread_load(node_t *n) {
 	char rel[40], p[BBS_PATH_MAX], text[1024];
 	memset(n->lastread, 0, sizeof(n->lastread));
+	memset(n->repread, 0, sizeof(n->repread));
 	snprintf(rel, sizeof(rel), "lastread/%u.txt", (unsigned)n->user.id);
 	if (!bbs_path(p, rel)) return;
 	int h = plat_open(p, PLAT_READ);
@@ -551,7 +552,13 @@ void lastread_load(node_t *n) {
 		if (sp && sp - line <= AREA_TAG_MAX) {
 			*sp = 0;
 			int a = area_find(line);
-			if (a > 0) n->lastread[a] = (uint32_t)strtoul(sp + 1, NULL, 10);
+			// "tag last [replies]": the second number is newer -- a file
+			// without it reads as before, and an older BBS ignores it
+			char *e;
+			if (a > 0) {
+				n->lastread[a] = (uint32_t)strtoul(sp + 1, &e, 10);
+				n->repread[a] = (uint32_t)strtoul(e, NULL, 10);
+			}
 		}
 		if (!eol) break;
 		line = eol + 1;
@@ -569,7 +576,11 @@ void lastread_save(node_t *n) {
 	if (!bbs_path(tmp, rel)) return;
 	int o = 0;
 	for (int a = 1; a < bbs_nareas; a++)
-		if (n->lastread[a]) o += snprintf(text + o, sizeof(text) - (size_t)o, "%s %u\n", bbs_area[a].tag, (unsigned)n->lastread[a]);
+		if (n->repread[a] > n->lastread[a])
+			o += snprintf(text + o, sizeof(text) - (size_t)o, "%s %u %u\n", bbs_area[a].tag,
+				(unsigned)n->lastread[a], (unsigned)n->repread[a]);
+		else if (n->lastread[a])
+			o += snprintf(text + o, sizeof(text) - (size_t)o, "%s %u\n", bbs_area[a].tag, (unsigned)n->lastread[a]);
 	int h = plat_open(tmp, PLAT_CREATE);
 	if (h < 0) return;
 	bool ok = plat_write(h, text, o) == o;

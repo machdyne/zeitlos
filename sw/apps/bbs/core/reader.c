@@ -73,9 +73,17 @@ static bool is_sysop(node_t *n) {
 	return (n->user.flags & USER_F_SYSOP) != 0;
 }
 
+// A reply to this caller: its parent is theirs, and it is not.
+static bool reply_to_me(node_t *n, int a, const idx_t *e) {
+	idx_t p;
+	return a != 0 && e->reply && e->from_id != n->user.id && n->user.id &&
+		msg_idx(a, (int)e->reply, &p) && p.from_id == n->user.id;
+}
+
 // Is message `e` one this caller sees here?
 static bool visible(node_t *n, int a, const idx_t *e) {
 	if (e->flags & IDX_DELETED) return false;
+	if (n->scan && n->scan_me) return reply_to_me(n, a, e);
 	if (a != 0) return true;
 	if (e->to_id != n->user.id) return false;
 	return !(n->scan && (e->flags & IDX_READ));       // a new-scan: unread mail only
@@ -116,104 +124,342 @@ static int forum_by_number(node_t *n, int want) {
 	return -1;
 }
 
-void forums_show(node_t *n) {
-	char line[400], name[24 * 4 + 1];
-	out_title(n, "Forums");
-	// no dark grey (|07) for what must be read: in many terminal colour
-	// schemes it IS the background -- the header vanished, and a long
-	// description's wrapped half looked like an empty line
-	out_mci(n, "|03  #  Forum                     New  All  |07\r\n");
+static int forums_count(node_t *n) {
 	int k = 0;
-	for (int a = 1; a < bbs_nareas; a++) {
-		if (!can_read(n, a)) continue;
-		utf8_pad(name, sizeof(name), bbs_area[a].name, 24);
-		int nw = area_new(n, a);
-		snprintf(line, sizeof(line), " %2d  %s %4d %4d  ", ++k, name, nw, msg_count(a));
-		if (nw) out_fg(n, 15);
-		out_text(n, line);
-		out_fg(n, 7);
-		// the description cut to the line -- never wrapping, and never
-		// into the last column, which some terminals wrap on as well
-		int room = (n->cols > 1 ? n->cols : 80) - 1 - 41;
-		if (room >= 8) {
-			char d[sizeof(bbs_area[0].desc) * 2 + 8];
-			utf8_pad(d, sizeof(d), bbs_area[a].desc, room);
-			out_text(n, d);
-		}
-		out_nl(n);
-	}
-	if (!k) out_mci(n, "  There are no forums you can read.\r\n");
-	out_nl(n);
-	field(n, N_AREAS, "|15Forum number|07 (Enter: back): ", 3, false, NULL);
+	for (int a = 1; a < bbs_nareas; a++) if (can_read(n, a)) k++;
+	return k;
 }
 
-// ------------------------------------------------------------------
-// an area's menu
-// ------------------------------------------------------------------
+// The forum list's rows: from row 3, at most this many.
+static int forums_rows(node_t *n) { int r = out_rows(n) - 4; return r < 3 ? 3 : r; }
 
-void area_menu(node_t *n, int a) {
+// One forum's row; the i-th the caller may read (0-based), at screen row `row`.
+static void forum_row(node_t *n, int i, int row) {
+	char line[400], name[24 * 4 + 1];
+	int a = forum_by_number(n, i + 1);
+	if (a < 0) return;
+	bool bar = n->ansi && i == n->ui_bar;
+	int nw = area_new(n, a), w = out_cols(n) - 1;
+	if (n->ansi) out_goto(n, row, 1);
+	utf8_pad(name, sizeof(name), bbs_area[a].name, 24);
+	snprintf(line, sizeof(line), "%c%3d  %s %4d %6d  ", !n->ansi && i == n->ui_bar ? '>' : ' ', i + 1, name, nw, msg_count(a));
+	if (bar) out_rev(n, true); else if (nw) out_bold(n, true);
+	out_text(n, line);
+	if (!bar && nw) out_bold(n, false);
+	// the description cut to the line -- never wrapping, and never into
+	// the last column, which some terminals wrap on
+	int room = w - utf8_chars(line);
+	if (room > 0) {
+		char d[sizeof(bbs_area[0].desc) * 4 + 8];
+		utf8_pad(d, sizeof(d), bbs_area[a].desc, room);
+		out_text(n, d);
+	}
+	if (bar) out_rev(n, false);
+	if (!n->ansi) out_nl(n);
+}
+
+static void forums_keys(node_t *n) {
 	char s[160];
-	n->area = a;
-	n->scan = false;
-	n->msgnum = 0;
-	set_state(n, N_AREA_MENU);
-	out_title(n, bbs_area[a].name);
-	int nw = area_new(n, a);
-	if (a == 0) snprintf(s, sizeof(s), "  %d new for you.\r\n\r\n", nw);
-	else snprintf(s, sizeof(s), "  %d messages, %d new for you.\r\n\r\n", msg_count(a), nw);
-	out_text(n, s);
-	item(n, 'R', a == 0 ? "Read your mail" : "Read the new ones");
-	if (a != 0) item(n, 'A', "Read from the start");
-	if (can_write(n, a)) item(n, 'W', a == 0 ? "Write a letter" : "Write a message");
-	item(n, 'Q', "Back");
-	out_nl(n);
-	out_mci(n, "|15Your choice|07: ");
+	if (n->ml_go[0]) snprintf(s, sizeof(s), " Forum #|15%s|07_   |15Enter|07 open   |15Esc|07 cancel", n->ml_go);
+	else if (!n->ansi) snprintf(s, sizeof(s), " |15Forum number|07 (Enter: back): ");
+	else snprintf(s, sizeof(s), " |15Up/Dn|07 move   |15Enter|07 open   |15N|07 new-scan   |15Y|07 replies to you   |15Q|07 back");
+	out_status(n, s);
+	if (n->ansi) out_goto(n, out_rows(n), out_cols(n) - 1);
 }
 
-static void read_from(node_t *n, int a, int from);
+void forums_show(node_t *n) {
+	char right[48];
+	int k = forums_count(n), nw = 0, nf = 0;
+	if (n->ui_id != UI_FORUMS) { n->ui_id = UI_FORUMS; n->ui_bar = 0; n->ui_row = 0; }
+	n->ui_n = 0;
+	n->ml_go[0] = 0;
+	if (n->ui_bar >= k) n->ui_bar = k ? k - 1 : 0;
+	for (int a = 1; a < bbs_nareas; a++) if (can_read(n, a)) { int x = area_new(n, a); nw += x; nf += x > 0; }
+	if (nw) snprintf(right, sizeof(right), "%d new in %d forum%s", nw, nf, nf == 1 ? "" : "s");
+	else snprintf(right, sizeof(right), "%d forum%s", k, k == 1 ? "" : "s");
+	set_state(n, N_AREAS_BAR);
+	out_titlebar(n, "Forums", right);
+	// no dim colours for what must be read: in many colour schemes the dim
+	// one IS the background
+	out_mci(n, "|15    #  Forum                     New    All  About|07");
+	out_nl(n);
+	// a page of them, the bar on it
+	int rows = forums_rows(n);
+	if (n->ui_bar < n->ui_row) n->ui_row = n->ui_bar;
+	if (n->ui_bar >= n->ui_row + rows) n->ui_row = n->ui_bar - rows + 1;
+	for (int i = n->ui_row; i < k && i < n->ui_row + rows; i++) forum_row(n, i, 3 + i - n->ui_row);
+	if (!k) out_mci(n, "\r\n  There are no forums you can read.\r\n");
+	forums_keys(n);
+}
 
-static bool area_menu_key(node_t *n, uint32_t k) {
-	int a = n->area;
-	switch (upper(k)) {
-	case 'R':
-		if (a == 0) read_from(n, 0, 1);
-		else read_from(n, a, (int)n->lastread[a] + 1);
-		return true;
-	case 'A':
-		if (a != 0) read_from(n, a, 1);
-		return true;
-	case 'W':
-		if (!can_write(n, a)) return true;
-		memset(&n->post, 0, sizeof(n->post));
-		if (full_screen(n)) { zed_start(n, false); return true; }
-		out_nl(n);
-		if (a == 0) field(n, N_POST_TO, "|15To|07 (a handle, or handle@node): ", 50, false, NULL);
-		else post_subject(n);
-		return true;
-	case 'Q': case K_ESC:
-		if (a == 0) show_menu(n);
-		else forums_show(n);
-		return true;
+static void forums_key(node_t *n, uint32_t k) {
+	int count = forums_count(n), was = n->ui_bar;
+	size_t gl = strlen(n->ml_go);
+	if (k >= '0' && k <= '9') {
+		if (gl + 1 < 4) { n->ml_go[gl] = (char)k; n->ml_go[gl + 1] = 0; }
+		if (n->ansi) forums_keys(n); else { char c[2] = { (char)k, 0 }; out_text(n, c); }
+		return;
 	}
-	return true;
+	if (gl && (k == K_BS || k == K_ESC)) {
+		if (k == K_BS) n->ml_go[gl - 1] = 0; else n->ml_go[0] = 0;
+		if (n->ansi) forums_keys(n); else if (k == K_BS) OUT_LIT(n, "\b \b");
+		return;
+	}
+	if (k == K_ENTER) {
+		int a = gl ? forum_by_number(n, atoi(n->ml_go)) : n->ansi && count ? forum_by_number(n, n->ui_bar + 1) : -1;
+		n->ml_go[0] = 0;
+		if (a > 0) {
+			n->ui_bar = 0;
+			for (int i = 0; i < count; i++) if (forum_by_number(n, i + 1) == a) n->ui_bar = i;
+			n->ml_mode = ML_ALL;
+			mlist_open(n, a, 0);			// entered afresh: the first new one
+			return;
+		}
+		if (gl) { forums_show(n); return; }
+		show_menu(n);						// Enter alone, no bar: back
+		return;
+	}
+	switch (k < 128 ? upper(k) : k) {
+	case K_UP: if (n->ui_bar > 0) n->ui_bar--; break;
+	case K_DOWN: if (n->ui_bar + 1 < count) n->ui_bar++; break;
+	case K_HOME: case K_PGUP: n->ui_bar = 0; break;
+	case K_END: case K_PGDN: n->ui_bar = count ? count - 1 : 0; break;
+	case 'N': newscan_start(n); return;
+	case 'Y': replies_start(n); return;
+	case 'Q': case K_ESC: show_menu(n); return;
+	default: return;
+	}
+	if (was == n->ui_bar) return;
+	int rows = forums_rows(n);
+	if (!n->ansi || n->ui_bar < n->ui_row || n->ui_bar >= n->ui_row + rows) { forums_show(n); return; }
+	forum_row(n, was, 3 + was - n->ui_row);
+	forum_row(n, n->ui_bar, 3 + n->ui_bar - n->ui_row);
+	out_goto(n, out_rows(n), out_cols(n) - 1);
+}
+
+// ------------------------------------------------------------------
+// for the message list (msglist.c)
+// ------------------------------------------------------------------
+
+int reader_find(node_t *n, int a, int from, int dir) { return find_visible(n, a, from, dir); }
+bool reader_can_read(node_t *n, int a) { return can_read(n, a); }
+bool reader_can_write(node_t *n, int a) { return can_write(n, a); }
+
+void reader_write(node_t *n, int a) {
+	if (!can_write(n, a)) return;
+	n->area = a;
+	n->msgnum = 0;
+	memset(&n->post, 0, sizeof(n->post));
+	if (full_screen(n)) { zed_start(n, false); return; }
+	out_nl(n);
+	if (a == 0) field(n, N_POST_TO, "|15To|07 (a handle, or handle@node): ", 50, false, NULL);
+	else post_subject(n);
 }
 
 // ------------------------------------------------------------------
 // the reader
+//
+// VT100: a frame with the header, the text in a window under it that
+// scrolls, the keys at the bottom. Without ANSI: the header, the text a
+// page at a time (the pager), and a prompt.
 // ------------------------------------------------------------------
+
+// The message's text, while it is drawn: one caller at a time uses it.
+static char rd_body[16384];
+static uint32_t rd_len;
+
+// The next line of text from *p, at most w characters, broken at a
+// space where it can be; its length in bytes, *p moved past it.
+static uint32_t rd_next(const char **p, const char *end, int w) {
+	const char *s = *p, *q = s, *brk = NULL;
+	int c = 0;
+	bool over = false;
+	while (q < end && *q != '\n') {
+		const char *at = q;
+		if (c == w) { over = true; break; }
+		if (*at == ' ') brk = at;
+		utf8_next(&q, end);
+		c++;
+	}
+	if (over && brk && brk > s) { *p = brk + 1; return (uint32_t)(brk - s); }
+	if (over) { *p = q; return (uint32_t)(q - s); }
+	*p = q < end ? q + 1 : q;
+	return (uint32_t)(q - s);
+}
+
+static int rd_width(node_t *n) { return out_cols(n) - 4; }
+static int rd_height(node_t *n) { int h = out_rows(n) - 8; return h < 3 ? 3 : h; }
+
+static int rd_count(node_t *n) {
+	int k = 0, w = rd_width(n);
+	for (const char *p = rd_body, *end = rd_body + rd_len; p < end; ) { rd_next(&p, end, w); k++; }
+	return k;
+}
+
+// The signature, as words (docs/fed.md, "Signatures"); NULL for a local message.
+static const char *sig_words(uint32_t flags) {
+	static const char *const what[] = { NULL, "unsigned (not verified)", "not checked here", "Ed25519 (classical)",
+		"ML-DSA-65", "SLH-DSA", "a newer algorithm" };
+	int sig = (int)((flags & IDX_SIG_MASK) >> IDX_SIG_SHIFT);
+	return what[sig <= SIG_NEWER ? sig : SIG_UNCHECKED];
+}
+
+// Its replies here: how many, and the first after `after` (0: any).
+static int replies(int a, int num, int after, int *first) {
+	idx_t e[16];
+	int k = 0, last = msg_count(a);
+	if (first) *first = 0;
+	for (int i = num + 1; i <= last && i <= num + 2000; ) {
+		int got = msg_idx_many(a, i, e, 16);
+		if (got <= 0) break;
+		for (int j = 0; j < got; j++)
+			if (e[j].reply == (uint32_t)num && !(e[j].flags & IDX_DELETED)) {
+				k++;
+				if (first && !*first && i + j > after) *first = i + j;
+			}
+		i += got;
+	}
+	return k;
+}
+
+// The text's window and the line under it.
+static void rd_window(node_t *n) {
+	int w = rd_width(n), h = rd_height(n), row = 7;
+	const char *p = rd_body, *end = rd_body + rd_len;
+	for (int i = 0; i < n->rd_top && p < end; i++) rd_next(&p, end, w);
+	for (int i = 0; i < h; i++) {
+		out_goto(n, row + i, 1);
+		out_eol(n);
+		if (p < end) {
+			const char *s = p;
+			uint32_t l = rd_next(&p, end, w);
+			out_text(n, "  ");
+			out_textn(n, s, l);
+		}
+	}
+	// the line: how far down, or the end
+	char label[24];
+	if (n->rd_lines <= h) snprintf(label, sizeof(label), " end of message ");
+	else if (n->rd_top + h >= n->rd_lines) snprintf(label, sizeof(label), " end ");
+	else snprintf(label, sizeof(label), " %d%% more ", 100 - (n->rd_top + h) * 100 / n->rd_lines);
+	out_goto(n, out_rows(n) - 1, 1);
+	int dashes = out_cols(n) - 1 - (int)strlen(label) - 2;
+	for (int i = 0; i < dashes; i++) out_glyph(n, 0x2500);
+	out_text(n, label);
+	out_glyph(n, 0x2500); out_glyph(n, 0x2500);
+	out_goto(n, out_rows(n), out_cols(n) - 1);
+}
+
+static void rd_keys(node_t *n, const char *note) {
+	char s[160];
+	out_goto(n, out_rows(n), 1);
+	out_eol(n);
+	if (note) snprintf(s, sizeof(s), " %s", note);
+	else if (n->rd_jump) snprintf(s, sizeof(s), " Jump to #|15%s|07_   |15Enter|07 go   |15Esc|07 cancel", n->rd_go);
+	else if (out_cols(n) < 60) snprintf(s, sizeof(s), " |15Lt/Rt [ ] R L J D ? Q|07");
+	else snprintf(s, sizeof(s), " |15Lt/Rt|07 prev/next  |15[ ]|07 thread  |15R|07 reply  |15L|07 list  |15J|07 jump  "
+		"|15D|07 delete  |15?|07 keys  |15Q|07");
+	out_mci(n, s);
+	out_goto(n, out_rows(n), out_cols(n) - 1);
+}
+
+// One header line inside the frame: a label and its value at `col`.
+static void rd_field(node_t *n, int row, int col, const char *label, const char *value, int room) {
+	char v[300];
+	out_goto(n, row, col);
+	out_bold(n, true);
+	out_text(n, label);
+	out_bold(n, false);
+	utf8_pad(v, sizeof(v), value, room - utf8_chars(label));
+	out_text(n, v);
+}
+
+static void rd_draw(node_t *n, const msg_t *m, const idx_t *e) {
+	char line[200], when[20];
+	int a = n->area, num = n->msgnum, cols = out_cols(n), fw = cols - 4;
+	bool wide = cols >= 60;
+	int nw = a == 0 ? mail_new(n) : area_new(n, a);
+	if (nw) snprintf(line, sizeof(line), "#%d of %d  \xC2\xB7  %d new", num, msg_count(a), nw);
+	else snprintf(line, sizeof(line), "#%d of %d", num, msg_count(a));
+	out_titlebar(n, a == 0 ? "Mail" : bbs_area[a].name, line);
+	// the frame
+	out_goto(n, 2, 2);
+	out_glyph(n, 0x250C); for (int i = 0; i < fw; i++) out_glyph(n, 0x2500); out_glyph(n, 0x2510);
+	for (int r = 3; r <= 5; r++) {
+		out_goto(n, r, 2); out_glyph(n, 0x2502);
+		out_goto(n, r, 3 + fw); out_glyph(n, 0x2502);
+	}
+	out_goto(n, 6, 2);
+	out_glyph(n, 0x2514); for (int i = 0; i < fw; i++) out_glyph(n, 0x2500); out_glyph(n, 0x2518);
+	// inside: two columns when there is room for them
+	int half = wide ? (fw - 2) / 2 : fw - 2, right = 4 + half;
+	fmt_time(m->date, when);
+	const char *sig = sig_words(e->flags);
+	char thread[80] = "", sigs[60] = "";
+	if (a == 0) snprintf(thread, sizeof(thread), "%s", m->to);
+	else {
+		int k = replies(a, num, 0, NULL);
+		if (m->reply) snprintf(thread, sizeof(thread), "reply to #%u%s", (unsigned)m->reply, k ? "  \xC2\xB7  " : "");
+		if (k) snprintf(thread + strlen(thread), sizeof(thread) - strlen(thread), "%d repl%s", k, k == 1 ? "y" : "ies");
+		if (!thread[0]) snprintf(thread, sizeof(thread), "-");
+	}
+	if (sig) snprintf(sigs, sizeof(sigs), "%s%s", sig, (e->flags & IDX_AIR) ? ", by radio" : (e->flags & IDX_RADIO) ? ", radio" : "");
+	rd_field(n, 3, 4, "From     ", m->from, half);
+	rd_field(n, 4, 4, "Subject  ", m->subject, half);
+	if (wide) rd_field(n, 5, 4, a == 0 ? "To       " : "Thread   ", thread, half);
+	if (wide) {
+		snprintf(line, sizeof(line), "%s UTC", when);
+		rd_field(n, 3, right, "Date    ", line, fw - half - 2);
+		if (sig) rd_field(n, 4, right, "Signed  ", sigs, fw - half - 2);
+	} else {
+		// narrow: one column, so the third row is the date and the
+		// signature, short -- the thread is under the [ and ] keys
+		static const char *const brief[] = { "", "unsigned", "not checked", "Ed25519", "ML-DSA-65", "SLH-DSA", "newer" };
+		int sg = (int)((e->flags & IDX_SIG_MASK) >> IDX_SIG_SHIFT);
+		snprintf(line, sizeof(line), "%.5s %.5s%s%s", when + 5, when + 11, sg ? "  " : "", sg <= SIG_NEWER ? brief[sg] : "");
+		if (a == 0) rd_field(n, 5, 4, "To       ", thread, half);
+		else rd_field(n, 5, 4, "Date     ", line, half);
+		(void)right;
+	}
+	n->rd_lines = rd_count(n);
+	rd_window(n);
+	rd_keys(n, NULL);
+}
+
+// The keys, in the text's window, until the next key.
+static void rd_help(node_t *n) {
+	static const char *const help[] = {
+		"Lt/Rt  N P      the next and previous message",
+		"Enter           the next message",
+		"Up/Dn  PgUp/PgDn  Home/End  Space   scroll the text",
+		"[               the message this one replies to",
+		"]               its next reply (or the next one in the thread)",
+		"R               reply          D   delete (yours, or as sysop)",
+		"L               the list, at this message",
+		"J               jump to a message by its number",
+		"Q               back to the list",
+		"",
+		"Any key goes back to the message.",
+	};
+	int h = rd_height(n);
+	for (int i = 0; i < h; i++) {
+		out_goto(n, 7 + i, 1);
+		out_eol(n);
+		if (i < (int)(sizeof(help) / sizeof(help[0]))) { out_text(n, "  "); out_text(n, help[i]); }
+	}
+	n->rd_help = true;
+	out_goto(n, out_rows(n), out_cols(n) - 1);
+}
 
 // A federated message's signature, and radio: one line, kept short for
 // 40 columns (docs/fed.md, "Signatures"). False for a local one.
 static bool show_label(node_t *n, uint32_t flags) {
-	int sig = (int)((flags & IDX_SIG_MASK) >> IDX_SIG_SHIFT);
-	if (sig == SIG_LOCAL) return false;
-	static const char *const what[] = {
-		"", "|14unsigned|07 (not verified)", "|14not checked here|07",
-		"|15Ed25519|07 (classical)", "|15ML-DSA-65|07", "|15SLH-DSA|07", "|15a newer algorithm|07" };
+	const char *sig = sig_words(flags);
+	if (!sig) return false;
 	out_mci(n, "  |03Signed|07   ");
-	out_mci(n, what[sig <= SIG_NEWER ? sig : SIG_UNCHECKED]);
-	if (flags & IDX_AIR) out_mci(n, ", |11by radio|07");
-	else if (flags & IDX_RADIO) out_mci(n, ", |11radio|07");
+	out_text(n, sig);
+	if (flags & IDX_AIR) out_text(n, ", by radio");
+	else if (flags & IDX_RADIO) out_text(n, ", radio");
 	out_nl(n);
 	return true;
 }
@@ -229,6 +475,28 @@ static void show_msg(node_t *n, int num) {
 		return;
 	}
 	n->msgnum = num;
+	n->rd_top = 0;
+	n->rd_jump = n->rd_help = false;
+
+	// Read, as far as this caller goes.
+	if (a == 0) {
+		if (e.to_id == n->user.id && !(e.flags & IDX_READ)) { e.flags |= IDX_READ; msg_idx_write(a, num, &e); }
+	} else if (n->scan && n->scan_me) {
+		// the replies scan: seen, without the rest of the forum marked read
+		if ((uint32_t)num > n->repread[a]) { n->repread[a] = (uint32_t)num; n->lastread_dirty = true; }
+	} else if ((uint32_t)num > n->lastread[a]) {
+		n->lastread[a] = (uint32_t)num;
+		n->lastread_dirty = true;
+	}
+
+	if (n->ansi) {
+		rd_len = msg_body(a, &m, rd_body, sizeof(rd_body) - 1);
+		rd_body[rd_len] = 0;
+		set_state(n, N_READ);
+		rd_draw(n, &m, &e);
+		return;
+	}
+
 	snprintf(line, sizeof(line), "%s  #%d of %d", bbs_area[a].name, num, msg_count(a));
 	out_title(n, line);
 	fmt_time(m.date, when);
@@ -238,17 +506,9 @@ static void show_msg(node_t *n, int num) {
 	bool labelled = show_label(n, e.flags);
 	snprintf(line, sizeof(line), "  %s UTC", when);
 	out_mci(n, "  |03Date|07   "); out_text(n, line);
-	if (m.reply) { snprintf(line, sizeof(line), "   (a reply to #%u)", (unsigned)m.reply); out_fg(n, 7); out_text(n, line); out_fg(n, 7); }
+	if (m.reply) { snprintf(line, sizeof(line), "   (a reply to #%u)", (unsigned)m.reply); out_text(n, line); }
 	out_nl(n);
 	out_rule(n);
-
-	// Read, as far as this caller goes.
-	if (a == 0) {
-		if (e.to_id == n->user.id && !(e.flags & IDX_READ)) { e.flags |= IDX_READ; msg_idx_write(a, num, &e); }
-	} else if ((uint32_t)num > n->lastread[a]) {
-		n->lastread[a] = (uint32_t)num;
-		n->lastread_dirty = true;
-	}
 
 	// the body, a page at a time; then the reader's prompt
 	if (!msg_log_path(a, n->pg_path)) { reader_after_body(n); return; }
@@ -261,12 +521,28 @@ static void show_msg(node_t *n, int num) {
 	pager_run(n);
 }
 
+void reader_show(node_t *n, int a, int num) {
+	n->area = a;
+	show_msg(n, num);
+}
+
+// Back to the message: the whole reader with ANSI, the prompt without.
 void reader_after_body(node_t *n) {
 	set_state(n, N_READ);
+	if (n->ansi && n->msgnum) {
+		msg_t m;
+		idx_t e;
+		if (msg_head(n->area, n->msgnum, &m, &e)) {
+			rd_len = msg_body(n->area, &m, rd_body, sizeof(rd_body) - 1);
+			rd_body[rd_len] = 0;
+			rd_draw(n, &m, &e);
+			return;
+		}
+	}
 	out_nl(n);
 	out_mci(n, "|07[|15N|07]|07ext |07[|15P|07]|07rev");
 	if (can_write(n, n->area)) out_mci(n, " |07[|15R|07]|07eply");
-	out_mci(n, " |07[|15D|07]|07elete |07[|15Q|07]|07uit: ");
+	out_mci(n, " |07[|15D|07]|07elete |07[|15L|07]|07ist |07[|15J|07]|07ump |07[|15Q|07]|07uit: ");
 }
 
 static void scan_next(node_t *n, int after);
@@ -276,11 +552,7 @@ static void read_from(node_t *n, int a, int from) {
 	int num = find_visible(n, a, from, +1);
 	if (num) { show_msg(n, num); return; }
 	if (n->scan) { scan_next(n, a); return; }
-	out_mci(n, "\r\nNothing new here.");
-	if (a != 0 && msg_count(a)) out_mci(n, " |15A|07 reads from the start.");
-	out_nl(n);
-	out_mci(n, "|15Your choice|07: ");
-	set_state(n, N_AREA_MENU);
+	mlist_open(n, a, 0);
 }
 
 static bool may_delete(node_t *n, const idx_t *e) {
@@ -289,30 +561,117 @@ static bool may_delete(node_t *n, const idx_t *e) {
 
 static void post_reply(node_t *n);
 
+// A short word to the caller: on the reader's key line with ANSI, a line of its own without.
+static void rd_note(node_t *n, const char *s) {
+	if (n->ansi) { rd_keys(n, s); return; }
+	out_nl(n);
+	out_text(n, s);
+	reader_after_body(n);
+}
+
+// The text moved: by lines, to a line.
+static void rd_scroll(node_t *n, int to) {
+	int h = rd_height(n), max = n->rd_lines > h ? n->rd_lines - h : 0;
+	if (to > max) to = max;
+	if (to < 0) to = 0;
+	if (to == n->rd_top) return;
+	n->rd_top = to;
+	msg_t m;
+	if (!msg_head(n->area, n->msgnum, &m, NULL)) return;
+	rd_len = msg_body(n->area, &m, rd_body, sizeof(rd_body) - 1);
+	rd_body[rd_len] = 0;
+	rd_window(n);
+}
+
 void reader_key(node_t *n, uint32_t k) {
 	int a = n->area, num;
 	idx_t e;
-	switch (upper(k)) {
+	if (n->rd_help) {
+		n->rd_help = false;
+		reader_after_body(n);
+		return;
+	}
+	if (n->rd_jump) {
+		size_t gl = strlen(n->rd_go);
+		if (k >= '0' && k <= '9' && gl + 1 < sizeof(n->rd_go)) {
+			n->rd_go[gl] = (char)k; n->rd_go[gl + 1] = 0;
+			if (n->ansi) rd_keys(n, NULL); else { char c[2] = { (char)k, 0 }; out_text(n, c); }
+		} else if (k == K_BS && gl) {
+			n->rd_go[gl - 1] = 0;
+			if (n->ansi) rd_keys(n, NULL); else OUT_LIT(n, "\b \b");
+		} else if (k == K_ESC || (k == K_ENTER && !gl)) {
+			n->rd_jump = false;
+			if (n->ansi) rd_keys(n, NULL); else reader_after_body(n);
+		} else if (k == K_ENTER) {
+			int want = atoi(n->rd_go);
+			n->rd_jump = false;
+			num = find_visible(n, a, want, +1);
+			if (!num) num = find_visible(n, a, want, -1);
+			if (num) show_msg(n, num); else rd_note(n, "There is no such message.");
+		}
+		return;
+	}
+	if (n->ansi) {
+		int h = rd_height(n);
+		switch (k) {
+		case K_UP: rd_scroll(n, n->rd_top - 1); return;
+		case K_DOWN: rd_scroll(n, n->rd_top + 1); return;
+		case K_PGUP: rd_scroll(n, n->rd_top - (h - 1)); return;
+		case K_PGDN: rd_scroll(n, n->rd_top + (h - 1)); return;
+		case K_HOME: rd_scroll(n, 0); return;
+		case K_END: rd_scroll(n, n->rd_lines); return;
+		case ' ':
+			// a page more, then the next message
+			if (n->rd_top + h < n->rd_lines) { rd_scroll(n, n->rd_top + (h - 1)); return; }
+			k = 'N';
+			break;
+		case K_RIGHT: k = 'N'; break;
+		case K_LEFT: k = 'P'; break;
+		}
+	}
+	switch (k < 128 ? upper(k) : k) {
 	case 'N': case K_ENTER: case ' ':
 		num = find_visible(n, a, n->msgnum + 1, +1);
 		if (num) { show_msg(n, num); return; }
 		if (n->scan) { scan_next(n, a); return; }
-		out_mci(n, "\r\n|07No more messages here.|07\r\n");
-		anykey(n, N_AREA_MENU);
+		rd_note(n, "That was the last message here.");
 		return;
 	case 'P':
 		num = find_visible(n, a, n->msgnum - 1, -1);
 		if (num) { show_msg(n, num); return; }
-		out_mci(n, "\r\n|07That was the first.|07");
-		reader_after_body(n);
+		rd_note(n, "That was the first.");
+		return;
+	case '[': {
+		msg_t m;
+		if (a == 0 || !msg_head(a, n->msgnum, &m, NULL) || !m.reply) { rd_note(n, "It starts its thread."); return; }
+		if (msg_idx(a, (int)m.reply, &e) && visible(n, a, &e)) { show_msg(n, (int)m.reply); return; }
+		rd_note(n, "What it replies to is not here any more.");
+		return;
+	}
+	case ']': {
+		// its first reply; with none, the next reply to what it replies to
+		int first;
+		if (a != 0 && replies(a, n->msgnum, 0, &first) && first) { show_msg(n, first); return; }
+		msg_t m;
+		if (a != 0 && msg_head(a, n->msgnum, &m, NULL) && m.reply &&
+				replies(a, (int)m.reply, n->msgnum, &first) && first) { show_msg(n, first); return; }
+		rd_note(n, "No more replies in this thread.");
+		return;
+	}
+	case 'J':
+		n->rd_jump = true;
+		n->rd_go[0] = 0;
+		if (n->ansi) rd_keys(n, NULL); else out_mci(n, "\r\n|15Jump to #|07");
+		return;
+	case '?':
+		if (n->ansi) rd_help(n);
 		return;
 	case 'R':
 		if (can_write(n, a)) post_reply(n);
 		return;
 	case 'D':
 		if (!msg_idx(a, n->msgnum, &e) || !may_delete(n, &e)) {
-			out_mci(n, "\r\n|12Only its writer (or the sysop) can delete it.|07");
-			reader_after_body(n);
+			rd_note(n, "Only its writer, or the sysop, can delete it.");
 			return;
 		}
 		e.flags |= IDX_DELETED;
@@ -322,19 +681,24 @@ void reader_key(node_t *n, uint32_t k) {
 			// federated: a cancel too -- honoured by other nodes where this
 			// caller wrote it, or is a moderator of the forum (fed.md, "Moderation")
 			msg_t m;
-			if (bbs_area[a].topic[0] && msg_head(a, n->msgnum, &m, NULL) && strlen(m.id) == 64 && fed_cancel(a, m.id) >= 0) {
-				out_mci(n, "\r\n|10Deleted here, and a cancel sent to the network|07 |07(honoured where you wrote it, or moderate the forum)|07\r\n");
-				reader_key(n, 'N');
-				return;
-			}
+			bool cx = bbs_area[a].topic[0] && msg_head(a, n->msgnum, &m, NULL) && strlen(m.id) == 64 && fed_cancel(a, m.id) >= 0;
+			num = find_visible(n, a, n->msgnum + 1, +1);
+			if (!num) num = find_visible(n, a, n->msgnum - 1, -1);
+			const char *said = cx ? "Deleted here, and a cancel sent to the network." : "Deleted.";
+			if (!n->ansi) { out_nl(n); out_text(n, said); out_nl(n); }
+			if (num) { show_msg(n, num); if (n->ansi) rd_keys(n, said); return; }
+			mlist_open(n, a, 0);
+			return;
 		}
-		out_mci(n, "\r\n|10Deleted.|07\r\n");
-		reader_key(n, 'N');
+	case 'L':
+		lastread_save(n);
+		n->scan = n->scan_me = false;
+		mlist_open(n, a, n->msgnum);
 		return;
 	case 'Q': case K_ESC:
 		lastread_save(n);
-		if (n->scan) { n->scan = false; show_menu(n); return; }
-		area_menu(n, a);
+		if (n->scan) { n->scan = n->scan_me = false; show_menu(n); return; }
+		mlist_open(n, a, n->msgnum);
 		return;
 	}
 }
@@ -346,18 +710,48 @@ void reader_key(node_t *n, uint32_t k) {
 static void scan_next(node_t *n, int after) {
 	lastread_save(n);
 	for (int a = after + 1; a < bbs_nareas; a++) {
-		if (!can_read(n, a) || area_new(n, a) == 0) continue;
+		if (!can_read(n, a)) continue;
+		if (n->scan_me) {
+			if (a == 0 || !replies_new(n, a)) continue;
+			n->area = a;
+			uint32_t from = n->lastread[a] > n->repread[a] ? n->lastread[a] : n->repread[a];
+			read_from(n, a, (int)from + 1);
+			return;
+		}
+		if (area_new(n, a) == 0) continue;
 		n->area = a;
 		read_from(n, a, a == 0 ? 1 : (int)n->lastread[a] + 1);
 		return;
 	}
-	n->scan = false;
-	out_mci(n, "\r\n|10That is everything new.|07\r\n");
+	bool me = n->scan_me;
+	n->scan = n->scan_me = false;
+	out_mci(n, me ? "\r\n|15That is every new reply to you.|07\r\n" : "\r\n|15That is everything new.|07\r\n");
 	anykey(n, N_MENU);
+}
+
+int replies_new(node_t *n, int a) {
+	idx_t e[16];
+	int k = 0, last = msg_count(a);
+	if (a <= 0 || !can_read(n, a)) return 0;
+	uint32_t from = (n->lastread[a] > n->repread[a] ? n->lastread[a] : n->repread[a]) + 1;
+	if (last - (int)from > 2000) from = (uint32_t)(last - 2000);		// a forum never read: its recent part
+	for (int i = (int)from; i <= last; ) {
+		int got = msg_idx_many(a, i, e, 16);
+		if (got <= 0) break;
+		for (int j = 0; j < got; j++) if (!(e[j].flags & IDX_DELETED) && reply_to_me(n, a, &e[j])) k++;
+		i += got;
+	}
+	return k;
+}
+
+void replies_start(node_t *n) {
+	n->scan = n->scan_me = true;
+	scan_next(n, 0);
 }
 
 void newscan_start(node_t *n) {
 	n->scan = true;
+	n->scan_me = false;
 	scan_next(n, -1);
 }
 
@@ -672,8 +1066,16 @@ static void zed_event(node_t *n, int r) {
 }
 
 void zed_input(node_t *n, const uint8_t *d, uint32_t len) {
-	if (!n->zed) return;
-	zed_event(n, zetta_key(&((zed_t *)n->zed)->z, d, len, plat_ms()));
+	// zetta takes ZETTA_HOLD bytes a call on top of what it holds, and
+	// drops the rest: a paste is fed a piece at a time, each piece's
+	// event handled before the next -- a long paste lost its middle
+	do {
+		if (!n->zed) return;
+		uint32_t k = len > ZETTA_HOLD ? ZETTA_HOLD : len;
+		zed_event(n, zetta_key(&((zed_t *)n->zed)->z, d, k, plat_ms()));
+		d += k;
+		len -= k;
+	} while (len);
 }
 
 void zed_tick(node_t *n) {
@@ -939,13 +1341,6 @@ static void editor_send(node_t *n) {
 
 bool reader_field(node_t *n) {
 	switch (n->state) {
-	case N_AREAS: {
-		if (!n->field[0]) { show_menu(n); return true; }
-		int a = forum_by_number(n, atoi(n->field));
-		if (a < 0) { forums_show(n); return true; }
-		area_menu(n, a);
-		return true;
-	}
 	case N_POST_TO: {
 		if (!n->field[0]) { area_menu(n, n->area); return true; }
 		char norm[sizeof(n->post.to)];
@@ -1010,7 +1405,8 @@ bool reader_field(node_t *n) {
 bool reader_keyed(node_t *n, uint32_t k) {
 	switch (n->state) {
 	case N_SEND: send_key(n, k); return true;
-	case N_AREA_MENU: return area_menu_key(n, k);
+	case N_AREAS_BAR: forums_key(n, k); return true;
+	case N_AREA_MENU: mlist_key(n, k); return true;
 	case N_READ: reader_key(n, k); return true;
 	case N_QUOTE_ASK:
 		out_nl(n);

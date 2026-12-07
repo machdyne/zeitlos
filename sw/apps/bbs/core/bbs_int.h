@@ -231,14 +231,16 @@ typedef enum {
 	N_MENU,
 	N_PROFILE, N_PROF_PASS_OLD, N_PROF_PASS_NEW, N_PROF_PASS_NEW2, N_PROF_LOC, N_PROF_ROWS,
 	N_SYSOP, N_SYS_PICK, N_SYS_USER, N_SYS_LEVEL, N_SYS_PASS, N_SYS_KICK,
-	N_AREAS,           // the forum list: which one
 	N_READ,            // a message shown: next, reply ...
-	N_AREA_MENU,       // one area: read, write ... (the mail too)
+	N_AREA_MENU,       // one area's message list (msglist.c): the mail too
 	N_POST_TO, N_POST_SUBJ, N_QUOTE_ASK,
 	N_SEND,            // written: how to sign it, radio or not
 	N_EDIT,            // writing a message, a line at a time
 	N_ZETTA,           // writing a message full-screen (zetta, docs/zetta.md)
 	N_ANYKEY,          // "press a key", then back to the menu
+	N_ARRIVE,          // after login: what is new, last callers, one-liners (social.c)
+	N_ONELINERS, N_ONELINER_ADD, N_ONELINER_DEL,
+	N_AREAS_BAR,       // the forum list, a bar on one
 	N_BYE,             // closing once the output has gone
 } nstate_t;
 
@@ -246,6 +248,8 @@ typedef enum {
 enum { PG_NONE = 0, PG_FILE, PG_USERS, PG_WHO, PG_BULLETINS, PG_MSG };
 
 #define FIELD_MAX 320                  // an editor line: 76 characters of up to 4 bytes
+#define UI_ITEMS  16                   // a lightbar menu's items (ui.c)
+#define ML_ROWS   48                   // the message list's rows, at most (msglist.c)
 
 typedef struct {
 	nstate_t state;
@@ -295,10 +299,12 @@ typedef struct {
 
 	// messages
 	uint32_t lastread[AREA_MAX];       // per area (not mail): the last number read
+	uint32_t repread[AREA_MAX];        // ... and the last reply to this caller seen in the replies scan
 	bool lastread_dirty;
 	int area;                          // the area being read or written
 	int msgnum;                        // the message shown
 	bool scan;                         // a new-scan: on to the next area at the end
+	bool scan_me;                      // ... of new replies to this caller only
 	uint32_t pg_end;                   // PG_MSG: where the body ends in the log
 	msg_t post;                        // the message being written
 	char *ed;                          // its body (malloc'd while writing)
@@ -307,6 +313,21 @@ typedef struct {
 	int ed_lines;
 	int sig;                           // N_SEND: FED_ALG_* chosen
 	bool radio;                        // N_SEND: by radio too
+
+	// a lightbar menu (ui.c): its items, which is chosen, where it is drawn
+	struct { char key; char right[7]; const char *label; } ui[UI_ITEMS];
+	int ui_n, ui_bar, ui_id, ui_row, ui_col, ui_w;
+	// the message list (msglist.c): the messages on the screen, which is chosen
+	int ml_num[ML_ROWS];
+	int ml_n, ml_bar;
+	char ml_go[8];                     // a number being typed, to jump to
+	char ml_find[64];                  // /: what to find (writer, subject); kept for the next /
+	bool ml_finding;                   // ... being typed
+	uint8_t ml_mode;                   // ML_ALL, ML_TO_ME (replies to this caller)
+	// the reader (reader.c): the message's text, a window of it at a time
+	int rd_lines, rd_top;              // its lines, wrapped; the first one shown
+	bool rd_jump, rd_help;             // J: a number being typed (rd_go); ?: the keys shown
+	char rd_go[8];
 
 	// sysop: the user being edited
 	user_t edit;
@@ -320,10 +341,44 @@ typedef struct {
 
 extern node_t *bbs_node[BBS_NODES_MAX];
 
+// reader.c, for the message list
+int reader_find(node_t *n, int a, int from, int dir);   // the next message this caller sees; 0 none
+void reader_show(node_t *n, int a, int num);
+void reader_write(node_t *n, int a);
+bool reader_can_read(node_t *n, int a);
+bool reader_can_write(node_t *n, int a);
+
+// social.c: around a call
+void notice_show(node_t *n);           // text/notice.txt, framed, on the welcome screen
+void callers_add(node_t *n);           // this login, to the last callers
+void callers_show(node_t *n);
+void arrive_show(node_t *n);
+void arrive_key(node_t *n, uint32_t k);
+void oneliners_show(node_t *n);
+void oneliners_key(node_t *n, uint32_t k);
+void oneliners_field(node_t *n);
+
 // msgbase.c, for a node
 void lastread_load(node_t *n);
 void lastread_save(node_t *n);
 int area_new(node_t *n, int a);
+int replies_new(node_t *n, int a);    // new replies to this caller in forum a
+void replies_start(node_t *n);       // the scan of them, every forum
+
+// ui.c: lightbar menus. ui_begin(), ui_add() each item, ui_draw(); then
+// every key through ui_key(), which moves the bar and turns Enter into the
+// chosen item's key. `id` keeps the bar where it was for the same menu.
+void ui_begin(node_t *n, int id);
+void ui_add(node_t *n, char key, const char *label, const char *right);
+void ui_draw(node_t *n, int row, const char *status);
+uint32_t ui_key(node_t *n, uint32_t k);
+enum { UI_MAIN = 1, UI_PROFILE, UI_SYSOP, UI_FORUMS };
+
+// msglist.c: the message list of forum a (0: the mail), the bar on `num`
+// (0: the first new one, else the last)
+enum { ML_ALL, ML_TO_ME };
+void mlist_open(node_t *n, int a, int num);
+void mlist_key(node_t *n, uint32_t k);
 
 // session.c, for the other screens
 void set_state(node_t *n, nstate_t s);
@@ -342,6 +397,10 @@ uint32_t upper(uint32_t k);
 #define K_DOWN   0x110005
 #define K_LEFT   0x110006
 #define K_RIGHT  0x110007
+#define K_PGUP   0x110008
+#define K_PGDN   0x110009
+#define K_HOME   0x11000A
+#define K_END    0x11000B
 
 // reader.c: forums, mail, the new-scan, writing
 void forums_show(node_t *n);
@@ -372,9 +431,17 @@ void out_nl(node_t *n);
 void out_cls(node_t *n);
 void out_rev(node_t *n, bool on);
 void out_attr_reset(node_t *n);
-void out_fg(node_t *n, int color);             // 0-15; nothing when colour is off
+void out_fg(node_t *n, int color);             // a pipe code's 0-15: bold for 8-15, else normal
+void out_bold(node_t *n, bool on);
 void out_rule(node_t *n);                      // a line across the screen
-void out_title(node_t *n, const char *title);  // the bar at the top of a screen
+void out_title(node_t *n, const char *title);  // the bar at the top of a screen, then a blank line
+void out_titlebar(node_t *n, const char *title, const char *right);   // the bar alone
+void out_status(node_t *n, const char *keys);  // the bottom two rows: a line, the keys
+void out_goto(node_t *n, int row, int col);    // 1-based; nothing without ANSI
+void out_eol(node_t *n);                       // clear to the end of the line
+void out_glyph(node_t *n, uint32_t cp);
+int out_cols(const node_t *n);
+int out_rows(const node_t *n);
 uint32_t out_room(const node_t *n);
 
 #endif

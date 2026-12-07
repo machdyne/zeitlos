@@ -4,12 +4,13 @@
  *
  * bbs -- everything a caller sees goes through here.
  *
- * One design for every terminal (docs/bbs.md, "Screens"): what a
- * screen means is carried by its text, its layout and reverse video;
- * colour only decorates, and is dropped for a caller without it --
- * Zeitlos's own `term` is one bit deep. Text is UTF-8 until the last
- * moment, then sent as the caller's terminal wants it: UTF-8, CP437, or
- * ASCII with line drawing as - | +.
+ * One design for every terminal (docs/bbs.md, "Screens"): VT100. What a
+ * screen means is carried by its text, its layout, reverse video and
+ * bold -- no colour: Zeitlos's own `term` is one bit deep, and every
+ * screen has to read the same there. The pipe codes' colours become
+ * bold (8-15) or normal (0-7). Text is UTF-8 until the last moment,
+ * then sent as the caller's terminal wants it: UTF-8, CP437, or ASCII
+ * with line drawing as - | +.
  *
  * Text that came from a caller -- a handle, a location -- is written
  * with out_text(), which lets no control character through: nobody gets
@@ -82,21 +83,37 @@ void out_rev(node_t *n, bool on) {
 	else OUT_LIT(n, "\x1b[27m");
 }
 
-// DOS colour numbers (the pipe codes' 0-15) to ANSI's 0-7.
-static const uint8_t dos_ansi[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };
-
+// A pipe code's colour, 0-15: bold for the bright ones (8-15), normal
+// for the rest. VT100 has bold; it has no colour.
 void out_fg(node_t *n, int c) {
+	if (!n->ansi || c < 0 || c > 15) return;
+	if (c >= 8) OUT_LIT(n, "\x1b[1m");
+	else OUT_LIT(n, "\x1b[22m");
+}
+
+void out_bold(node_t *n, bool on) {
+	if (!n->ansi) return;
+	if (on) OUT_LIT(n, "\x1b[1m");
+	else OUT_LIT(n, "\x1b[22m");
+}
+
+void out_goto(node_t *n, int row, int col) {
 	char b[16];
-	if (!n->ansi || !n->color || c < 0 || c > 15) return;
-	int k = snprintf(b, sizeof(b), "\x1b[%d;3%dm", c >= 8 ? 1 : 22, dos_ansi[c & 7]);
+	if (!n->ansi) return;
+	int k = snprintf(b, sizeof(b), "\x1b[%d;%dH", row, col);
 	out_raw(n, b, (uint32_t)k);
 }
 
-static void out_bg(node_t *n, int c) {
-	char b[12];
-	if (!n->ansi || !n->color || c < 0 || c > 7) return;
-	int k = snprintf(b, sizeof(b), "\x1b[4%dm", dos_ansi[c]);
-	out_raw(n, b, (uint32_t)k);
+void out_eol(node_t *n) {
+	if (n->ansi) OUT_LIT(n, "\x1b[K");
+}
+
+int out_cols(const node_t *n) { return n->cols > 1 ? n->cols : 80; }
+int out_rows(const node_t *n) { return n->rows >= 10 ? n->rows : 24; }
+
+// A character drawn as the caller's terminal can (a line, a mark).
+void out_glyph(node_t *n, uint32_t cp) {
+	out_cp(n, cp);
 }
 
 void out_cls(node_t *n) {
@@ -106,37 +123,59 @@ void out_cls(node_t *n) {
 
 void out_rule(node_t *n) {
 	int w = (n->cols > 1 ? n->cols : 80) - 1;
-	out_fg(n, 3);			// not dark grey: in some colour schemes it is the background
 	for (int i = 0; i < w; i++) out_cp(n, 0x2500);        // ─
-	out_fg(n, 7);
 	out_nl(n);
 }
 
-void out_title(node_t *n, const char *title) {
-	char line[160];
-	int w = (n->cols > 1 ? n->cols : 80) - 1;
+// The bar at the top: " name │ title", and `right` at its right end.
+// The screen is cleared first; the cursor ends on the next row.
+void out_titlebar(node_t *n, const char *title, const char *right) {
+	char line[200], r[80];
+	int w = out_cols(n) - 1;
 	out_cls(n);
-	// " name │ title": the separator is a line, which every terminal
-	// here can draw -- CP437 has it, ASCII makes it |, and Zeitlos's
-	// own term has it since phase 2. Not an em dash: Latin-9 has none,
-	// and term would show the missing-glyph box.
+	// the separator is a line, which every terminal here can draw --
+	// CP437 has it, ASCII makes it |, and Zeitlos's own term has it.
+	// Not an em dash: Latin-9 has none.
 	snprintf(line, sizeof(line), " %s \xE2\x94\x82 %s", bbs_cfg.name, title);
-	int len = utf8_chars(line);
+	snprintf(r, sizeof(r), "%s%s", right && right[0] ? right : "", right && right[0] ? " " : "");
+	int rl = utf8_chars(r);
+	char cut[sizeof(line)];
+	utf8_pad(cut, sizeof(cut), line, w - rl > 10 ? w - rl : w);	// the title gives way to the right part
 	if (n->ansi) {
-		// The bar is reverse video on every terminal; colour, where
-		// there is any, only tints it.
-		out_rev(n, true);
-		out_fg(n, 15);
-		out_text(n, line);
-		for (int i = len; i < w; i++) OUT_LIT(n, " ");
+		// reverse and bold: the selection bar is reverse alone
+		OUT_LIT(n, "\x1b[1;7m");
+		out_text(n, cut);
+		if (w - rl > 10) out_text(n, r);
 		out_attr_reset(n);
 		out_nl(n);
 	} else {
 		out_text(n, line);
+		if (rl) { out_text(n, "  "); out_text(n, r); }
 		out_nl(n);
 		out_rule(n);
 	}
+}
+
+void out_title(node_t *n, const char *title) {
+	out_titlebar(n, title, NULL);
 	out_nl(n);
+}
+
+// The bottom of a screen: a line, and the keys (|codes: |15 for a key).
+// On a terminal without ANSI, simply printed where the cursor is.
+void out_status(node_t *n, const char *keys) {
+	if (n->ansi) {
+		out_goto(n, out_rows(n) - 1, 1);
+		out_rule(n);
+		out_eol(n);
+		out_mci(n, keys);
+		out_attr_reset(n);
+	} else {
+		// a prompt, on a terminal that types where the cursor is: the
+		// answer goes on the same line
+		out_rule(n);
+		out_mci(n, keys);
+	}
 }
 
 /* -- pipe codes --
@@ -162,7 +201,7 @@ static bool mci_code(node_t *n, char a, char b) {
 	if (a >= '0' && a <= '9' && b >= '0' && b <= '9') {
 		int v = (a - '0') * 10 + (b - '0');
 		if (v > 23) return false;
-		if (n) { if (v <= 15) out_fg(n, v); else out_bg(n, v - 16); }
+		if (n && v <= 15) out_fg(n, v);		// backgrounds: VT100 has none
 		return true;
 	}
 	if (a == 'C' && b == 'L') { if (n) out_cls(n); return true; }

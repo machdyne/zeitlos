@@ -2,7 +2,7 @@
 # The machine's sshd (ssh.service / ssh.socket) is a different unit, untouched.
 
 [Unit]
-Description=sshd for the BBS (callers only, port 2222)
+Description=sshd for the BBS (callers only; the port is in /etc/ssh/sshd_bbs_config)
 After=network.target bbs.service
 
 [Service]

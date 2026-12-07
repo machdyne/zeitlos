@@ -10,7 +10,7 @@ APP_LISTING = 0
 
 # The core, and the platform from sw/common (zplat_zeitlos.c).
 SRC_DIRS = core
-CORE = cfg.o out.o session.o text.o users.o msgbase.o reader.o fedlink.o
+CORE = cfg.o out.o session.o text.o users.o msgbase.o reader.o msglist.o ui.o social.o fedlink.o
 OBJS = zeitlos.o zobj.o zport.o zcfg.o zfsapp.o zrng.o zsha256.o zjson.o zetta.o $(CORE) zplat_zeitlos.o bbs.o
 
 # 4 KB of output per caller, and 6 KB for a message being written, on

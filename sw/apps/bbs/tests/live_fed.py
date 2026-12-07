@@ -81,7 +81,11 @@ class Caller:
     def join(self, handle, pw="hunter22"):
         self.type("new\r"); self.type(handle + "\r"); self.type(pw + "\r"); self.type(pw + "\r")
         self.type("Somewhere\r"); self.type("y", 0.6)
-        for _ in range(8): self.type("\r", 0.25)
+        # past the bulletins and what is new, to the menu -- and no further:
+        # Enter at the menu chooses an item
+        for _ in range(8):
+            if b"Main menu" in self.screen[-3000:]: break
+            self.type("\r", 0.25)
     def post(self, forum, subject, lines, keys=""):
         # the full-screen editor (zetta): the Subject field, Enter, the
         # text, Ctrl-S to post; then the signature (keys, e.g. "n", "r")
@@ -93,9 +97,8 @@ class Caller:
             for k in keys: self.type(k)
             self.type("\r", 0.8)
         text = self.screen.decode("utf-8", "replace")
-        # any key -> the forum's menu; q -> the forum list; Enter (it is a
-        # field) -> the main menu
-        self.type("\r"); self.type("q"); self.type("\r")
+        # any key -> the forum's list; q -> the forum list; q -> the main menu
+        self.type("\r"); self.type("q"); self.type("q")
         return text
 
 def mail(c, to, subject, lines):
@@ -204,19 +207,20 @@ try:
     ck(deleted(BB, "general", "Hello from Alpha") is True, "deleted on beta")
     time.sleep(8)
     ck(deleted(BA, "general", "Hello from Alpha") is False, "but not on alpha: beta's cancel is not honoured there")
-    anna.type("q"); anna.type("q"); anna.type("\r")
+    anna.type("q"); anna.type("q"); anna.type("q")
     # phil deletes a post of his own: alpha is its origin -- honoured everywhere
     phil.post(1, "To be withdrawn", ["Posted, then deleted by its writer."])
     ck(wait_for(lambda: deleted(BB, "general", "To be withdrawn") is False, 20), "(phil's second post on beta)")
     phil.type("f"); phil.type("1\r"); phil.type("a")
     for _ in range(3):
-        if "To be withdrawn" in phil.screen.decode("utf-8", "replace")[-1500:]: break
+        # the message on the screen now: what came after the last clear
+        if b"To be withdrawn" in phil.screen.split(b"\x1b[2J")[-1]: break
         phil.type("n")
     phil.type("d", 0.8)
     ck(deleted(BA, "general", "To be withdrawn") is True, "phil deletes it on alpha")
     ck(wait_for(lambda: deleted(BB, "general", "To be withdrawn") is True, 25), "and on beta: his node's cancel honoured there")
     ck(deleted(BB, "general", "Hello from Beta") is False, "beta's own post untouched")
-    phil.type("q"); phil.type("q"); phil.type("\r")
+    phil.type("q"); phil.type("q"); phil.type("q")
 
     # -- unsigned, as its writer chose: so labelled --
     phil.post(1, "Not signed", ["Plain."], keys="n")
@@ -231,7 +235,7 @@ try:
     for _ in range(12): phil.type("radio " * 15 + "\r", 0.15)	# 1,080 characters, a line at a time
     phil.type("\x13", 0.8); phil.type("r")
     ck("Too long for radio" in plain(phil.screen), "over 1,000 characters: too long for radio, said at once")
-    phil.type("a"); phil.type("\r"); phil.type("q"); phil.type("\r")
+    phil.type("a"); phil.type("\r"); phil.type("q"); phil.type("q")
 
     # -- a local forum stays local --
     phil.post(2, "Just here", ["Not for the network."])

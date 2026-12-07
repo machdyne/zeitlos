@@ -38,7 +38,7 @@ and whose posts go out to the network.
 | Safety of `noauth` | sessions are marked unauthenticated; shells refuse them ([ports.md](ports.md#who-is-connecting)) | a misconfigured listener fails closed, in the program that would hand out a shell |
 | Config lists | `;`-separated | commas are legal in FAT names |
 | Passwords | salted, iterated SHA-256 | simple and enough for a BBS; `zsha256` is already here. No Argon2 |
-| Screens | one design for every terminal: layout, menus and meaning carried by text, position and reverse video; colour decoration only. Box drawing in UTF-8, which `term` draws ([terminal.md](terminal.md#line-drawing)); CP437 for callers who ask for it | `term` is 1bpp; the same screens must work there and in SyncTERM |
+| Screens | one design for every terminal, VT100: layout, menus and meaning carried by text, position, reverse video and bold; no colour. Box drawing in UTF-8, which `term` draws ([terminal.md](terminal.md#line-drawing)); CP437 for callers who ask for it | `term` is 1bpp; the same screens must work there and in SyncTERM |
 | Charsets | UTF-8 inside; per caller UTF-8, CP437 or ASCII at the edge | SyncTERM and friends expect CP437 |
 | ANSI art | optional sysop files, not designed around | colour art does not survive 1bpp; shade blocks (dithered) do |
 | Federation | a native protocol first; an FTN gateway optional, later | no master, peers chosen locally, reliable after downtime. FidoNet's addressing is assigned hierarchically. ActivityPub needs an always-on HTTPS server and is push-based |
@@ -181,41 +181,51 @@ question as a little noise before the welcome screen; that is the price
 of asking, and why it is asked once.
 
 Each user can override what was found, in **Profile and terminal**:
-characters (detect, UTF-8, CP437, ASCII), colour (detect, on, off) and
-rows. The profile screen has a box test -- two boxes and four shades --
-to see which is right.
+characters (detect, UTF-8, CP437, ASCII) and rows. The profile screen
+has a box test -- two boxes and four shades -- to see which is right.
 
 Input is translated too: a CP437 caller's `ü` (0x81) arrives as ü, so a
 handle typed on SyncTERM is found when typed on `term`.
 
 ## Screens
 
-**One design for every terminal** (the decision above). A screen's
-meaning is in its text, its layout and reverse video; colour, where the
-terminal has it, only tints. Menu keys are in brackets, `[B] Bulletins`,
-so they read the same in colour, in black and white (Zeitlos's `term`
-is 1bpp) and in plain ASCII. Title bars are reverse video,
-` name │ title`. Characters are the ones every terminal here can draw:
-Latin-9 and line drawing -- **not** an em dash or curly quotes, which
-Latin-9 lacks and `term` would show as its missing-glyph box (the tests
-check for that).
+**VT100, every screen.** A screen's meaning is in its text, its layout,
+reverse video and bold -- no colour: Zeitlos's own `term` is one bit
+deep, and every screen has to read the same there. The escape codes
+used are VT100's alone: cursor position, erase, bold, reverse.
+Characters are the ones every terminal here can draw: Latin-9 and line
+drawing -- **not** an em dash or curly quotes, which `term` would show
+as its missing-glyph box (the tests check for that) -- and key hints
+are words, `Up/Dn` and `PgUp/PgDn`: CP437 has its arrows among the
+control characters.
+
+**The look:** a title bar across the top in bold reverse video, ` name
+│ where you are`, with a count or the time at its right end; the keys
+on the bottom line, under a rule. **Lightbars** everywhere a caller
+chooses -- the main menu, the forum list, the message list, the
+profile, the sysop's menu: a reverse-video bar moved with Up/Down
+(PgUp/PgDn, Home, End), Enter to choose. Every item keeps its hot key,
+so a caller who types letters sees no difference. The bar stops at the
+ends: never round from the first item to Goodbye. Without ANSI, menus
+are lists with `[K]` keys and a prompt.
 
 **Pipe codes** in bulletins and `text/` screens -- the codes Mystic,
 Renegade and friends use, so imported text keeps its look:
 
 | code | |
 |---|---|
-| `\|00`-`\|15` | foreground colour, DOS order (`\|07` grey, `\|15` white, `\|12` bright red) |
-| `\|16`-`\|23` | background colour |
+| `\|00`-`\|15` | colours, DOS order: the bright ones (`\|08`-`\|15`) bold, the rest normal |
+| `\|16`-`\|23` | background colours: nothing, on VT100 |
 | `\|CL` `\|CR` | clear the screen; a new line |
 | `\|BN` `\|SN` | the BBS's name; the sysop |
 | `\|UH` `\|ND` | the caller's handle; their node |
 | `\|DA` | the date and time now, UTC |
-| `\|RV` `\|RO` | reverse video on, off -- ours: meaning that survives a terminal without colour |
+| `\|RV` `\|RO` | reverse video on, off -- ours |
 | `\|\|` | a `\|` |
 
-Anything else after `|` is shown as it is. Colour codes do nothing for
-a caller without colour.
+Anything else after `|` is shown as it is. On VT100 the colour codes
+become bold (`|08`-`|15`) and normal (`|00`-`|07`); backgrounds do
+nothing.
 
 **Text from callers is never interpreted.** A handle, a location --
 anything a caller typed -- is written without pipe codes and without
@@ -232,10 +242,39 @@ titled by their name without a leading number: `01-house_rules.txt` is
 last call** -- all of them the first time -- and `B` shows them all.
 Long ones are paged: Enter goes on, Q stops.
 
-**Replacing screens:** `text/welcome.txt` replaces the welcome screen,
-`text/menu.txt` the main menu (list the keys yourself: N F M B W U P G,
-and S for sysops). Keep them to one screen.
+**The sysop's screens**, in `text/` (UTF-8, pipe codes; one screen each):
 
+| file | |
+|---|---|
+| `notice.txt` | a notice in a frame on the welcome screen, above the login prompt -- "the BBS has moved", say. A first line `# Title` titles the frame |
+| `welcome.txt` | replaces the welcome screen whole (the node line and the notice go with it) |
+| `menu.txt` | replaces the main menu (list the keys yourself) |
+
+## Arriving
+
+After login, and after any new bulletins: **what is new** -- letters,
+messages and in how many forums, replies to you -- then the **last
+callers** and the **one-liners**, as many as the screen has room for.
+`N` starts the new-scan from there, `Y` the replies to you, `O` the
+one-liners; Enter goes to the main menu.
+
+- **Last callers** (`C` on the main menu): the last 20 logins -- handle,
+  location, when, telnet or ssh -- in `<datadir>/callers`.
+- **One-liners** (`O`): a wall of lines of at most 70 characters, the
+  last 30 kept, in `<datadir>/oneliners`. Anyone logged in adds one
+  (`A`); the sysop sees them numbered and deletes one by its number
+  (`D`).
+- **Replies to you** (`Y`): the replies to your posts, in every forum,
+  that you have not seen -- read one by one, like the new-scan. Reading
+  them does not mark the rest of a forum read: the replies have a
+  position of their own, a second number on the forum's line in
+  `lastread/<id>.txt` (`general 12 30`). The main menu shows how many
+  are waiting.
+
+Both files are text, a line a record, fields separated by tabs; each is
+rewritten whole, to a new file renamed into place.
+
+## Messages
 ## Messages
 
 ### Forums
@@ -260,16 +299,48 @@ them; `W` appears only where they may write.
 
 ### Reading
 
-- **`N` on the main menu: the new-scan.** Unread mail first, then every
-  forum with something new, in order, message by message. `Q` stops.
-- **`F`: the forums**, with how many are new and in all; a forum's menu
-  reads the new ones, or all from the start.
-- **`M`: your mail.** Only letters addressed to you. The main menu says
-  when some are new.
+- **`F`: the forums**, with how many are new and in all. Enter (or the
+  forum's number) opens its **message list**.
+- **`M`: your mail** -- the same list, of the letters addressed to you.
+- **`N`: the new-scan.** Unread mail first, then every forum with
+  something new, message by message. `Q` stops.
+- **`Y`: replies to you** (above, "Arriving").
 
-A message shows its forum, number, writer, recipient (mail), subject,
-date (UTC), and what it replies to, then its body a page at a time.
-Then: **N**ext (or Enter), **P**revious, **R**eply, **D**elete, **Q**uit.
+**The message list**: number, `*` for new, writer, `≈` if its writer
+asked for radio, subject, date. It opens with the bar on the first new
+message, or the last one; coming back from a message, on that message.
+Up/Down move the bar, PgUp/PgDn a page, Home and End; Enter reads;
+**a number typed and Enter** jumps to that message. **`/` finds**: text
+typed on the bottom line, Enter, and the bar goes to the next message
+whose writer or subject has it (ASCII letters in either case), round to
+the start past the end; `/` and Enter alone finds the same again, Esc
+gives up. `W` writes (where the caller may), `N` goes on to the next
+forum with something new, `Y` shows only the replies to you in this
+forum (`Y` or `Q` again for all), `Q` goes back. Moving the bar redraws two rows, not the screen.
+Without ANSI the list is printed a page at a time: a number reads that
+message, Enter turns the page, `P` turns back.
+
+**The reader**: the header in a frame -- writer, date, subject, the
+signature (federated forums), where it sits in its thread (`reply to
+#202 · 3 replies`), or the recipient of a letter -- and the text in a
+window under it that scrolls, the header staying put; the line under
+the window says how much more there is.
+
+| | |
+|---|---|
+| Right, Left (`N`, `P`), Enter | the next and previous message |
+| Up/Down, PgUp/PgDn, Home/End, Space | the text; Space at its end goes on to the next message |
+| `[` | the message this one replies to |
+| `]` | its first reply -- or, with none, the next reply in the thread |
+| `J` | jump to a message by its number |
+| `L`, `Q` | the list, the bar on this message |
+| `R`, `D` | reply; delete |
+| `?` | the keys, in the window, until the next key |
+
+At 40 columns (a board's own terminal) the frame has one column:
+writer, subject, and the date with the signature in short; the thread
+is under `[` and `]`. Without ANSI: the header, the text a page at a
+time, and a prompt with the same keys.
 
 **Message text is a caller's text** and is shown as it is: pipe codes
 are not interpreted, control characters are not sent. Colours in
@@ -286,7 +357,7 @@ recipient of a letter may, and the sysop may delete anything.
 
 ### Writing
 
-`W` in a forum's menu, or in the mail's (which asks for a handle
+`W` in a forum's list, or in the mail's (which asks for a handle
 first), or `R` on a message. A reply takes `Re:` and the subject, is
 addressed back to the writer of a letter, and may quote the original.
 
@@ -303,7 +374,10 @@ keys along the bottom:
 | `Esc` | a menu of everything |
 
 It is stored as lines of at most 79 columns, the same way on as the
-line editor's `/s`: local forums, mail and federated forums alike.
+line editor's `/s`: local forums, mail and federated forums alike. A
+paste of any length arrives whole: the editor takes 256 bytes at a
+time, and the BBS hands it a long paste in pieces (it took 512 bytes of
+a network read and lost the rest).
 While writing, a caller's text (6 KB on Zeitlos) and ~5 KB for the
 editor, its cut buffer and the original replied to are allocated, and
 freed when the writing ends or the caller hangs up (`tests/test_bbs.c`
@@ -581,11 +655,14 @@ changed.
 ## Memory
 
 On Zeitlos, `bbs` is in the **LARGE** tier (64KB of stack and heap,
-`sw/os/kernel.h`). Each node is about 6KB, most of it a 4KB output ring;
+`sw/os/kernel.h`). Each node is about 7KB, most of it a 4KB output ring;
 four nodes by default. Someone writing a message has a 6KB editor
 buffer besides, allocated when they start and freed when they stop; if
 there is no memory for one, they are told to try again in a moment. Each caller can have eight 512-byte sends
-waiting for acknowledgement. A page of text stops early, with its "go
+waiting for acknowledgement. The reader keeps one 16KB buffer for the
+text on the screen (a federated post can be that long), and the last
+callers and one-liners one of 8KB -- one caller at a time uses each. A
+moving lightbar redraws two rows, never the screen. A page of text stops early, with its "go
 on" prompt, rather than let the ring overflow, so a dense page is never
 cut off. On Linux the ring is 16KB.
 
@@ -623,7 +700,7 @@ check once a second.
 make -C sw/apps/bbs test
 ```
 
-- `tests/test_bbs.c` (146 checks): the core on the Linux platform with a
+- `tests/test_bbs.c` (229 checks): the core on the Linux platform with a
   fake clock. Its UTF-8 caller is `sw/common/zvt100.c`, the emulator
   `term` uses: it answers the detection probe by itself, and checks are
   made on the **screen as it would look** -- including that nothing on
@@ -638,7 +715,18 @@ make -C sw/apps/bbs test
   and who sees it, deleting and who may, forum levels, a bad
   `forums.cfg`, an index rebuilt after a crash, torn writes (including
   one whose length field fits), a forged header, a full editor, an
-  editor abandoned by hanging up, and a restart. Run twice: with the
+  editor abandoned by hanging up, and a restart. And finding one's way:
+  the lightbar menus (the bar in reverse video, never wrapping round to
+  Goodbye), the message list (the bar on the first new one, Down, Page
+  Up and Down, a number typed), the reader (scrolling with the header
+  kept, End, `[` and `]` through a thread, `J`, `?`, `L` back to the
+  list at that message), finding (either case, onward, round from the
+  end, again, nothing found, Esc), the reader at 40 columns (nothing
+  past column 40), replies to you (counted, scanned, the forum
+  left unread, the second number in `lastread`), a 2.4 KB paste arriving
+  whole, the notice framed on the welcome screen, one-liners added and
+  deleted by the sysop, the last callers, the list on a terminal
+  without ANSI, and no colour code ever sent. Run twice: with the
   default sizes (8KB ring, 8KB editor) under AddressSanitizer, leak
   detection and UBSan; then with the Zeitlos sizes (4KB, 6KB).
 - `tests/test_zport.c` (21 checks): the real `bbs.c` against a scripted

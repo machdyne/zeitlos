@@ -184,23 +184,37 @@ ExecStart=/usr/local/bin/bbs -d /var/lib/bbs -t 23
 then open 23 in both firewalls and `sudo systemctl restart bbs`.
 
 **SSH for callers to 22 -- move your own SSH off 22 first.** This is
-the one step that can lock you out:
+the one step that can lock you out, so keep your session open until
+step 3 works. Your own SSH goes to 2222 here, the port the BBS's sshd
+had: so the two swap.
 
-1. Pick a port for yourself, 2200 say, and open it in both firewalls.
-2. `sudo systemctl edit ssh.socket` (Ubuntu 24.04 starts sshd from a
-   socket):
+1. Open 2222 at the provider, and `sudo ufw allow 2222/tcp`.
+2. Point the BBS's sshd at 22 (it starts later):
+   `sudo sed -i 's/^Port 2222$/Port 22/' /etc/ssh/sshd_bbs_config`.
+   Then free 2222 and move the machine's sshd onto it -- on Ubuntu 24.04
+   it is started from a socket: `sudo systemctl stop sshd-bbs`, `sudo
+   systemctl edit ssh.socket`,
 
    ```
    [Socket]
    ListenStream=
-   ListenStream=2200
+   ListenStream=0.0.0.0:2222
+   ListenStream=[::]:2222
    ```
 
-   then `sudo systemctl daemon-reload && sudo systemctl restart ssh.socket`.
-3. **Keep this session open**; log in on 2200 from a second terminal.
-   Only when that works:
-4. `Port 22` in `/etc/ssh/sshd_bbs_config`, then `sudo systemctl restart
-   sshd-bbs`.
+   (both lines: the socket binds IPv6 only, and one line leaves IPv4
+   callers refused), then `sudo systemctl daemon-reload && sudo
+   systemctl restart ssh.socket`. Without the socket (`systemctl
+   is-active ssh.socket` says inactive): `Port 2222` in
+   `/etc/ssh/sshd_config`, and `sudo systemctl restart ssh`.
+3. **From a second terminal**, `ssh -p 2222 you@bbs.example.com`. Only
+   when that works:
+4. `sudo systemctl start sshd-bbs`. `sudo ss -tlnp | grep -E ':(22|2222) '`
+   shows both. Your own client now finds the BBS's host key on 22 and
+   warns: `ssh-keygen -R bbs.example.com`.
+
+Undoing step 2, from the session still open: `sudo systemctl revert
+ssh.socket`, daemon-reload, restart `ssh.socket`.
 
 ## When something is not right
 

@@ -224,6 +224,17 @@ static void esc_done(node_t *n) {
 		case 'B': on_key(n, K_DOWN); return;
 		case 'C': on_key(n, K_RIGHT); return;
 		case 'D': on_key(n, K_LEFT); return;
+		case 'H': on_key(n, K_HOME); return;
+		case 'F': on_key(n, K_END); return;
+		}
+	}
+	// ESC [ n ~: Page Up/Down, Home and End, as the various terminals send them
+	if (len == 4 && e[1] == '[' && e[3] == '~') {
+		switch (e[2]) {
+		case '5': on_key(n, K_PGUP); return;
+		case '6': on_key(n, K_PGDN); return;
+		case '1': case '7': on_key(n, K_HOME); return;
+		case '4': case '8': on_key(n, K_END); return;
 		}
 	}
 	// anything else (function keys, a paste bracket ...): ignored
@@ -506,8 +517,10 @@ static void who_line(node_t *n, int i, char *out, size_t cap) {
 	case N_PAGER:
 		doing = o->pg_kind == PG_BULLETINS ? "reading bulletins" : o->pg_kind == PG_USERS ?
 			"looking at the users" : o->pg_kind == PG_WHO ? "looking at who is on" : "reading"; break;
-	case N_MENU: case N_ANYKEY: doing = "at the menu"; break;
-	case N_AREAS: case N_AREA_MENU: case N_READ: doing = "reading messages"; break;
+	case N_MENU: case N_ANYKEY: case N_ARRIVE: doing = "at the menu"; break;
+	case N_ONELINERS: case N_ONELINER_ADD: case N_ONELINER_DEL: doing = "at the one-liners"; break;
+	case N_AREAS_BAR: doing = "reading messages"; break;
+	case N_AREA_MENU: case N_READ: doing = "reading messages"; break;
 	case N_POST_TO: case N_POST_SUBJ: case N_QUOTE_ASK: case N_SEND: case N_EDIT: case N_ZETTA: doing = "writing a message"; break;
 	case N_BYE: doing = "leaving"; break;
 	default:
@@ -555,6 +568,7 @@ static void pager_end(node_t *n) {
 	n->pg_kind = PG_NONE;
 	if (then == N_READ) reader_after_body(n);
 	else if (then == N_MENU) show_menu(n);
+	else if (then == N_ARRIVE) arrive_show(n);
 	else anykey(n, N_MENU);
 }
 
@@ -594,6 +608,7 @@ static void pager_key(node_t *n, uint32_t k) {
 		bool msg = n->pg_kind == PG_MSG;
 		n->pg_kind = PG_NONE;
 		if (msg) reader_after_body(n);          // the rest of a message skipped: its prompt
+		else if (n->pg_then == N_ARRIVE) arrive_show(n);	// bulletins at login skipped
 		else show_menu(n);
 		return;
 	}
@@ -646,13 +661,15 @@ static void ask_handle(node_t *n) {
 static void welcome(node_t *n) {
 	if (!show_text(n, "welcome")) {
 		out_title(n, "Welcome");
-		out_fmt(n, "  Welcome to |15%s|07.\r\n", bbs_cfg.name);
-		if (bbs_cfg.sysop[0]) out_fmt(n, "  Your sysop is %s.\r\n", bbs_cfg.sysop);
+		out_fmt(n, "  Welcome to |15%s|07.", bbs_cfg.name);
+		if (bbs_cfg.sysop[0]) out_fmt(n, "  Your sysop is %s.", bbs_cfg.sysop);
 		out_nl(n);
-		out_fmt(n, "  |07Node %d of %d  -  %s  -  %s%s|07\r\n", node_index(n) + 1, n_nodes,
-			n->ansi ? (n->charset == CS_UTF8 ? "ANSI, UTF-8" : "ANSI, CP437") : "plain text",
+		out_nl(n);
+		out_fmt(n, "  Node %d of %d  \xC2\xB7  %s  \xC2\xB7  %s%s\r\n", node_index(n) + 1, n_nodes,
+			n->ansi ? (n->charset == CS_UTF8 ? "VT100, UTF-8" : "VT100, CP437") : "plain text",
 			n->transport, !strcmp(n->transport, "telnet") ? " (not encrypted)" : "");
 		out_nl(n);
+		notice_show(n);			// the sysop's notice: text/notice.txt
 	}
 	ask_handle(n);
 }
@@ -681,19 +698,20 @@ static void logged_in(node_t *n) {
 	lastread_load(n);
 	bbs_logf("node %d: %s logged in (%s%s%s)", node_index(n) + 1, u->handle, n->transport,
 		n->peer[0] ? " from " : "", n->peer);
+	callers_add(n);
 	// Bulletins new since the last call -- all of them on the first.
 	n->pg_newer = u->prev_login;
 	n->pg_count = 0;
 	n->pg_path[0] = 0;
 	if (bulletin_list() && bulletin_next(n)) {
 		n->pg_kind = PG_BULLETINS;
-		n->pg_then = N_MENU;
+		n->pg_then = N_ARRIVE;
 		n->pg_off = 0;
 		set_state(n, N_PAGER);
 		pager_run(n);
 		return;
 	}
-	show_menu(n);
+	arrive_show(n);
 }
 
 static void login_name(node_t *n) {
@@ -843,35 +861,53 @@ void item(node_t *n, char key, const char *what) {
 }
 
 void show_menu(node_t *n) {
-	char when[20];
+	char right[100], cn[4][8];
 	set_state(n, N_MENU);
-	if (!show_text(n, "menu")) {
-		out_title(n, "Main menu");
-		out_mci(n, "  Hello, |15");
-		out_text(n, n->user.handle);
-		fmt_time(n->user.prev_login, when);
-		out_fmt(n, "|07. Your last call: %s%s.\r\n", when, n->user.prev_login ? " UTC" : "");
-		int mail = mail_new(n);
-		if (mail) out_fmt(n, "  |14You have %d new letter%s.|07\r\n", mail, mail == 1 ? "" : "s");
-		out_nl(n);
-		item(n, 'N', "New messages, everywhere");
-		item(n, 'F', "Forums");
-		item(n, 'M', "Mail");
-		item(n, 'B', "Bulletins");
-		item(n, 'W', "Who is online");
-		item(n, 'U', "Users");
-		item(n, 'P', "Profile and terminal");
-		if (n->user.flags & USER_F_SYSOP) item(n, 'S', "Sysop");
-		item(n, 'G', "Goodbye");
-		out_nl(n);
-	}
-	key_prompt(n, "|15Your choice|07: ");
+	n->scan = n->scan_me = false;
+	n->ui_n = 0;
+	if (show_text(n, "menu")) { key_prompt(n, "|15Your choice|07: "); return; }
+	snprintf(right, sizeof(right), "%s \xC2\xB7 node %d", n->user.handle, node_index(n) + 1);
+	out_titlebar(n, "Main menu", right);
+	out_nl(n);
+	// what is waiting, beside the items it is under
+	int mail = mail_new(n), msgs = mail, rep = 0, online = 0;
+	for (int a = 1; a < bbs_nareas; a++)
+		if (reader_can_read(n, a)) { msgs += area_new(n, a); rep += replies_new(n, a); }
+	for (int i = 0; i < n_nodes; i++) online += bbs_node[i]->state != N_FREE && bbs_node[i]->logged_in;
+	if (mail) out_fmt(n, "  |15You have %d new letter%s.|07", mail, mail == 1 ? "" : "s");
+	out_nl(n);
+	snprintf(cn[0], 8, "%d", msgs); snprintf(cn[1], 8, "%d", mail);
+	snprintf(cn[2], 8, "%d", rep); snprintf(cn[3], 8, "%d", online);
+	ui_begin(n, UI_MAIN);
+	ui_add(n, 'N', "New messages, everywhere", msgs ? cn[0] : NULL);
+	ui_add(n, 'F', "Forums", NULL);
+	ui_add(n, 'M', "Mail", mail ? cn[1] : NULL);
+	ui_add(n, 'Y', "Replies to you", rep ? cn[2] : NULL);
+	ui_add(n, 'B', "Bulletins", NULL);
+	ui_add(n, 'C', "Last callers", NULL);
+	ui_add(n, 'O', "One-liners", NULL);
+	ui_add(n, 'W', "Who is online", cn[3]);
+	ui_add(n, 'U', "Users", NULL);
+	ui_add(n, 'P', "Profile and terminal", NULL);
+	if (n->user.flags & USER_F_SYSOP) ui_add(n, 'S', "Sysop", NULL);
+	ui_add(n, 'G', "Goodbye", NULL);
+	ui_draw(n, 4, NULL);
 }
 
 static void menu_key(node_t *n, uint32_t k) {
+	if (!(k = ui_key(n, k))) return;			// the bar moved
 	switch (upper(k)) {
 	case 'N':
 		newscan_start(n);
+		return;
+	case 'Y':
+		replies_start(n);
+		return;
+	case 'C':
+		callers_show(n);
+		return;
+	case 'O':
+		oneliners_show(n);
 		return;
 	case 'F':
 		forums_show(n);
@@ -940,26 +976,24 @@ static void profile_show(node_t *n) {
 	out_fmt(n, "  Calls      %u\r\n\r\n", (unsigned)u->calls);
 	out_fmt(n, "  Characters %s -- now %s%s\r\n", cs_name(u->charset), cs_name(n->charset),
 		n->ansi ? ", ANSI" : ", no ANSI");
-	out_fmt(n, "  Colour     %s -- now %s\r\n", u->color == COLOR_ON ? "on" : u->color == COLOR_OFF ?
-		"off" : "detect", n->color ? "on" : "off");
 	out_fmt(n, "  Rows       %s%d -- now %d\r\n", u->rows ? "" : "detect, ", u->rows, n->rows);
 	out_fmt(n, "  Editor     %s%s\r\n\r\n", (u->flags & USER_F_LINE_EDITOR) ? "a line at a time" : "full-screen",
 		n->ansi ? "" : " -- a line at a time here: no ANSI");
 	out_mci(n, "  Box test:  \xE2\x94\x8C\xE2\x94\x80\xE2\x94\x80\xE2\x94\x90 \xE2\x95\x94\xE2\x95\x90\xE2\x95\x90\xE2\x95\x97 "
 		"\xE2\x96\x91\xE2\x96\x92\xE2\x96\x93\xE2\x96\x88  |07(should be two boxes and four shades)|07\r\n\r\n");
-	item(n, 'L', "Change location");
-	item(n, 'W', "Change password");
-	item(n, 'C', "Characters: detect, UTF-8, CP437, ASCII");
-	item(n, 'O', "Colour: detect, on, off");
-	item(n, 'R', "Rows on the screen");
-	item(n, 'E', "Editor: full-screen, or a line at a time");
-	item(n, 'Q', "Back to the menu");
-	out_nl(n);
-	key_prompt(n, "|15Your choice|07: ");
+	ui_begin(n, UI_PROFILE);
+	ui_add(n, 'L', "Change location", NULL);
+	ui_add(n, 'W', "Change password", NULL);
+	ui_add(n, 'C', "Characters: detect, UTF-8, CP437, ASCII", NULL);
+	ui_add(n, 'R', "Rows on the screen", NULL);
+	ui_add(n, 'E', "Editor: full-screen, or a line at a time", NULL);
+	ui_add(n, 'Q', "Back to the menu", NULL);
+	ui_draw(n, 13, NULL);
 }
 
 static void profile_key(node_t *n, uint32_t k) {
 	user_t *u = &n->user;
+	if (!(k = ui_key(n, k))) return;
 	switch (upper(k)) {
 	case 'L':
 		out_nl(n);
@@ -975,12 +1009,6 @@ static void profile_key(node_t *n, uint32_t k) {
 		// back to what detection found, then this user's choice
 		apply_prefs(n);
 		if (u->charset == CS_AUTO) out_mci(n, "\r\n(detected at the next call)\r\n");
-		profile_show(n);
-		return;
-	case 'O':
-		u->color = (uint8_t)((u->color + 1) % 3);
-		users_write(u);
-		n->color = u->color == COLOR_OFF ? false : n->ansi;
 		profile_show(n);
 		return;
 	case 'R':
@@ -1008,11 +1036,11 @@ static void sysop_show(node_t *n) {
 	set_state(n, N_SYSOP);
 	out_title(n, "Sysop");
 	out_fmt(n, "  %d users. %d of %d nodes in use.\r\n\r\n", users_count(), busy, n_nodes);
-	item(n, 'U', "A user: level, password, disable");
-	item(n, 'K', "Disconnect a node");
-	item(n, 'Q', "Back to the menu");
-	out_nl(n);
-	key_prompt(n, "|15Your choice|07: ");
+	ui_begin(n, UI_SYSOP);
+	ui_add(n, 'U', "A user: level, password, disable", NULL);
+	ui_add(n, 'K', "Disconnect a node", NULL);
+	ui_add(n, 'Q', "Back to the menu", NULL);
+	ui_draw(n, 5, NULL);
 }
 
 static void sys_user_show(node_t *n) {
@@ -1035,6 +1063,7 @@ static void sys_user_show(node_t *n) {
 }
 
 static void sysop_key(node_t *n, uint32_t k) {
+	if (!(k = ui_key(n, k))) return;
 	switch (upper(k)) {
 	case 'U': out_nl(n); field(n, N_SYS_PICK, "|15Handle|07: ", BBS_HANDLE_MAX, false, NULL); return;
 	case 'K': out_nl(n); field(n, N_SYS_KICK, "|15Node|07: ", 2, false, NULL); return;
@@ -1172,6 +1201,9 @@ static void on_field(node_t *n) {
 		sysop_show(n);
 		return;
 	}
+	case N_ONELINER_ADD: case N_ONELINER_DEL:
+		oneliners_field(n);
+		return;
 	default:
 		reader_field(n);
 		return;
@@ -1191,6 +1223,8 @@ static void on_key(node_t *n, uint32_t k) {
 		else show_menu(n);
 		return;
 	case N_NEW_CONFIRM: new_confirm(n, k); return;
+	case N_ARRIVE: arrive_key(n, k); return;
+	case N_ONELINERS: oneliners_key(n, k); return;
 	case N_PROFILE: profile_key(n, k); return;
 	case N_SYSOP: sysop_key(n, k); return;
 	case N_SYS_USER: sys_user_key(n, k); return;
