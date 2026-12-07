@@ -14,6 +14,7 @@
  * The software permutation is the pq-crystals reference's (sw/ext/mlkem/
  * fips202.c, public domain), unchanged but for its name.
  */
+#include "zslice.h"
 #include <stddef.h>
 #include "zkeccak.h"
 
@@ -387,10 +388,17 @@ static int hw_f1600(uint64_t s[25]) {
 }
 #endif
 
+// After each permutation, a checkpoint (zslice.h): ML-KEM's key
+// generation and decapsulation are a few hundred permutations and
+// nothing else long, so web's TLS handshake hands control back every
+// ~10 ms through them as through its RSA and ECDSA (docs/web_app.md,
+// "Nothing waits"). The block is released by then. Everything that
+// leaves z_slice NULL pays a load and a branch.
 void zkeccak_f1600(uint64_t state[25]) {
 #ifdef ZKECCAK_HW
-	if (!zkeccak_no_hw && hw_f1600(state)) { zkeccak_last_hw = 1; return; }
+	if (!zkeccak_no_hw && hw_f1600(state)) { zkeccak_last_hw = 1; z_slice_point(); return; }
 #endif
 	zkeccak_last_hw = 0;
 	sw_f1600(state);
+	z_slice_point();
 }

@@ -636,7 +636,8 @@ messages: no repaint, no Escape, and wm waiting on a redraw ack.
 Now `tls_start()` and every `tls_feed()` until the connection is up run
 in a coroutine (`zco.h`) on the arena's stack (`hs_main()`). The
 arithmetic has checkpoints -- `z_slice_point()` in the Montgomery
-multiplications of `bignum.c` and `ecdsa.c` (`sw/common/zslice.h`) --
+multiplications of `bignum.c` and `ecdsa.c`, and after every Keccak
+permutation for ML-KEM (`sw/common/zslice.h`, `zkeccak.c`) --
 and `web_slice()` hands control back from one once about 10 ms have
 gone; the main loop reads its messages and resumes it (`hs_pump()`).
 The server's bytes that arrive meanwhile wait in the queue. Stopping

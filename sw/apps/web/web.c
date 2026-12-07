@@ -4087,8 +4087,9 @@ static void rx_after(void) {
 	if (tls_in_use() && !tls_req_sent && tls_established(&tls)) {
 		tls_req_sent = true;
 		tm.t_ready = web_ms() - tm.t_fetch - tm.t_dns - tm.t_connect;
-		printf("web: tls: up after %lu bytes, %lu ms\n",
-			(unsigned long)tls_rx_bytes, (unsigned long)tm.t_ready);
+		printf("web: tls: up after %lu bytes, %lu ms, %s\n",
+			(unsigned long)tls_rx_bytes, (unsigned long)tm.t_ready,
+			tls_post_quantum(&tls) ? "X25519MLKEM768" : "x25519 (classical)");
 		send_request();
 	}
 	// The server's close_notify ends the body, exactly as a TCP

@@ -170,6 +170,11 @@ bool tls_established(const tls_ctx_t *c);
 bool tls_closed(const tls_ctx_t *c);
 bool tls_failed(const tls_ctx_t *c);
 
+// After the ServerHello: true when the server chose X25519MLKEM768, so
+// that a recording of the connection stays safe while either ML-KEM-768
+// or x25519 holds. False for plain x25519 (classical).
+bool tls_post_quantum(const tls_ctx_t *c);
+
 // Handshake progress, for diagnosing a flight that never completes:
 // records processed, handshake messages assembled, the type of the
 // last one, and the internal state.
@@ -197,8 +202,16 @@ struct tls_ctx {
 	char			host[256];
 
 	// -- key exchange --
+	//
+	// Two shares go out (docs/tls.md, "Key exchange"): X25519MLKEM768,
+	// ML-KEM-768's encapsulation key then an x25519 public key, and
+	// plain x25519, which reuses the same x25519 key. `group` is the
+	// one the server chose.
 	uint8_t			priv[32];
 	uint8_t			pub[32];
+	uint8_t			kem_ek[1184];	// ZMLKEM_EK_BYTES
+	uint8_t			kem_dk[2400];	// ZMLKEM_DK_BYTES: secret
+	uint16_t		group;
 	uint8_t			client_random[32];
 	uint8_t			session_id[32];
 

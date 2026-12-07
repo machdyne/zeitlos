@@ -111,9 +111,11 @@ void tls_derive_secret(uint8_t out[TLS_HASH_LEN],
 // No PSK: the IKM is 32 zero bytes.
 void tls_early_secret(uint8_t out[TLS_HASH_LEN]);
 
+// `shared` is the key exchange's output: 32 bytes for x25519, 64 for
+// X25519MLKEM768 (the ML-KEM secret, then the x25519 one).
 void tls_handshake_secret(uint8_t out[TLS_HASH_LEN],
 	const uint8_t early[TLS_HASH_LEN],
-	const uint8_t ecdhe[TLS_KEY_LEN]);
+	const uint8_t *shared, uint32_t shared_len);
 
 void tls_master_secret(uint8_t out[TLS_HASH_LEN],
 	const uint8_t handshake[TLS_HASH_LEN]);

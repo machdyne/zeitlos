@@ -17,6 +17,7 @@
 
 #include "../../ext/monocypher/monocypher.h"
 #include "../../ext/monocypher/monocypher-ed25519.h"	// CertificateVerify, ed25519
+#include "../../common/zmlkem.h"	// X25519MLKEM768's post-quantum half (docs/mlkem.md)
 
 #ifdef TLS_HOST_TEST
 // The host harness supplies its own randomness; see tests/test_tls.c.
@@ -52,6 +53,14 @@ bool z_rng_secure(void);
 #define EXT_KEY_SHARE           51
 
 #define GROUP_X25519        0x001d
+// ML-KEM-768 and x25519 together (draft-ietf-tls-ecdhe-mlkem): the
+// client's share is the ML-KEM encapsulation key then an x25519 key,
+// the server's the ML-KEM ciphertext then its x25519 key, and the
+// secret the ML-KEM one then the x25519 one. The default of current
+// Chrome, Firefox and OpenSSL 3.5.
+#define GROUP_X25519MLKEM768 0x11ec
+#define HYBRID_CLIENT_SHARE (ZMLKEM_EK_BYTES + 32)
+#define HYBRID_SERVER_SHARE (ZMLKEM_CT_BYTES + 32)
 #define SUITE_CHACHA20      0x1303
 
 enum {
@@ -247,7 +256,12 @@ static void build_client_hello(tls_ctx_t *c, wbuf_t *w) {
 
 	w16(w, EXT_SUPPORTED_GROUPS);
 	at = wlen16(w);
-	{ uint32_t l = wlen16(w); w16(w, GROUP_X25519); wpatch16(w, l); }
+	{
+		uint32_t l = wlen16(w);
+		w16(w, GROUP_X25519MLKEM768);
+		w16(w, GROUP_X25519);
+		wpatch16(w, l);
+	}
 	wpatch16(w, at);
 
 	// signature_algorithms. Nothing here verifies a signature yet, so
@@ -293,6 +307,16 @@ static void build_client_hello(tls_ctx_t *c, wbuf_t *w) {
 	at = wlen16(w);
 	{
 		uint32_t l = wlen16(w);
+		// Both shares, so that a server without the hybrid answers
+		// at once rather than with a HelloRetryRequest. The hybrid
+		// is first: the order of preference (RFC 8446, 4.2.8).
+		w16(w, GROUP_X25519MLKEM768);
+		{
+			uint32_t k = wlen16(w);
+			wbytes(w, c->kem_ek, ZMLKEM_EK_BYTES);
+			wbytes(w, c->pub, 32);
+			wpatch16(w, k);
+		}
 		w16(w, GROUP_X25519);
 		{ uint32_t k = wlen16(w); wbytes(w, c->pub, 32); wpatch16(w, k); }
 		wpatch16(w, l);
@@ -353,6 +377,13 @@ bool tls_start(tls_ctx_t *c) {
 	z_rng_bytes(c->session_id, 32);
 	z_rng_bytes(c->priv, 32);
 	z_x25519_public_key(c->pub, c->priv);
+	{
+		uint8_t coins[64];
+		z_rng_bytes(coins, sizeof(coins));
+		zmlkem_keypair(c->kem_ek, c->kem_dk, coins);
+		crypto_wipe(coins, sizeof(coins));
+	}
+	c->group = 0;
 
 	z_sha256_init(&c->transcript);
 
@@ -396,10 +427,11 @@ static void handle_server_hello(tls_ctx_t *c, const uint8_t *msg, uint32_t len) 
 	if (!random) { fail(c, "tls: truncated ServerHello"); return; }
 
 	if (!memcmp(random, hrr_random, 32)) {
-		// Only happens if the server rejects every group offered, and
-		// x25519 is universal. Named explicitly so the failure is not
-		// a mystery if it ever does.
-		fail(c, "tls: server asked for a different key exchange group");
+		// Only happens if the server takes neither group offered: we
+		// sent a share for each, so it asks for one of its own
+		// (secp256r1, say). Named explicitly so the failure is not a
+		// mystery if it ever does.
+		fail(c, "tls: server takes neither X25519MLKEM768 nor x25519");
 		return;
 	}
 
@@ -438,11 +470,13 @@ static void handle_server_hello(tls_ctx_t *c, const uint8_t *msg, uint32_t len) 
 			} else if (type == EXT_KEY_SHARE) {
 				uint16_t group = r16(&r);
 				uint16_t klen = r16(&r);
-				if (group != GROUP_X25519 || klen != 32) {
-					fail(c, "tls: server key share is not x25519");
+				if (!(group == GROUP_X25519MLKEM768 && klen == HYBRID_SERVER_SHARE) &&
+					!(group == GROUP_X25519 && klen == 32)) {
+					fail(c, "tls: server key share is not one we offered");
 					return;
 				}
-				peer = rbytes(&r, 32);
+				c->group = group;
+				peer = rbytes(&r, klen);
 			}
 
 			r.at = next;
@@ -458,22 +492,40 @@ static void handle_server_hello(tls_ctx_t *c, const uint8_t *msg, uint32_t len) 
 
 	// -- the key schedule --
 	{
-		uint8_t shared[32], early[TLS_HASH_LEN], th[TLS_HASH_LEN];
+		// The hybrid's secret is ML-KEM's then x25519's, 64 bytes;
+		// plain x25519's is the last 32 of them.
+		bool pq = (c->group == GROUP_X25519MLKEM768);
+		uint8_t shared[ZMLKEM_SS_BYTES + 32], early[TLS_HASH_LEN], th[TLS_HASH_LEN];
+		uint8_t *ecdh = shared + ZMLKEM_SS_BYTES;
 		z_sha256_ctx snapshot;
 
-		z_x25519(shared, c->priv, peer);
+		if (pq) {
+			// A ciphertext that is not the server's encapsulation
+			// gives another secret, not an error (FIPS 203's implicit
+			// rejection): the server's Finished then fails to verify.
+			zmlkem_decaps(shared, peer, c->kem_dk);
+			peer += ZMLKEM_CT_BYTES;
+		}
+		crypto_wipe(c->kem_dk, sizeof(c->kem_dk));
+
+		z_x25519(ecdh, c->priv, peer);
 
 		// An all-zero shared secret means a peer public key in the
 		// small subgroup. Monocypher reports it this way rather than
-		// with a return code.
+		// with a return code. The hybrid requires the same check.
 		{
 			uint8_t acc = 0;
-			for (int i = 0; i < 32; i++) acc |= shared[i];
+			for (int i = 0; i < 32; i++) acc |= ecdh[i];
 			if (!acc) { fail(c, "tls: bad server key share"); return; }
 		}
 
+		if (!pq)
+			printf("tls: classical key exchange (x25519): "
+				"the server has no X25519MLKEM768\n");
+
 		tls_early_secret(early);
-		tls_handshake_secret(c->handshake_secret, early, shared);
+		if (pq) tls_handshake_secret(c->handshake_secret, early, shared, sizeof(shared));
+		else    tls_handshake_secret(c->handshake_secret, early, ecdh, 32);
 
 		// The transcript hash is taken as a SNAPSHOT: the context has
 		// to keep accumulating for the messages still to come.
@@ -1124,6 +1176,16 @@ static void process_record(tls_ctx_t *c, uint8_t type,
 				c->state = ST_CLOSED;
 				return;
 			}
+			// handshake_failure in answer to the ClientHello: nothing
+			// we offered suits the server. With a share for each of
+			// our groups a HelloRetryRequest cannot ask for another
+			// (RFC 8446, 4.1.4), so a server without X25519MLKEM768
+			// and x25519 -- P-256 only, say -- says it this way.
+			if (body[1] == 40 && c->state == ST_WAIT_SH) {
+				fail(c, "tls: the server takes none of our key exchanges "
+					"(X25519MLKEM768, x25519) or cipher suites (alert 40)");
+				return;
+			}
 			{
 				static char msg[64];
 				snprintf(msg, sizeof(msg), "tls: server sent alert %u",
@@ -1259,6 +1321,10 @@ void tls_close(tls_ctx_t *c) {
 
 bool tls_established(const tls_ctx_t *c) { return c->state == ST_ESTABLISHED; }
 bool tls_closed(const tls_ctx_t *c) { return c->state == ST_CLOSED; }
+bool tls_post_quantum(const tls_ctx_t *c) {
+	return c->group == GROUP_X25519MLKEM768;
+}
+
 bool tls_failed(const tls_ctx_t *c) { return c->state == ST_ERROR; }
 // What the handshake actually got through, for when it does not
 // finish. "4526 bytes and no complete flight" is not enough to tell a

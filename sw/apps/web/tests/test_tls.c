@@ -169,7 +169,8 @@ int main(int argc, char **argv) {
 	bool wrong_host = !strcmp(mode, "wronghost");
 	bool pin_mode = !strncmp(mode, "pin", 3);
 	pin_wrong = !strcmp(mode, "pinwrong");
-	bool expect_fail = empty_store || wrong_host || pin_wrong;
+	bool no_group = !strcmp(mode, "nogroup");	// see test-tls in the Makefile
+	bool expect_fail = empty_store || wrong_host || pin_wrong || no_group;
 
 	// tls_start() refuses with no authentication configured, and with
 	// both kinds at once: there is exactly one way in, never zero.
@@ -289,6 +290,15 @@ int main(int argc, char **argv) {
 		static bool sent;
 		if (!sent && tls_established(&tls)) {
 			ck(true, "handshake completed");
+			// TLS_GROUP: the key exchange the server was set up to
+			// take (tls_server.py --groups); unset, either will do.
+			{
+				const char *g = getenv("TLS_GROUP");
+				if (g && !strcmp(g, "pq"))
+					ck(tls_post_quantum(&tls), "X25519MLKEM768 negotiated");
+				if (g && !strcmp(g, "classical"))
+					ck(!tls_post_quantum(&tls), "x25519 negotiated (classical)");
+			}
 			ck(tls_write(&tls, (const uint8_t *)req, (uint32_t)strlen(req)),
 				"request written");
 			sent = true;

@@ -171,14 +171,14 @@ void tls_early_secret(uint8_t out[TLS_HASH_LEN]) {
 }
 
 void tls_handshake_secret(uint8_t out[TLS_HASH_LEN],
-	const uint8_t early[TLS_HASH_LEN], const uint8_t ecdhe[TLS_KEY_LEN]) {
+	const uint8_t early[TLS_HASH_LEN], const uint8_t *shared, uint32_t shared_len) {
 
 	uint8_t derived[TLS_HASH_LEN];
 	uint8_t eh[TLS_HASH_LEN];
 
 	empty_hash(eh);
 	tls_derive_secret(derived, early, "derived", eh);
-	tls_hkdf_extract(out, derived, TLS_HASH_LEN, ecdhe, TLS_KEY_LEN);
+	tls_hkdf_extract(out, derived, TLS_HASH_LEN, shared, shared_len);
 
 	crypto_wipe(derived, sizeof(derived));
 

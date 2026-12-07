@@ -177,7 +177,7 @@ int main(void) {
 				"Derive-Secret(early, \"derived\", \"\")");
 		}
 
-		tls_handshake_secret(hs, early, ks_ecdhe);
+		tls_handshake_secret(hs, early, ks_ecdhe, 32);
 		ck_eq(hs, ks_handshake, 32, "handshake secret");
 
 		tls_derive_secret(chs, hs, "c hs traffic", ks_th_sh);

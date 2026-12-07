@@ -24,7 +24,23 @@
 # over a UART against a remote server that answers every mistake with
 # the same uninformative alert.
 
-import socket, ssl, subprocess, sys, tempfile, os, threading
+import os, sys, tempfile
+
+# --groups LIST: the key exchange groups the server takes, OpenSSL's
+# names joined by ':' (X25519MLKEM768, X25519, P-256 ...). Python's ssl
+# module has no call for it before 3.15, so it goes in through an
+# OpenSSL config file, which has to be in place before ssl is imported.
+# Without it the server takes OpenSSL's defaults -- X25519MLKEM768
+# first, from OpenSSL 3.5.
+if "--groups" in sys.argv:
+    _cnf = tempfile.NamedTemporaryFile("w", suffix=".cnf", delete=False)
+    _cnf.write("openssl_conf = init\n[init]\nssl_conf = ssl\n"
+               "[ssl]\nsystem_default = groups\n"
+               "[groups]\nGroups = %s\n" % sys.argv[sys.argv.index("--groups") + 1])
+    _cnf.close()
+    os.environ["OPENSSL_CONF"] = _cnf.name
+
+import socket, ssl, subprocess, threading
 
 # The body size is a parameter, and the default is LARGE.
 #

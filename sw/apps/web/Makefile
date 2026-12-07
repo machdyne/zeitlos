@@ -88,7 +88,7 @@ APP_CFLAGS = -DWEB_TLS=$(WEB_TLS) $(EXTRA_CFLAGS)
 ifeq ($(WEB_TLS), 1)
 TLS_OBJ = tls.o tls_crypto.o zsha256.o monocypher.o z25519.o zrng.o \
 	          der.o x509.o bignum.o rsa.o ecdsa.o sha384.o \
-	          monocypher-ed25519.o verify.o
+	          monocypher-ed25519.o verify.o $(MLKEM_OBJ)
 else
 TLS_OBJ =
 endif
@@ -257,6 +257,21 @@ monocypher.o:
 zrng.o:
 	$(CC) $(CFLAGS) -c ../../common/zrng.c -o zrng.o
 
+# ML-KEM-768, X25519MLKEM768's post-quantum half (docs/tls.md, "Key
+# exchange"): sw/common/zmlkem.c over sw/ext/mlkem (docs/mlkem.md),
+# Keccak on the block when there is one.
+MLKEM = ../../ext/mlkem
+MLKEM_SRCS = kem indcpa polyvec poly ntt cbd reduce verify symmetric-shake
+MLKEM_OBJ = zmlkem.o zfips202.o zkeccak.o $(patsubst %,mlkem_%.o,$(MLKEM_SRCS))
+zmlkem.o: ../../common/zmlkem.c
+	$(CC) $(CFLAGS) $(CRYPTO_CFLAGS) -DKYBER_K=3 -c $< -o $@
+zfips202.o: ../../common/zfips202.c
+	$(CC) $(CFLAGS) $(CRYPTO_CFLAGS) -DKYBER_K=3 -c $< -o $@
+zkeccak.o: ../../common/zkeccak.c
+	$(CC) $(CFLAGS) $(CRYPTO_CFLAGS) -c $< -o $@
+mlkem_%.o: $(MLKEM)/%.c
+	$(CC) $(CFLAGS) $(CRYPTO_CFLAGS) -DKYBER_K=3 -c $< -o $@
+
 web.o: web.c url.h http.h html.h layout.h page.h ../../common/zweb.h \
 	.web_config_selected
 	$(CC) $(CFLAGS) -c web.c -S -MF /dev/null -o web.asm
@@ -300,6 +315,8 @@ RENDER_SRC = $(COMMON)/zwin.c $(COMMON)/zwidget.c $(COMMON)/zfont_data.c \
 TLS_HOST_SRC = tls.c tls_crypto.c ../../common/zsha256.c \
                ../../ext/monocypher/monocypher.c ../../ext/monocypher/monocypher-ed25519.c \
                ../../common/z25519.c
+HOST_MLKEM = ../../common/zmlkem.c ../../common/zfips202.c ../../common/zkeccak.c \
+             $(patsubst %,../../ext/mlkem/%.c,kem indcpa polyvec poly ntt cbd reduce verify symmetric-shake)
 
 test: $(BUILD)/test_url $(BUILD)/test_http $(BUILD)/test_html \
       $(BUILD)/test_layout $(BUILD)/test_page $(BUILD)/test_tls_crypto \
@@ -487,6 +504,24 @@ test-tls: $(BUILD)/test_tls
 			|| exit 1; \
 	done
 	@echo "verified handshake ok at every chunk size"
+	@# The key exchange (docs/tls.md, "Key exchange"): OpenSSL 3.5's
+	@# default takes X25519MLKEM768; a server with x25519 only gets
+	@# the classical share; one with neither (P-256 only) refuses with
+	@# handshake_failure, which the client names.
+	@for g in "X25519MLKEM768:X25519 pq" "X25519 classical"; do \
+		set -- $$g; \
+		python3 tests/tls_server.py 44395 --groups $$1 \
+			--cert-der $(BUILD)/server_kx.der > $(BUILD)/tls_server.log 2>&1 & \
+		sleep 2; \
+		TLS_GROUP=$$2 $(BUILD)/test_tls 44395 536 verify $(BUILD)/server_kx.der || exit 1; \
+		wait; \
+	done
+	@python3 tests/tls_server.py 44394 --groups P-256 \
+		--cert-der $(BUILD)/server_kx.der > $(BUILD)/tls_server.log 2>&1 & \
+	sleep 2; \
+	$(BUILD)/test_tls 44394 536 nogroup $(BUILD)/server_kx.der | tee $(BUILD)/kx.out; \
+	grep -q "none of our key exchanges" $(BUILD)/kx.out || exit 1; wait
+	@echo "key exchange: X25519MLKEM768, x25519, and neither refused"
 	@# The refusals. These are the runs that prove verification is
 	@# actually consulted rather than merely linked in -- a client
 	@# that skipped it would pass every test above.
@@ -534,7 +569,7 @@ $(BUILD)/test_tls: tests/test_tls.c tls.c tls_crypto.c verify.c x509.c \
 		der.c rsa.c bignum.c ecdsa.c sha384.c | $(BUILD)
 	$(HOSTCC) $(HOSTFLAGS) -DTLS_HOST_TEST -o $@ tests/test_tls.c \
 		tls.c tls_crypto.c verify.c x509.c der.c rsa.c bignum.c ecdsa.c \
-		sha384.c ../../common/zsha256.c $(MONO)
+		sha384.c ../../common/zsha256.c $(MONO) $(HOST_MLKEM) -DKYBER_K=3
 
 $(BUILD)/render: tests/render.c layout.c html.c uni.c | $(BUILD)
 	$(HOSTCC) $(HOSTFLAGS) -I $(COMMON) -o $@ \

@@ -119,12 +119,44 @@ deferred until there is a measurement to justify a format.
 
 ## What is implemented
 
-One cipher suite and one group:
+One cipher suite and two groups:
 
 | | |
 |---|---|
 | `TLS_CHACHA20_POLY1305_SHA256` | `0x1303` |
+| `X25519MLKEM768` | `0x11ec`, preferred |
 | `x25519` | `0x001d` |
+
+### Key exchange
+
+`X25519MLKEM768` (draft-ietf-tls-ecdhe-mlkem) is ML-KEM-768 and x25519
+together: the handshake secret is ML-KEM's then x25519's, so a recording
+of the connection stays safe while either holds -- against a quantum
+computer, or new mathematics for elliptic curves (docs/mlkem.md). It is
+what current Chrome, Firefox and OpenSSL 3.5 use by default.
+
+The ClientHello carries a share for each group, the hybrid first: the
+ML-KEM encapsulation key and an x25519 key (1,216 bytes), then the same
+x25519 key alone. A server without the hybrid takes x25519 straight
+away, with no HelloRetryRequest round trip; web logs it
+(`tls: classical key exchange (x25519): the server has no
+X25519MLKEM768`, and `x25519 (classical)` on the `web: tls: up` line).
+`tls_post_quantum()` says which it was. A server with neither answers
+handshake_failure, which the client names. Other groups (secp256r1,
+`SecP256r1MLKEM768`) would come by HelloRetryRequest; none is offered
+yet.
+
+Cost, derived from docs/cryptobench.md's ML-KEM-768 figures at 48 MHz:
+a key pair before the ClientHello and a decapsulation after the
+ServerHello, 114 + 196 = 310 ms with the Keccak block, 247 + 361 =
+608 ms without, sliced like the rest of the handshake (docs/web_app.md,
+"Nothing waits") -- and paid also when the server then picks x25519.
+The ClientHello is 1,403 bytes, one TCP segment over Ethernet but three
+at net's MSS of 536. web's image grows by ~22 KB (424,516 to 446,388
+bytes); the context by 3.6 KB for the ML-KEM keys, the decapsulation
+key wiped once used. The deepest ML-KEM call, re-encryption inside
+decapsulation, takes ~15 KB of the handshake's 32 KB stack
+(`-fstack-usage`; RSA and ECDSA verification are under 4 KB).
 
 Not a reluctant compromise: it is the only suite whose primitives this
 tree already has, and every one of them is already in use elsewhere.
@@ -132,6 +164,7 @@ tree already has, and every one of them is already in use elsewhere.
 | Primitive | From |
 |---|---|
 | X25519 | `sw/ext/monocypher`, `crypto_x25519()` |
+| ML-KEM-768 | `sw/common/zmlkem.c` over `sw/ext/mlkem` (docs/mlkem.md) |
 | ChaCha20-Poly1305 | `sw/ext/monocypher`, `crypto_aead_*_ietf()` |
 | SHA-256 | `sw/apps/net/ssh/ssh_sha256.c` |
 | HMAC, HKDF, key schedule | `tls_crypto.c` |
@@ -211,8 +244,8 @@ by pin (Gemini), not by CA.
   with an empty `Certificate` (above); a capsule that insists on one
   refuses the connection.
 - **No HelloRetryRequest.** Detected and reported clearly rather than
-  misparsed. It only happens when a server rejects every group
-  offered, and x25519 is universal.
+  misparsed. With a share for each group offered, a server cannot ask
+  for another of ours; one that takes neither says handshake_failure.
 - **No renegotiation.** It does not exist in TLS 1.3.
 
 ---
@@ -301,11 +334,18 @@ rather than being code that happens to be linked in and never
 reached. A client that skipped it entirely would pass every positive
 case above.
 
+Then the key exchange, against servers given `--groups` (an OpenSSL
+config file, since Python's ssl module has no call for it): OpenSSL
+3.5's default must give `X25519MLKEM768`, an x25519-only server
+x25519, each checked with `TLS_GROUP=pq|classical`; a P-256-only server
+must be refused, by name.
+
 A recorded trace cannot substitute for any of this: the client's key
 share is fresh every run, so every secret differs and nothing past
 the ServerHello would decrypt.
 
-Kept out of `make test` because it needs python3, the `cryptography`
+The X25519MLKEM768 run needs Python's ssl built on OpenSSL 3.5 or
+later. Kept out of `make test` because it needs python3, the `cryptography`
 module and the `openssl` binary. A suite that cannot run without a
 certificate toolchain is one people stop running.
 
