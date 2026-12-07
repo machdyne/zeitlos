@@ -9,10 +9,12 @@
  * on Zeitlos) and moves bytes: bbs_fed_up(), bbs_fed_input(),
  * bbs_fed_output(). This speaks the lines:
  *
- *   KEY                      -> OK <this node's key> <name>
- *   SUB bbs <network>/(all)  -> OK subscribed after N; then OBJ pos len + bytes,
- *                               each answered ACK pos once it is stored
- *   PUB <topic> bbs.post json log - <len> + payload   -> OK <id> <pos> | ERR ...
+ *   KEY                      -> OK <id> <short id> <name> <key line> <algorithms>
+ *   COST <algorithm>         -> OK <seconds> sign|nosign: what signing costs here
+ *   SUB bbs <network>/(all)  -> OK subscribed after N; then OBJ pos len labels
+ *                               + bytes, each answered ACK pos once it is stored
+ *   PUB <topic> bbs.post json log - <len> [sig=NAME] [radio] + payload
+ *                            -> OK <id> <pos> | ERR ...
  *
  * A post to a federated forum is PUBlished, and enters the message base
  * when fed delivers it back, under its object id -- one way in for every
@@ -20,7 +22,9 @@
  * and is sent again after any reconnect. Sent twice, it would be two
  * objects: so each post carries a random token, and the second is
  * ignored on arrival. Delivery is at least once: an object that is
- * already in the forum (by id, or by token) is acknowledged and skipped.
+ * already in the forum (by id, or by token) is acknowledged and skipped --
+ * except that one delivered again under its own id has gained a signature
+ * (fed.md, "Signatures"), and takes its new label.
  *
  * What arrives is from other people's machines, for callers' terminals:
  * control characters are taken out -- the C1 ones too, since U+009B is a
@@ -40,7 +44,7 @@
 #define NAMES_MAX   200
 #define BACK        500					// messages looked through for a repeat or a parent
 
-enum { Q_KEY = 1, Q_SUB, Q_PUB, Q_MAIL, Q_OPEN, Q_CANCELLED };
+enum { Q_KEY = 1, Q_SUB, Q_PUB, Q_MAIL, Q_OPEN, Q_CANCELLED, Q_COST };
 
 static bool fl_up;
 static uint8_t fl_in[FL_IN_MAX];
@@ -50,7 +54,13 @@ static uint32_t fl_out_head, fl_out_len;
 static char fl_self[65];					// this node's key, from KEY
 static char fl_sid[17], fl_node[33];		// ... its short id (its mail topic) and name
 // a letter handed to fed to OPEN: acknowledged once it is stored
-static struct { bool on; uint32_t pos, time; char id[65], origin[65]; } fl_open;
+static struct { bool on; uint32_t pos, time, flags; char id[65], origin[65]; } fl_open;
+// What signing costs here, per FED_ALG_*, from COST: seconds; -1 fed
+// cannot sign with it; 0 also while it has not said. The algorithms
+// asked about, in the order the answers come.
+static int fl_cost[FED_ALGS];
+static uint8_t fl_costq[FED_ALGS];
+static int fl_costqn;
 // a cancel for a message here: fed asked whether it honoured it (docs/fed.md, "Moderation")
 static struct { bool on; uint32_t pos; int area, num; } fl_cx;
 static uint8_t fl_q[64];					// requests awaiting OK / ERR, oldest first
@@ -59,6 +69,13 @@ static int fl_qn;
 // means the fed we are talking to is gone -- on Zeitlos it may have been
 // restarted on the SAME pid, so the pid looks alive (bbs_fed_tick()).
 #define FL_SILENCE_MS 60000u
+// ... and a post or letter being signed may take as long as signing does
+// (SLH-DSA, ~60 s on a board): twice what fed said, on top
+static uint32_t sign_wait_ms(void) {
+	int m = 0;
+	for (int i = 0; i < FED_ALGS; i++) if (fl_cost[i] > m) m = fl_cost[i];
+	return (uint32_t)m * 2000u;
+}
 static uint32_t fl_wait_since;			// plat_ms() the oldest unanswered request went
 static uint32_t fl_heard;				// plat_ms() fed last said anything
 static int fl_sent;							// outbox records sent since connecting
@@ -356,7 +373,45 @@ static bool hdr(const char *h, uint32_t hl, const char *key, char *out, uint32_t
 	return false;
 }
 
-static void got_post(int a, const char *id, const char *origin, uint32_t otime, const char *js, uint32_t jl) {
+// An OBJ line's labels -- "<signatures> [radio] [air]", signatures
+// strongest first or "unsigned" -- as IDX_* bits.
+uint32_t fed_labels(const char *s) {
+	while (*s == ' ') s++;
+	size_t w = strcspn(s, " ,");			// the strongest signature
+	int sig = SIG_NEWER;					// checked by fed; a name this BBS does not know
+	if (!w) sig = SIG_UNSIGNED;
+	else if (s[w - 1] == '?') sig = SIG_UNCHECKED;
+	else if (w == 8 && !memcmp(s, "unsigned", 8)) sig = SIG_UNSIGNED;
+	else if (w == 7 && !memcmp(s, "ed25519", 7)) sig = SIG_ED25519;
+	else if (w == 9 && !memcmp(s, "ml-dsa-65", 9)) sig = SIG_MLDSA;
+	else if (w == 17 && !memcmp(s, "slh-dsa-sha2-128s", 17)) sig = SIG_SLH;
+	uint32_t f = (uint32_t)sig << IDX_SIG_SHIFT;
+	s += strcspn(s, " ");
+	while (*s) {
+		while (*s == ' ') s++;
+		size_t l = strcspn(s, " ");
+		if (l == 5 && !memcmp(s, "radio", 5)) f |= IDX_RADIO;
+		else if (l == 3 && !memcmp(s, "air", 3)) f |= IDX_AIR;
+		s += l;
+	}
+	return f;
+}
+
+// A message delivered again under its own id: it has gained a signature.
+// Its label is fed's, whole; "air" stays once it came that way.
+static void relabel(int a, int num, uint32_t flags) {
+	idx_t e;
+	if (!msg_idx(a, num, &e)) return;
+	uint32_t f = (e.flags & ~(IDX_SIG_MASK | IDX_RADIO)) | flags;
+	if (f == e.flags) return;
+	e.flags = f;
+	msg_idx_write(a, num, &e);
+}
+
+static void got_post(int a, const char *id, const char *origin, uint32_t otime, const char *js, uint32_t jl, uint32_t flags) {
+	// had it already, under this id: only the label can be new
+	int have = msg_find(a, id, NULL, BACK);
+	if (have) { relabel(a, have, flags); return; }
 	char *body = fl_rec;					// the outbox is not touched while a post is stored
 	char from[64], subject[SUBJECT_MAX * 4 + 1], reply[72], post[40];
 	int nt = zjson_parse(js, jl, fl_tok, FL_TOKENS, NULL);
@@ -384,11 +439,12 @@ static void got_post(int a, const char *id, const char *origin, uint32_t otime, 
 	clean(from, false); clean(subject, false); clean(body, true);
 	for (char *p = from; *p; p++) if (*p == '@') *p = '_';		// no posing as someone elsewhere
 
-	// a repeat -- the same object, or the same post sent twice -- is skipped
-	if (msg_find(a, id, post, BACK)) return;
+	// a repeat -- the same post sent twice -- is skipped
+	if (msg_find(a, NULL, post, BACK)) return;
 
 	msg_t m;
 	memset(&m, 0, sizeof(m));
+	m.flags = flags;
 	snprintf(m.id, sizeof(m.id), "%s", id);
 	memcpy(m.post, post, strlen(post) + 1);		// at most 32: above
 	bool own = !strcmp(origin, fl_self);
@@ -468,6 +524,7 @@ static void got_letter(const char *js, uint32_t jl) {
 
 	msg_t m;
 	memset(&m, 0, sizeof(m));
+	m.flags = fl_open.flags;
 	snprintf(m.id, sizeof(m.id), "%s", fl_open.id);
 	memcpy(m.post, post, strlen(post) + 1);
 	const char *nm = name_of(fl_open.origin);
@@ -488,7 +545,7 @@ static void got_letter(const char *js, uint32_t jl) {
 	else bbs_logf("fed: a letter for %s from %s", u.handle, m.from);
 }
 
-static int got_obj(uint32_t pos, const uint8_t *b, uint32_t n) {
+static int got_obj(uint32_t pos, const uint8_t *b, uint32_t n, uint32_t flags) {
 	char topic[100], type[70], format[8], origin[70], tm[24], lenstr[12];
 	const char *h = (const char *)b;
 	const uint8_t *sep = NULL;
@@ -514,7 +571,8 @@ static int got_obj(uint32_t pos, const uint8_t *b, uint32_t n) {
 	snprintf(mail, sizeof(mail), "%s/mail/%s", bbs_fed_network, fl_sid);
 	if (fl_sid[0] && !strcmp(topic, mail)) {
 		if (strcmp(type, "bbs.mail") || strcmp(format, "bytes")) return 1;
-		if (msg_find(0, id, NULL, BACK)) return 1;					// had it already
+		int have = msg_find(0, id, NULL, BACK);
+		if (have) { relabel(0, have, flags); return 1; }			// had it already: a new label at most
 		char l[32];
 		int ll = snprintf(l, sizeof(l), "OPEN %u\n", (unsigned)plen);
 		if (!fl_room((uint32_t)ll + plen) || fl_qn >= (int)sizeof(fl_q)) return -1;	// when there is room
@@ -523,6 +581,7 @@ static int got_obj(uint32_t pos, const uint8_t *b, uint32_t n) {
 		fl_open.on = true;
 		fl_open.pos = pos;
 		fl_open.time = (uint32_t)strtoul(tm, NULL, 10);
+		fl_open.flags = flags;
 		snprintf(fl_open.id, sizeof(fl_open.id), "%s", id);
 		snprintf(fl_open.origin, sizeof(fl_open.origin), "%.64s", origin);	// 64 hex: fed checked it
 		return 0;
@@ -553,7 +612,7 @@ static int got_obj(uint32_t pos, const uint8_t *b, uint32_t n) {
 	for (int a = 1; a < bbs_nareas; a++) {
 		if (!bbs_area[a].topic[0] || strcmp(bbs_area[a].topic, topic)) continue;
 		if (strcmp(type, "bbs.post") || strcmp(format, "json")) return 1;
-		got_post(a, id, origin, (uint32_t)strtoul(tm, NULL, 10), payload, plen);
+		got_post(a, id, origin, (uint32_t)strtoul(tm, NULL, 10), payload, plen, flags);
 		return 1;
 	}
 	return 1;
@@ -632,6 +691,17 @@ static void reply_line(const char *l) {
 			if (nl < sizeof(fl_node)) { memcpy(fl_node, nm, nl); fl_node[nl] = 0; } else fl_node[0] = 0;
 		}
 	}
+	else if (req == Q_COST) {
+		// OK <seconds> sign | OK 0 nosign; an older fed's ERR: not known
+		int alg = fl_costqn ? fl_costq[0] : -1;
+		if (fl_costqn) memmove(fl_costq, fl_costq + 1, (size_t)--fl_costqn);
+		if (alg >= 0 && ok) {
+			char *e;
+			long s = strtol(l + 2, &e, 10);
+			fl_cost[alg] = strstr(e, "nosign") ? -1 : (s < 0 ? 0 : s > 3600 ? 3600 : (int)s);
+			if (fl_cost[alg] < 0) bbs_logf("fed: this node cannot sign with %s -- not offered", fed_alg_name[alg]);
+		}
+	}
 	else if (req == Q_SUB && !ok && fl_hist[0]) {
 		// an older fed, which knows no history: subscribed without -- the
 		// forum gets what arrives from now on
@@ -684,6 +754,15 @@ void bbs_fed_up(bool up) {
 	if (!up) return;
 	char sub[200];
 	fl_put("KEY\n", 4, Q_KEY);
+	// what each signature bbs.cfg allows costs here, or whether fed can at all
+	fl_costqn = 0;
+	for (int i = 0; i < FED_ALGS; i++) {
+		fl_cost[i] = 0;
+		if (i == FED_ALG_NONE || !(bbs_cfg.sign_allowed & (1u << i))) continue;
+		char l[48];
+		int ln = snprintf(l, sizeof(l), "COST %s\n", fed_alg_name[i]);
+		if (fl_put(l, (uint32_t)ln, Q_COST)) fl_costq[fl_costqn++] = (uint8_t)i;
+	}
 	topics_plan();
 	int n = snprintf(sub, sizeof(sub), "SUB bbs %s/*%s%s\n", bbs_fed_network, fl_hist[0] ? " " : "", fl_hist);
 	fl_put(sub, (uint32_t)n, Q_SUB);
@@ -697,7 +776,8 @@ void bbs_fed_up(bool up) {
 // more (restarted, the same pid) refuses it, and we hear of it.
 bool bbs_fed_tick(uint32_t now) {
 	if (!fl_up) return true;
-	if (fl_qn && now - fl_wait_since > FL_SILENCE_MS) {
+	uint32_t limit = FL_SILENCE_MS + (fl_qn && (fl_q[0] == Q_PUB || fl_q[0] == Q_MAIL) ? sign_wait_ms() : 0);
+	if (fl_qn && now - fl_wait_since > limit) {
 		bbs_logf("fed: no answer for a minute -- the link is reset");
 		return false;
 	}
@@ -724,10 +804,11 @@ void bbs_fed_input(const uint8_t *d, uint32_t n) {
 		uint32_t used = ll + 1;
 		if (!strncmp(line, "OBJ ", 4)) {
 			char *e;
-			unsigned long pos = strtoul(line + 4, &e, 10), len = strtoul(e, NULL, 10);
+			unsigned long pos = strtoul(line + 4, &e, 10), len = strtoul(e, &e, 10);
+			uint32_t flags = fed_labels(e);
 			if (len > FL_IN_MAX - 200) { bbs_logf("fed: an object too big -- the link is reset"); bbs_fed_up(false); return; }
 			if (fl_in_len < used + len) return;			// the rest is on its way
-			int r = got_obj((uint32_t)pos, fl_in + used, (uint32_t)len);
+			int r = got_obj((uint32_t)pos, fl_in + used, (uint32_t)len, flags);
 			if (r < 0) return;					// no room to OPEN it yet: kept, tried again as output drains
 			used += (uint32_t)len;
 			if (r > 0) ack((uint32_t)pos);
@@ -807,10 +888,11 @@ static uint32_t build_json(char *js, uint32_t cap, const char *from, const char 
 }
 
 // "<line>\n<json>" into fl_rec, into the outbox, and sent if it can be.
-static int queue_request(const char *line_fmt, const char *arg, uint32_t jl) {
+// line_fmt takes the argument, the length, then the words after it.
+static int queue_request(const char *line_fmt, const char *arg, uint32_t jl, const char *words) {
 	enum { HEAD = 200 };
 	char head[HEAD];
-	int hl = snprintf(head, sizeof(head), line_fmt, arg, (unsigned)jl);
+	int hl = snprintf(head, sizeof(head), line_fmt, arg, (unsigned)jl, words);
 	if (hl <= 0 || hl >= HEAD) return -1;
 	memmove(fl_rec + hl, fl_rec + HEAD, jl);
 	memcpy(fl_rec, head, (size_t)hl);
@@ -819,17 +901,30 @@ static int queue_request(const char *line_fmt, const char *arg, uint32_t jl) {
 	return fl_up ? 1 : 0;				// 1: on its way; 0: waiting for fed
 }
 
-int fed_post(int a, const msg_t *m, const char *body, uint32_t blen) {
+// " sig=NAME", " radio": what follows a PUB's or a MAIL's length.
+static void words_for(char *w, size_t cap, int sig, bool radio) {
+	snprintf(w, cap, "%s%s%s", sig > FED_ALG_NONE && sig < FED_ALGS ? " sig=" : "",
+		sig > FED_ALG_NONE && sig < FED_ALGS ? fed_alg_name[sig] : "", radio ? " radio" : "");
+}
+
+int fed_post(int a, const msg_t *m, const char *body, uint32_t blen, int sig, bool radio) {
 	enum { HEAD = 200 };
+	char w[40];
 	if (blen > MSG_BODY_MAX) blen = MSG_BODY_MAX;
 	uint32_t jl = build_json(fl_rec + HEAD, FL_OUT_MAX - HEAD - 1, m->from, NULL, m->subject, m->reply_id, body, blen);
 	if (!jl) return -1;
-	return queue_request("PUB %s bbs.post json log - %u\n", bbs_area[a].topic, jl);
+	words_for(w, sizeof(w), sig, radio);
+	return queue_request("PUB %s bbs.post json log - %u%s\n", bbs_area[a].topic, jl, w);
+}
+
+int fed_sign_cost(int alg) {
+	if (alg < 0 || alg >= FED_ALGS || !(bbs_cfg.sign_allowed & (1u << alg))) return -1;
+	return fl_cost[alg];
 }
 
 // A letter to handle@node: fed seals it to that node (docs/fed.md, "Mail
 // between nodes") -- MAIL, through the outbox like a post.
-int fed_mail(const msg_t *m, const char *body, uint32_t blen) {
+int fed_mail(const msg_t *m, const char *body, uint32_t blen, int sig) {
 	enum { HEAD = 200 };
 	char handle[USER_HANDLE_BYTES], node[40];
 	const char *at = strchr(m->to, '@');
@@ -843,7 +938,9 @@ int fed_mail(const msg_t *m, const char *body, uint32_t blen) {
 	// same name in another list fed follows (fed.md, "Names")
 	char addr[80];
 	snprintf(addr, sizeof(addr), "%s@%s", node, bbs_fed_network);
-	return queue_request("MAIL %s bbs.mail %u\n", addr, jl);
+	char w[40];
+	words_for(w, sizeof(w), sig, false);
+	return queue_request("MAIL %s bbs.mail %u%s\n", addr, jl, w);
 }
 
 // A cancel for a message in federated forum a, by its object id.
@@ -853,7 +950,7 @@ int fed_cancel(int a, const char *id) {
 	if (!bbs_area[a].topic[0] || strlen(id) != 64) return -1;
 	int jl = snprintf(fl_rec + HEAD, FL_OUT_MAX - HEAD, "{\"id\":\"%s\",\"topic\":\"%s\"}", id, bbs_area[a].topic);
 	snprintf(topic, sizeof(topic), "%s/cancel", bbs_fed_network);
-	return queue_request("PUB %s fed.cancel json log - %u\n", topic, (uint32_t)jl);
+	return queue_request("PUB %s fed.cancel json log - %u%s\n", topic, (uint32_t)jl, "");	// fed signs it
 }
 
 // A letter from the postmaster, to a node by key: what could not be delivered.
@@ -862,7 +959,7 @@ static void bounce_remote(const char *origin, const char *to, const char *subjec
 	char subj[SUBJECT_MAX * 4 + 20];
 	snprintf(subj, sizeof(subj), "Not delivered: %s", subject);
 	uint32_t jl = build_json(fl_rec + HEAD, FL_OUT_MAX - HEAD - 1, "postmaster", to, subj, NULL, why, (uint32_t)strlen(why));
-	if (jl) queue_request("MAIL %s bbs.mail %u\n", origin, jl);
+	if (jl) queue_request("MAIL %s bbs.mail %u%s\n", origin, jl, "");
 }
 
 bool fed_node_known(const char *name) {
@@ -876,4 +973,5 @@ void fed_init(void) {
 	names_load();
 	fl_self[0] = 0;
 	fl_up = false;
+	memset(fl_cost, 0, sizeof(fl_cost));
 }

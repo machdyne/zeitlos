@@ -157,6 +157,11 @@ ignored; numbers are clamped to their range. Read at start.
 | `login_seconds` | 120 | to get logged in (with some grace while typing) |
 | `pw_iterations` | 2000 | SHA-256 rounds for passwords set from now on (below) |
 | `new_level` | 10 | a new account's level |
+| `fed` | (none) | where this node's `fed` is: a socket path on Linux, `fed0` on Zeitlos ("Federation") |
+| `sign_allowed` | all four | the signatures callers may choose: `none ed25519 ml-dsa-65 slh-dsa-sha2-128s` |
+| `sign_default` | `ml-dsa-65` | what Enter sends with; one not allowed falls back to the strongest that is, short of SLH-DSA |
+| `radio` | `no` | may callers ask for a post to go by radio too |
+| `radio_max` | 1000 | a radio post's subject and text, in characters (50-3000) |
 
 ## Callers' terminals
 
@@ -373,8 +378,8 @@ answers both by number (`reply`, meaningful here) and by id
 ## Federation
 
 A forum can be carried over zfed ([fed.md](fed.md)): posts written on
-any node of the network appear on all of them. On Linux and on Zeitlos;
-tested between a board and a Linux server.
+any node of the network appear on all of them, signed as their writers
+choose. Letters go between nodes too, sealed. On Linux and on Zeitlos.
 
 **Configuring: two files, both needed.** `bbs.cfg`'s `fed:` line says
 where this node's `fed` is, and a forum's sixth field in `forums.cfg` is
@@ -390,136 +395,140 @@ general; General; 0; 10; Anything at all; timeless/forum/general
 local;   Local;   0; 10; This node only
 ```
 
-A forum without a topic stays on this node. Every federated forum must
-be in one network (the topic's first segment); a line naming another is
-logged and its forum stays local. Restart the BBS after changing either
-file. Its log then says `fed: connected` -- or, if `fed` is not running,
-that it is trying every 5 seconds.
+Every federated forum must be in one network (the topic's first
+segment). Restart the BBS after changing either file; its log then says
+`fed: connected`, or that it is trying every 5 seconds.
 
-**How it works** (`core/fedlink.c`):
+### How a post travels
 
-- The BBS connects to `fed`, asks for this node's key (`KEY`), and
-  subscribes to `<network>/*`. It reconnects every 5 seconds if `fed`
-  is not there. On Zeitlos `bbs.c` is a client of `fed0` as well as the
-  provider of `bbs0`: it connects in its loop (a blocking connect would
-  drop callers' messages while it waited), notices within a second if
-  `fed` dies, and tells `fed`'s messages from callers' by **sender** and
-  connection id -- the ids alone can be the same number. And it
-  notices a `fed` that is no longer there: a request unanswered for a
-  minute resets the link, and a link silent for a minute is asked
-  something harmless (`KEY`). On Zeitlos a `fed` restarted can get the
-  **same pid**, which looks alive -- the new one refuses a stranger's
-  request, or never answers it, and the BBS connects to it afresh.
-- **A post to a federated forum is published** (`PUB`), as JSON --
-  `from`, `subject`, `date`, `body`, and `reply` (the parent's object
-  id) and a random `post` token -- and enters the forum **when `fed`
-  delivers it back**, under its object id: one way in for every post,
-  local or not. The caller is told "Sent to the network", or, with
-  `fed` not reachable, "Waiting for this node's fed".
-- **Until `fed` says OK, a post waits in `<datadir>/fed-outbox`**, and
-  is sent again after any reconnect. Sent twice it would be two objects
-  (`fed` stamps each with its time), so the token makes the second one
-  a repeat.
-- **Delivery is at least once**: an object whose id -- or token -- is
-  among the forum's last 500 messages is acknowledged and skipped.
-- **The BBS keeps its posts; `fed` lets them go.** `fed` holds objects
-  long enough for every node to catch up (90 days by default); a
-  forum's messages are the BBS's own archive, kept as long as the sysop
-  keeps them.
-- **A forum carried later gets its history -- once.** The topics this
-  BBS has carried are in `<datadir>/fed-topics`; a topic new to it is
-  asked for with the subscription (`SUB` with history, fed.md, "The
-  local interface"), and whatever `fed` still holds on it arrives first.
-  It is recorded when `fed` says the history is done, so a topic ever
-  carried never asks again, and a forum removed and added back cannot
-  bring deleted posts back. (A BBS federating from before this file
-  records the topics it has without asking: it has them.)
-- **Authors** show as `handle@node`, the node's name from the
-  network's node list (kept in `<datadir>/fed-names`), or its short id.
-  This node's own posts show as the plain handle.
-- **What arrives is from other people's machines**, for callers'
-  terminals: control characters are taken out -- the C1 ones too, since
-  U+009B is a whole CSI to some terminals -- and an `@` in a remote
-  handle becomes `_`, so nobody can pose as someone on another node. A
-  date more than a day from the object's own time is replaced by it.
-- A reply names its parent by object id; a parent that is not in the
-  forum here (older than its retention, say) makes it a new thread.
+- The BBS connects to `fed` (`core/fedlink.c`), asks for this node's key
+  (`KEY`) and what each allowed signature costs here (`COST`), and
+  subscribes to `<network>/*`.
+- **A post is published** (`PUB`) as JSON -- `from`, `subject`, `date`,
+  `body`, `reply` (the parent's object id), a random `post` token -- and
+  enters the forum **when `fed` delivers it back**, under its object id:
+  one way in for every post, local or not.
+- **Until `fed` says OK it waits in `<datadir>/fed-outbox`**, and is sent
+  again after any reconnect; the token makes a post sent twice one
+  message.
+- **Delivery is at least once**: an object already among the forum's
+  last 500 messages is acknowledged and skipped -- unless it comes again
+  under its own id, having gained a signature: then it takes its new
+  label.
+- **The BBS keeps its posts; `fed` lets them go** (after 90 days, by
+  default). A forum carried later gets what `fed` still holds on its
+  topic -- once: topics ever carried are in `<datadir>/fed-topics`, so a
+  forum removed and added back cannot bring deleted posts back.
+- **Authors** show as `handle@node`, the name from the network's list
+  (kept in `<datadir>/fed-names`), or its short id; this node's own as
+  the plain handle.
+- **What arrives is from other people's machines**: control characters
+  are taken out (C1 too: U+009B is a whole CSI to some terminals), an
+  `@` in a remote handle becomes `_` so nobody can pose as someone
+  elsewhere, and a date more than a day from the object's own time is
+  replaced by it.
+- **Anything `fed` refuses is said to its writer**, in their own mailbox
+  from `postmaster`: "Not posted: ..." or "Not sent: ...", naming why
+  (too large for the network, a radio post the network takes none of,
+  no keys yet for the node written to).
 
-**Mail between nodes.** A letter's To is a handle here, or
-`handle@node` -- a node in the network's list (checked as the field is
-left: "No node by that name on the network."); `handle@<this node>` is
-simply a letter here. The letter goes to `fed` as `MAIL`, through the
-outbox like a post, and `fed` seals it to that node (fed.md, "Mail"): every node may carry it, only that one can read it.
-On the way in, a letter on this node's mail topic goes to `fed` to
-OPEN, and is acknowledged only once it is stored -- in its addressee's
-mailbox, from `phil@alpha`, under its object id (the same one twice,
-by id or by token, is one letter). Replying to it writes back the same
-way.
+### Signatures and radio
 
-- **No such user here**: it goes back to the sender's node, a letter
-  from `postmaster`, "Not delivered: ...", saying why -- never in
-  answer to a postmaster's own letter, or two nodes could answer each
-  other for ever.
-- **fed will not send it** (the node's info -- its mail keys -- not
-  arrived yet, say): a notice in the writer's own mailbox, "Not sent:
-  ...", saying to whom and why. Nothing is lost without a word. The same
-  for a post fed refuses -- larger than its network takes (fed.md,
-  "Network profiles"): "Not posted: ...", naming the forum and why.
-- A letter fed has to OPEN while the link's output is full waits in the
-  input, unacknowledged, and is tried again as the output drains.
+When a post to a federated forum, or a letter to another node, is
+written, the caller chooses how it is signed:
 
-**Deleting a federated message** (`D`: its writer, or the sysop) also
-sends a **cancel** (fed.md, "Moderation"). Other nodes honour it where
-this node is the message's origin -- its writer is here -- or a
-moderator of the forum: then it is deleted there too. A sysop deleting
-someone else's message deletes it here; the cancel goes out, and is
-honoured nowhere else. A cancel arriving for a message here is put to
-`fed` (`CANCELLED`), and the message deleted if it honoured it; the
-cancel is acknowledged after. `tests/live_fed.py`: beta's sysop deleting
-phil's post on beta -- and it staying on alpha; phil deleting his own --
-and it going on beta too; beta's own post untouched.
+```
+How should it be signed?
+  M  ML-DSA-65 post-quantum  <
+  S  SLH-DSA   strongest, ~60 s
+  E  Ed25519   classical, small
+  N  none      shown as unsigned
+  R  radio: no, at most 1000 chars
+Enter sends it, A abandons it:
+```
 
-`tests/live_fed.py` sends real letters over telnet, in zetta: phil on
-alpha to `anna@beta` (arriving from `phil@alpha`, to anna, whole), and
-anna's answer back; **its text in neither node's fed store** -- which
-does hold the sealed letter -- only in the addressee's mailbox; a
-letter to `nobody@beta` back from `postmaster@beta`; `anna@nowhere`
-refused at once. `fed` publishing letters unsealed fails it.
-`tests/test_zport_fed.c`: fed refusing a letter -- the notice in the
-writer's mailbox, to whom and why, and the letter out of the outbox.
-That test found a real bug: the notice read the refused letter from the
-outbox as a string, which it is not (a length, no NUL) -- the JSON ran
-into stale bytes, and the notice was dropped without a word.
+- **Enter** sends with the BBS's default (`sign_default`, ML-DSA-65 out
+  of the box). A letter or key picks another; `A` drops what was written.
+- Only what `bbs.cfg` allows (`sign_allowed`) **and** this node's `fed`
+  can sign with is offered -- SLH-DSA only on Linux and boards with the
+  SHA-256 block. A slow one shows its cost, from `COST`, and the caller
+  is told after sending that signing comes first. With only one choice
+  and no radio, there is no question.
+- **Radio** (`radio: on` in `bbs.cfg`; forums only): `R` asks for the
+  post to go over LoRa too, where a node of the network has it. Radio
+  posts are signed with Ed25519 or not at all, so `R` switches to
+  Ed25519, and the others are greyed out; one longer than `radio_max`
+  (subject and text) is refused at once. The network has the last word
+  (its profile's `radio`, fed.md, "Profiles and links"): a network that
+  takes none refuses it, and the writer is told.
+- **Every federated message shows its label** under its subject, from
+  what `fed` checked:
 
-**Memory**: the link adds ~87 KB of static data on the board: an object
-in (18 KB) and out (17 KB), one work buffer (17 KB) for everything that
-is never needed at once -- an outbox record, a post being built, a post
-arriving, the names file at start -- the parser's 1,024 tokens (24 KB)
-and the names (10 KB). (Its first version held ~200 KB, separate copies
-of that one buffer among it: measured with `nm` on `bbs.elf`, and cut.)
-Names are kept for lists of up to ~110 fully described nodes, keyed by
-the first 16 hex digits of a node's id -- a clash could only show a
-wrong name; who is accepted is `fed`'s business, in full.
+  ```
+    Signed   ML-DSA-65, radio
+  ```
 
-**Testing**: `make -C sw/apps/bbs live` (`tests/live_fed.py`, 18
-checks): two nodes, each a `fed` and `bbs-linux`, callers on telnet. A
-post on one reaches the other's forum as `handle@node` with its whole
-body; it is on its own node as the plain handle under its object id;
-one back the other way; a local forum's post stays local; with `fed`
-stopped a post waits in the outbox and goes when it is back; a hostile
-post -- an escape, a C1 CSI and a bell in it, `anna@beta` as its author
--- arrives clean and as `anna_beta@alpha`; one post published twice is
-one message. The C1 filter, the `@` rule, the token and the outbox's
-clearing were each broken on purpose, and each fails it.
+  `SLH-DSA`, `ML-DSA-65`, `Ed25519 (classical)`, `unsigned (not
+  verified)` -- its origin is a claim any member could make -- or `not
+  checked here` (an algorithm this build does not know); `radio` if its
+  writer asked for it, `by radio` if it reached this node over the air.
+  Labels live in spare bits of the index entry, so the message base's
+  format is unchanged; a local message has none.
+- **Signing a post costs a few seconds on a board** (ML-DSA-65; SLH-DSA
+  about a minute), spent by `fed` before it publishes. The link waits
+  for it: its "no answer for a minute" reset allows twice the slowest
+  cost on top.
 
-`tests/test_zport_fed.c` (in `make test`) runs the real `bbs.c` against
-a scripted kernel and `fed`: the CONNECT to `fed0`, KEY and SUB; an
-object delivered in two pieces, stored as `carol@<short id>` and
-acknowledged; a post PUBlished; a caller whose connection id is `fed`'s
-(1) whose data still reaches the caller; `fed` closing -- back five
-seconds later, the unanswered post sent again; `fed` dying -- noticed,
-and back when it is. Telling messages apart by id alone, retrying at
-once, and not noticing a dead `fed` each fail it.
+### Mail between nodes
+
+A letter's To is a handle here, or `handle@node` -- a node in the
+network's list, checked as the field is left ("No node by that name on
+the network."). It goes to `fed` as `MAIL`, through the outbox like a
+post, signed as chosen, and `fed` seals it to that node (fed.md,
+"Mail"): any node may carry it, only that one can read it. A letter on
+this node's mail topic goes to `fed` to `OPEN`, and is acknowledged once
+it is in its addressee's mailbox, from `phil@alpha`. No such user here:
+it goes back from `postmaster`, "Not delivered: ..." -- never in answer
+to a postmaster's own letter, or two nodes could answer each other for
+ever.
+
+### Deleting
+
+Deleting a federated message (`D`: its writer, or the sysop) also sends
+a **cancel** (fed.md, "Moderation"), which other nodes honour where this
+node is the message's origin or a moderator of the forum. A sysop
+deleting someone else's message deletes it here only. A cancel arriving
+for a message here is put to `fed` (`CANCELLED`), and the message
+deleted if it honoured it.
+
+### Memory
+
+The link adds ~87 KB of static data on the board: an object in (18 KB)
+and out (17 KB), one work buffer (17 KB) for everything never needed at
+once, the JSON parser's 1,024 tokens (24 KB) and the names (10 KB) --
+names for lists of up to ~110 fully described nodes, keyed by the first
+16 hex digits of a node's id.
+
+### Testing
+
+- `make -C sw/apps/bbs live` (`tests/live_fed.py`, 49 checks): two
+  nodes, each a `fed` and `bbs-linux`, callers on telnet in zetta. Posts
+  both ways, as `handle@node`; signed with the default and labelled so on
+  the other node, and on screen; one sent unsigned, labelled so; a radio
+  post refused by the network, and its writer told; one too long for
+  radio refused at once; a local forum staying local; the outbox while
+  `fed` is down; a hostile post arriving clean; one post sent twice
+  being one message; letters across nodes -- signed, sealed, never in
+  either fed store in the clear -- and back; a letter to nobody, and to
+  no such node; cancels honoured only where they should be; a forum
+  carried later getting its history once.
+- `tests/test_zport_fed.c` (in `make test`, 50 checks): the real `bbs.c`
+  against a scripted kernel and `fed` -- the connect, an object in two
+  pieces, a caller whose connection id is `fed`'s, `fed` closing, dying,
+  and restarted on the same pid; refusals said to the writer; history;
+  `COST` asked and kept; `sig=` and `radio` on `PUB` and `MAIL`; the
+  link waiting out a slow signature; labels stored, and taken again when
+  a signature is added, without bringing a deleted message back.
 
 ## Users
 

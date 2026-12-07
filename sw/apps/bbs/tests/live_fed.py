@@ -9,7 +9,8 @@
 # forum stays local; with alpha's fed down a post waits in the outbox and
 # goes when it is back; what arrives from elsewhere cannot carry escape
 # sequences or pose as someone on another node; one post sent twice is
-# one message.
+# one message. Posts are signed as their writer chooses, and carry their
+# labels to the other node.
 import os, re, socket, subprocess, sys, tempfile, time, shutil, json
 
 BBS = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./bbs-linux")
@@ -40,7 +41,7 @@ open(os.path.join(FB, "fed.cfg"), "w").write(
     "name: beta\npoll_seconds: 1\npeer: %s 127.0.0.1:%d\nsubscribe: t/*\nnetwork: t %s\n" % (ka, pa, pub))
 FORUMS = "general; General; 0; 10; Anything at all; t/forum/general\nlocal; Local; 0; 10; This node only\n"
 for d, f in ((BA, FA), (BB, FB)):
-    open(os.path.join(d, "bbs.cfg"), "w").write("name: %s\nfed: %s/fed.sock\n" % (os.path.basename(d), f))
+    open(os.path.join(d, "bbs.cfg"), "w").write("name: %s\nfed: %s/fed.sock\nradio: on\n" % (os.path.basename(d), f))
     open(os.path.join(d, "forums.cfg"), "w").write(FORUMS)
 
 procs = {}
@@ -81,12 +82,16 @@ class Caller:
         self.type("new\r"); self.type(handle + "\r"); self.type(pw + "\r"); self.type(pw + "\r")
         self.type("Somewhere\r"); self.type("y", 0.6)
         for _ in range(8): self.type("\r", 0.25)
-    def post(self, forum, subject, lines):
+    def post(self, forum, subject, lines, keys=""):
         # the full-screen editor (zetta): the Subject field, Enter, the
-        # text, Ctrl-S to post
+        # text, Ctrl-S to post; then the signature (keys, e.g. "n", "r")
+        # and Enter to send -- in a forum carried by fed
         self.type("f"); self.type("%d\r" % forum); self.type("w"); self.type(subject + "\r")
         self.type("\r".join(lines))
         self.type("\x13", 0.8)
+        if forum == 1:
+            for k in keys: self.type(k)
+            self.type("\r", 0.8)
         text = self.screen.decode("utf-8", "replace")
         # any key -> the forum's menu; q -> the forum list; Enter (it is a
         # field) -> the main menu
@@ -98,6 +103,7 @@ def mail(c, to, subject, lines):
     c.type("m"); c.type("w"); c.type(to + "\r"); c.type(subject + "\r")
     c.type("\r".join(lines))
     c.type("\x13", 0.8)
+    c.type("\r", 0.8)                            # signed as the BBS's default
     text = c.screen.decode("utf-8", "replace")
     c.type("\r"); c.type("q")                    # any key -> the mail's menu; q -> the main menu
     return text
@@ -120,6 +126,24 @@ def deleted(bbsdir, tag, needle):
         if needle.encode() in log[off:off + ln]:
             return bool(struct.unpack_from("<I", idx, i + 24)[0] & 1)
     return None
+
+def label(bbsdir, tag, needle):
+    """The signature label of the message holding `needle` (IDX bits 4-6:
+    1 unsigned, 3 Ed25519, 4 ML-DSA-65, 5 SLH-DSA), and its radio bit."""
+    import struct
+    lp, ip = os.path.join(bbsdir, "msgs", tag + ".log"), os.path.join(bbsdir, "msgs", tag + ".idx")
+    if not os.path.exists(ip): return None
+    log, idx = open(lp, "rb").read(), open(ip, "rb").read()
+    for i in range(0, len(idx) - 31, 32):
+        off, ln = struct.unpack_from("<II", idx, i)
+        if needle.encode() in log[off:off + ln]:
+            f = struct.unpack_from("<I", idx, i + 24)[0]
+            return ((f >> 4) & 7, bool(f & 0x100))
+    return None
+
+def plain(b):
+    """A screen's text without its escape sequences."""
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", b.decode("utf-8", "replace"))
 
 def log_of(bbsdir, tag):
     p = os.path.join(bbsdir, "msgs", tag + ".log")
@@ -149,11 +173,16 @@ try:
     # -- a post on alpha, in the federated forum --
     phil = Caller(ta); phil.join("phil")
     shown = phil.post(1, "Hello from Alpha", ["The first post over zfed.", "Two lines of it."])
+    ck("How should it be signed?" in shown and "ML-DSA-65" in shown and "Ed25519" in shown,
+       "written: the caller chooses how it is signed")
     ck("Sent to the network" in shown, "the caller is told it went to the network")
     ck(wait_for(lambda: "Hello from Alpha" in log_of(BB, "general"), 20), "it reaches beta's forum")
     lb = log_of(BB, "general")
     ck("from: phil@alpha" in lb, "as phil@alpha, the name from the node list")
     ck("Two lines of it." in lb, "the whole body")
+    ck(wait_for(lambda: label(BB, "general", "Hello from Alpha") == (4, False), 10),
+       "signed with ML-DSA-65, the default -- and so labelled on beta (%s)" % (label(BB, "general", "Hello from Alpha"),))
+    ck(label(BA, "general", "Hello from Alpha") == (4, False), "and on alpha, where it was written")
     la = log_of(BA, "general")
     ck("from: phil\n" in la and re.search(r"id: [0-9a-f]{64}\n", la) is not None,
        "on alpha too, as plain phil, under its object id")
@@ -168,7 +197,9 @@ try:
     # THERE -- but beta is neither its origin nor a moderator, so the
     # cancel she sends is honoured nowhere else.
     ck(deleted(BB, "general", "Hello from Alpha") is False, "(beta has phil's post)")
-    anna.type("f"); anna.type("1\r"); anna.type("a"); anna.type("d", 0.8)
+    anna.type("f"); anna.type("1\r"); anna.type("a")
+    ck(re.search(r"Signed\s+ML-DSA-65", plain(anna.screen)) is not None, "anna reads it: 'Signed ML-DSA-65'")
+    anna.type("d", 0.8)
     ck("a cancel sent to the network" in anna.screen.decode("utf-8", "replace"), "anna, beta's sysop, deletes phil's post on beta")
     ck(deleted(BB, "general", "Hello from Alpha") is True, "deleted on beta")
     time.sleep(8)
@@ -186,6 +217,21 @@ try:
     ck(wait_for(lambda: deleted(BB, "general", "To be withdrawn") is True, 25), "and on beta: his node's cancel honoured there")
     ck(deleted(BB, "general", "Hello from Beta") is False, "beta's own post untouched")
     phil.type("q"); phil.type("q"); phil.type("\r")
+
+    # -- unsigned, as its writer chose: so labelled --
+    phil.post(1, "Not signed", ["Plain."], keys="n")
+    ck(wait_for(lambda: label(BB, "general", "Not signed") == (1, False), 20), "a post sent unsigned: 'unsigned' on beta")
+    # -- radio: Ed25519 chosen for it; a network that takes none says so --
+    shown = phil.post(1, "Over the air", ["Short."], keys="r")
+    ck("radio: yes" in plain(shown.encode()), "R: radio asked for")
+    ck(wait_for(lambda: "Not posted: Over the air" in log_of(BA, "mail"), 20) and "takes no radio posts" in log_of(BA, "mail"),
+       "network t takes no radio posts: phil is told so, in his mailbox")
+    phil.screen = b""
+    phil.type("f"); phil.type("1\r"); phil.type("w"); phil.type("Too long\r")
+    for _ in range(12): phil.type("radio " * 15 + "\r", 0.15)	# 1,080 characters, a line at a time
+    phil.type("\x13", 0.8); phil.type("r")
+    ck("Too long for radio" in plain(phil.screen), "over 1,000 characters: too long for radio, said at once")
+    phil.type("a"); phil.type("\r"); phil.type("q"); phil.type("\r")
 
     # -- a local forum stays local --
     phil.post(2, "Just here", ["Not for the network."])
@@ -225,6 +271,7 @@ try:
     # -- mail between nodes: sealed to the node, into the addressee's mailbox --
     shown = mail(phil, "anna@beta", "Hello Anna", ["A letter across nodes.", "Only beta can read it."])
     ck("Sent over the network, sealed" in shown, "phil writes to anna@beta: sent, sealed")
+    ck(wait_for(lambda: label(BB, "mail", "Hello Anna") == (4, False), 25), "signed, ML-DSA-65: labelled so in anna's mail")
     ck(wait_for(lambda: "Hello Anna" in log_of(BB, "mail"), 25), "it arrives in beta's mail")
     lb = log_of(BB, "mail")
     ck("from: phil@alpha" in lb and "to: anna\n" in lb and "Only beta can read it." in lb,

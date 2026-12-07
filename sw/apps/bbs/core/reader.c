@@ -202,6 +202,22 @@ static bool area_menu_key(node_t *n, uint32_t k) {
 // the reader
 // ------------------------------------------------------------------
 
+// A federated message's signature, and radio: one line, kept short for
+// 40 columns (docs/fed.md, "Signatures"). False for a local one.
+static bool show_label(node_t *n, uint32_t flags) {
+	int sig = (int)((flags & IDX_SIG_MASK) >> IDX_SIG_SHIFT);
+	if (sig == SIG_LOCAL) return false;
+	static const char *const what[] = {
+		"", "|14unsigned|07 (not verified)", "|14not checked here|07",
+		"|15Ed25519|07 (classical)", "|15ML-DSA-65|07", "|15SLH-DSA|07", "|15a newer algorithm|07" };
+	out_mci(n, "  |03Signed|07   ");
+	out_mci(n, what[sig <= SIG_NEWER ? sig : SIG_UNCHECKED]);
+	if (flags & IDX_AIR) out_mci(n, ", |11by radio|07");
+	else if (flags & IDX_RADIO) out_mci(n, ", |11radio|07");
+	out_nl(n);
+	return true;
+}
+
 static void show_msg(node_t *n, int num) {
 	msg_t m;
 	idx_t e;
@@ -219,6 +235,7 @@ static void show_msg(node_t *n, int num) {
 	out_mci(n, "  |03From|07     |15"); out_text(n, m.from); out_mci(n, "|07\r\n");
 	if (m.to[0]) { out_mci(n, "  |03To|07       "); out_text(n, m.to); out_nl(n); }
 	out_mci(n, "  |03Subject|07  |15"); out_text(n, m.subject); out_mci(n, "|07\r\n");
+	bool labelled = show_label(n, e.flags);
 	snprintf(line, sizeof(line), "  %s UTC", when);
 	out_mci(n, "  |03Date|07   "); out_text(n, line);
 	if (m.reply) { snprintf(line, sizeof(line), "   (a reply to #%u)", (unsigned)m.reply); out_fg(n, 7); out_text(n, line); out_fg(n, 7); }
@@ -239,7 +256,7 @@ static void show_msg(node_t *n, int num) {
 	n->pg_then = N_READ;
 	n->pg_off = m.body_off;
 	n->pg_end = m.body_off + m.body_len;
-	n->pg_line = 7;
+	n->pg_line = labelled ? 8 : 7;
 	set_state(n, N_PAGER);
 	pager_run(n);
 }
@@ -723,6 +740,18 @@ bool editor_wrap(node_t *n, uint32_t k) {
 	return true;
 }
 
+// Signing that takes a while here (SLH-DSA on a board): said, so that a
+// post not appearing at once is no surprise.
+static void send_wait_note(node_t *n, int secs) {
+	if (secs < 5) return;
+	char s[90];
+	snprintf(s, sizeof(s), "|07Signing it takes about %d seconds first.|07\r\n", secs);
+	out_mci(n, s);
+}
+
+static void editor_send(node_t *n);
+static void send_ask(node_t *n);
+
 static void editor_save(node_t *n) {
 	int a = n->area;
 	// no trailing blank lines
@@ -739,9 +768,121 @@ static void editor_save(node_t *n) {
 	msg_t *m = &n->post;
 	utf8_copy(m->from, sizeof(m->from), n->user.handle);
 	m->from_id = n->user.id;
+	if ((a == 0 && strchr(m->to, '@')) || (a != 0 && bbs_area[a].topic[0])) {
+		// to the network: how to sign it first, and radio, where there is a choice
+		n->radio = false;
+		n->sig = bbs_cfg.sign_default;
+		if (fed_sign_cost(n->sig) < 0) {
+			n->sig = FED_ALG_NONE;
+			for (int i = FED_ALGS - 1; i > FED_ALG_NONE; i--) if (i != FED_ALG_SLH && fed_sign_cost(i) >= 0) { n->sig = i; break; }
+		}
+		int choices = 0;
+		for (int i = 0; i < FED_ALGS; i++) if (fed_sign_cost(i) >= 0) choices++;
+		if (choices > 1 || (a != 0 && bbs_cfg.radio)) { send_ask(n); return; }
+		editor_send(n);
+		return;
+	}
+	n->sig = FED_ALG_NONE;
+	n->radio = false;
+	editor_send(n);
+}
+
+// -- written: how it goes to the network (docs/bbs.md, "Signatures and radio") --
+
+// The keys, in the menu's order.
+static const struct { char key; int alg; const char *what; } send_opt[] = {
+	{ 'M', FED_ALG_MLDSA,   "post-quantum" },
+	{ 'S', FED_ALG_SLH,     "strongest" },
+	{ 'E', FED_ALG_ED25519, "classical, small" },
+	{ 'N', FED_ALG_NONE,    "shown as unsigned" },
+};
+static const char *const send_label[FED_ALGS] = { "none", "Ed25519", "ML-DSA-65", "SLH-DSA" };
+
+// Subject and text, in characters: what radio_max limits.
+static int send_chars(node_t *n) {
+	return utf8_chars(n->post.subject) + utf8_chars(n->ed);
+}
+
+static void send_ask(node_t *n) {
+	char s[80];
+	bool forum = n->area != 0;
+	set_state(n, N_SEND);
+	out_nl(n);
+	out_mci(n, "|15How should it be signed?|07\r\n");
+	for (unsigned i = 0; i < sizeof(send_opt) / sizeof(send_opt[0]); i++) {
+		int alg = send_opt[i].alg, c = fed_sign_cost(alg);
+		if (c < 0) continue;
+		bool dim = n->radio && alg != FED_ALG_NONE && alg != FED_ALG_ED25519;
+		char cost[16] = "";
+		if (c >= 5) snprintf(cost, sizeof(cost), ", ~%d s", c);
+		// within 40 columns: "  S  SLH-DSA   strongest, ~60 s  <"
+		snprintf(s, sizeof(s), "  %s%c  %-10s%s%s%s|07\r\n", alg == n->sig ? "|15" : dim ? "|08" : "|07",
+			send_opt[i].key, send_label[alg], dim ? "not by radio" : send_opt[i].what, dim ? "" : cost,
+			alg == n->sig ? "  <" : "");
+		out_mci(n, s);
+	}
+	if (forum && bbs_cfg.radio) {
+		snprintf(s, sizeof(s), "  |07R  radio: %s|07, at most %d chars\r\n", n->radio ? "|11yes" : "no", bbs_cfg.radio_max);
+		out_mci(n, s);
+	}
+	out_mci(n, "|15Enter|07 sends it, |15A|07 abandons it: ");
+}
+
+static void send_key(node_t *n, uint32_t k) {
+	uint32_t u = k < 128 ? (uint32_t)upper(k) : k;
+	if (u == K_ENTER) { out_nl(n); editor_send(n); return; }
+	if (u == 'A') {
+		editor_free(n);
+		out_mci(n, "\r\n|07Not sent.|07\r\n");
+		anykey(n, n->msgnum ? N_READ : N_AREA_MENU);
+		return;
+	}
+	if (u == 'R' && n->area != 0 && bbs_cfg.radio) {
+		if (!n->radio) {
+			int c = send_chars(n);
+			if (c > bbs_cfg.radio_max) {
+				char s[100];
+				snprintf(s, sizeof(s), "\r\n|12Too long for radio: %d characters, at most %d.|07\r\n", c, bbs_cfg.radio_max);
+				out_mci(n, s);
+				send_ask(n);
+				return;
+			}
+			// over the air only Ed25519 fits, or nothing
+			if (n->sig != FED_ALG_NONE && n->sig != FED_ALG_ED25519)
+				n->sig = fed_sign_cost(FED_ALG_ED25519) >= 0 ? FED_ALG_ED25519 : FED_ALG_NONE;
+			if (fed_sign_cost(n->sig) < 0) {
+				out_mci(n, "\r\n|12Radio posts are signed with Ed25519 or not at all, and neither is allowed here.|07\r\n");
+				send_ask(n);
+				return;
+			}
+		}
+		n->radio = !n->radio;
+		out_nl(n);
+		send_ask(n);
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(send_opt) / sizeof(send_opt[0]); i++) {
+		if (u != (uint32_t)send_opt[i].key || fed_sign_cost(send_opt[i].alg) < 0) continue;
+		int alg = send_opt[i].alg;
+		out_nl(n);
+		if (n->radio && alg != FED_ALG_NONE && alg != FED_ALG_ED25519) {
+			out_mci(n, "|12Radio posts are signed with Ed25519, or not at all.|07\r\n");
+		} else n->sig = alg;
+		send_ask(n);
+		return;
+	}
+}
+
+// To the network, as chosen; or into the area here.
+static void editor_send(node_t *n) {
+	int a = n->area;
+	msg_t *m = &n->post;
+	int sig = n->sig;
+	bool radio = n->radio;
+	int wait = fed_sign_cost(sig);
 	if (a == 0 && strchr(m->to, '@')) {
 		// a letter to another node: sealed to it by fed (docs/fed.md)
-		int r = fed_mail(m, n->ed, n->ed_len);
+		int r = fed_mail(m, n->ed, n->ed_len, sig);
 		editor_free(n);
 		if (r < 0) {
 			out_mci(n, "|12It could not be sent -- please tell the sysop.|07\r\n");
@@ -753,12 +894,13 @@ static void editor_save(node_t *n) {
 		out_text(n, r ? "Sent over the network, sealed: only that node can read it." :
 			"Waiting for this node's fed: it is sent when it can be.");
 		out_fg(n, 7); out_nl(n);
+		send_wait_note(n, wait);
 		anykey(n, n->msgnum ? N_READ : N_AREA_MENU);
 		return;
 	}
 	if (bbs_area[a].topic[0]) {
 		// federated: published, and in the forum when fed delivers it back
-		int r = fed_post(a, m, n->ed, n->ed_len);
+		int r = fed_post(a, m, n->ed, n->ed_len, sig, radio);
 		editor_free(n);
 		if (r < 0) {
 			out_mci(n, "|12It could not be sent -- please tell the sysop.|07\r\n");
@@ -770,6 +912,7 @@ static void editor_save(node_t *n) {
 		out_text(n, r ? "Sent to the network: it appears here when the network has it." :
 			"Waiting for this node's fed: it is sent when it can be.");
 		out_fg(n, 7); out_nl(n);
+		send_wait_note(n, wait);
 		anykey(n, n->msgnum ? N_READ : N_AREA_MENU);
 		return;
 	}
@@ -866,6 +1009,7 @@ bool reader_field(node_t *n) {
 
 bool reader_keyed(node_t *n, uint32_t k) {
 	switch (n->state) {
+	case N_SEND: send_key(n, k); return true;
 	case N_AREA_MENU: return area_menu_key(n, k);
 	case N_READ: reader_key(n, k); return true;
 	case N_QUOTE_ASK:

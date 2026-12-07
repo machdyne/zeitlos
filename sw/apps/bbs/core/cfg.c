@@ -25,6 +25,16 @@ void cfg_defaults(bbs_cfg_t *c) {
 	c->login_seconds = 120;
 	c->pw_iterations = 2000;
 	c->new_level = 10;
+	c->sign_allowed = (1u << FED_ALGS) - 1;
+	c->sign_default = FED_ALG_MLDSA;
+	c->radio_max = 1000;
+}
+
+const char *const fed_alg_name[FED_ALGS] = { "none", "ed25519", "ml-dsa-65", "slh-dsa-sha2-128s" };
+
+int fed_alg_find(const char *name) {
+	for (int i = 0; i < FED_ALGS; i++) if (!strcmp(name, fed_alg_name[i])) return i;
+	return -1;
 }
 
 static void copy_trim(char *dst, uint32_t cap, const char *s, uint32_t n) {
@@ -66,9 +76,32 @@ void cfg_parse(bbs_cfg_t *c, const char *text, uint32_t len) {
 			else if (!strcmp(key, "pw_iterations")) c->pw_iterations = clamp(atoi(val), 1, 1000000);
 			else if (!strcmp(key, "new_level")) c->new_level = clamp(atoi(val), 0, 254);
 			else if (!strcmp(key, "fed")) snprintf(c->fed, sizeof(c->fed), "%s", val);
+			else if (!strcmp(key, "sign_allowed")) {
+				// names separated by blanks or commas
+				c->sign_allowed = 0;
+				for (char *w = strtok(val, " ,\t"); w; w = strtok(NULL, " ,\t")) {
+					int k = fed_alg_find(w);
+					if (k < 0) bbs_logf("bbs.cfg: sign_allowed: '%s' is not a signature here -- ignored", w);
+					else c->sign_allowed |= (uint8_t)(1u << k);
+				}
+			} else if (!strcmp(key, "sign_default")) {
+				int k = fed_alg_find(val);
+				if (k < 0) bbs_logf("bbs.cfg: sign_default: '%s' is not a signature here -- ignored", val);
+				else c->sign_default = k;
+			}
+			else if (!strcmp(key, "radio")) c->radio = yes;
+			else if (!strcmp(key, "radio_max")) c->radio_max = clamp(atoi(val), 50, 3000);
 			else if (key[0]) bbs_logf("bbs.cfg: unknown key '%s' ignored", key);
 		}
 		p = eol + 1;
+	}
+	// nothing allowed: unsigned, then; a default not allowed: the strongest
+	// that is, short of SLH-DSA, which is slow on boards
+	if (!c->sign_allowed) c->sign_allowed = 1u << FED_ALG_NONE;
+	if (!(c->sign_allowed & (1u << c->sign_default))) {
+		static const int pref[] = { FED_ALG_MLDSA, FED_ALG_ED25519, FED_ALG_SLH, FED_ALG_NONE };
+		for (int i = 0; i < 4; i++) if (c->sign_allowed & (1u << pref[i])) { c->sign_default = pref[i]; break; }
+		bbs_logf("bbs.cfg: sign_default is not in sign_allowed -- %s instead", fed_alg_name[c->sign_default]);
 	}
 }
 

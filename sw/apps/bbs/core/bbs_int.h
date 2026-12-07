@@ -23,7 +23,17 @@ typedef struct {
 	int new_level;                 // a new account's level
 	char fed[128];                 // where this node's fed is: a socket path on
 	                               // Linux, a port name ("fed0") on Zeitlos; "" none
+	// signing what goes to the network (docs/bbs.md, "Signatures and radio")
+	uint8_t sign_allowed;          // a bit per FED_ALG_*: what callers may choose
+	int sign_default;              // FED_ALG_*: what Enter sends with
+	bool radio;                    // callers may ask for a post to go by radio too
+	int radio_max;                 // a radio post's subject and text, in characters
 } bbs_cfg_t;
+
+// The signatures a caller can choose, by index -- docs/fed.md, "Algorithms".
+enum { FED_ALG_NONE, FED_ALG_ED25519, FED_ALG_MLDSA, FED_ALG_SLH, FED_ALGS };
+extern const char *const fed_alg_name[FED_ALGS];   // "none", "ed25519", ...
+int fed_alg_find(const char *name);                 // its index, or -1
 
 extern bbs_cfg_t bbs_cfg;
 extern char bbs_dir[BBS_PATH_MAX];     // the data directory, no trailing slash
@@ -112,6 +122,13 @@ bool user_unpack(user_t *u, const uint8_t rec[USER_REC_SIZE]);
 
 #define IDX_DELETED   1
 #define IDX_READ      2               // mail: the recipient has read it
+// A federated message's label, from fed (docs/fed.md, "Signatures"): its
+// strongest signature, and radio. 0 in a local message.
+#define IDX_SIG_SHIFT 4
+#define IDX_SIG_MASK  (7u << IDX_SIG_SHIFT)
+enum { SIG_LOCAL, SIG_UNSIGNED, SIG_UNCHECKED, SIG_ED25519, SIG_MLDSA, SIG_SLH, SIG_NEWER };
+#define IDX_RADIO     0x100           // its writer asked for radio
+#define IDX_AIR       0x200           // it reached this node over the air
 
 typedef struct {
 	char tag[AREA_TAG_MAX + 1];
@@ -139,6 +156,7 @@ typedef struct {
 	char post[33];                    // a federated post's token: the same post twice is one
 	uint32_t from_id, to_id, date, reply;
 	uint32_t body_off, body_len;      // in the log
+	uint32_t flags;                   // msg_post(): the index's first IDX_* (labels)
 } msg_t;
 
 extern area_t bbs_area[AREA_MAX];
@@ -166,9 +184,15 @@ extern char bbs_fed_network[33];      // the network the federated forums are in
 void fed_init(void);
 // Publishes a post to federated forum a: 1 on its way, 0 waiting for fed
 // (kept in the outbox, sent when it can be), -1 could not be kept.
-int fed_post(int a, const msg_t *m, const char *body, uint32_t blen);
+// Signed with FED_ALG_* sig (FED_ALG_NONE: not signed); by radio too if asked.
+int fed_post(int a, const msg_t *m, const char *body, uint32_t blen, int sig, bool radio);
 // A letter to m->to = handle@node, sealed to that node by fed: as fed_post().
-int fed_mail(const msg_t *m, const char *body, uint32_t blen);
+int fed_mail(const msg_t *m, const char *body, uint32_t blen, int sig);
+// What signing with FED_ALG_* costs on this node, in seconds, as fed said
+// (0 until it has); -1 if bbs.cfg does not allow it or fed cannot sign with it.
+int fed_sign_cost(int alg);
+// An OBJ line's labels ("ml-dsa-65,ed25519 radio air", "unsigned") as IDX_* bits.
+uint32_t fed_labels(const char *s);
 bool fed_node_known(const char *name);		// a node in the network's list, by name
 // A cancel for a message in federated forum a (its object id): as fed_post().
 int fed_cancel(int a, const char *id);
@@ -211,6 +235,7 @@ typedef enum {
 	N_READ,            // a message shown: next, reply ...
 	N_AREA_MENU,       // one area: read, write ... (the mail too)
 	N_POST_TO, N_POST_SUBJ, N_QUOTE_ASK,
+	N_SEND,            // written: how to sign it, radio or not
 	N_EDIT,            // writing a message, a line at a time
 	N_ZETTA,           // writing a message full-screen (zetta, docs/zetta.md)
 	N_ANYKEY,          // "press a key", then back to the menu
@@ -280,6 +305,8 @@ typedef struct {
 	void *zed;                         // zetta and what it needs (reader.c; malloc'd while writing full-screen)
 	uint32_t ed_len;
 	int ed_lines;
+	int sig;                           // N_SEND: FED_ALG_* chosen
+	bool radio;                        // N_SEND: by radio too
 
 	// sysop: the user being edited
 	user_t edit;

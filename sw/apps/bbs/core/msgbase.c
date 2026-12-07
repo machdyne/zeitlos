@@ -488,7 +488,7 @@ int msg_post(int a, msg_t *m, const char *body, uint32_t blen) {
 		(nl || plat_write(h, "\n", 1) == 1);
 	plat_close(h);
 	if (!ok) { bbs_logf("msgs/%s.log: could not write", ar->tag); return -1; }
-	idx_t e = { (uint32_t)at, (uint32_t)pl + rest, m->date, m->from_id, m->to_id, m->reply, 0 };
+	idx_t e = { (uint32_t)at, (uint32_t)pl + rest, m->date, m->from_id, m->to_id, m->reply, m->flags };
 	if (!idx_append(a, n, &e)) { bbs_logf("msgs/%s.idx: could not write", ar->tag); return -1; }
 	ar->count = (uint32_t)n;
 	m->num = n;

@@ -508,7 +508,7 @@ static void who_line(node_t *n, int i, char *out, size_t cap) {
 			"looking at the users" : o->pg_kind == PG_WHO ? "looking at who is on" : "reading"; break;
 	case N_MENU: case N_ANYKEY: doing = "at the menu"; break;
 	case N_AREAS: case N_AREA_MENU: case N_READ: doing = "reading messages"; break;
-	case N_POST_TO: case N_POST_SUBJ: case N_QUOTE_ASK: case N_EDIT: case N_ZETTA: doing = "writing a message"; break;
+	case N_POST_TO: case N_POST_SUBJ: case N_QUOTE_ASK: case N_SEND: case N_EDIT: case N_ZETTA: doing = "writing a message"; break;
 	case N_BYE: doing = "leaving"; break;
 	default:
 		doing = (o->state >= N_PROFILE && o->state <= N_PROF_ROWS) ? "in their profile" : "sysop work";

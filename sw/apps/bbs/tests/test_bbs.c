@@ -214,6 +214,17 @@ int main(void) {
 		CK(!strcmp(c.name, "Board #1") && c.nodes == BBS_NODES_MAX && !c.new_users &&
 			c.idle_minutes == 1 && !strcmp(c.sysop, "Phil"),
 			"bbs.cfg: comments, a # inside a value, CRLF, clamping (%s)", c.name);
+		cfg_defaults(&c);
+		CK(c.sign_allowed == 15 && c.sign_default == FED_ALG_MLDSA && !c.radio && c.radio_max == 1000,
+			"signing by default: any signature allowed, ML-DSA-65 chosen; radio off, 1,000 characters");
+		t = "sign_allowed: none, ed25519 rot13\nsign_default: ml-dsa-65\nradio: on\nradio_max: 9\n";
+		cfg_parse(&c, t, (uint32_t)strlen(t));
+		CK(c.sign_allowed == ((1u << FED_ALG_NONE) | (1u << FED_ALG_ED25519)) && c.sign_default == FED_ALG_ED25519 &&
+			c.radio && c.radio_max == 50,
+			"sign_allowed by name, an unknown one ignored; a default not allowed: the strongest that is; radio_max clamped");
+		t = "sign_allowed: rot13\n";
+		cfg_parse(&c, t, (uint32_t)strlen(t));
+		CK(c.sign_allowed == (1u << FED_ALG_NONE) && c.sign_default == FED_ALG_NONE, "nothing allowed that exists: unsigned");
 	}
 	configure("name: Test BBS\nsysop: Phil\nnodes: 3\npw_iterations: 50\n");
 	CK(bbs_nodes() == 3, "three nodes");

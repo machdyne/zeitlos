@@ -11,6 +11,7 @@
  */
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -165,7 +166,7 @@ int main(void) {
 	snprintf(dir, sizeof(dir), "/tmp/bbs-zfed-%d", (int)getpid());
 	mkdir(dir, 0755);
 	{ char p[128]; snprintf(p, sizeof(p), "%s/bbs.cfg", dir);
-	  FILE *f = fopen(p, "w"); fputs("name: Port BBS\nnodes: 2\nfed: fed0\n", f); fclose(f);
+	  FILE *f = fopen(p, "w"); fputs("name: Port BBS\nnodes: 2\nfed: fed0\nsign_allowed: none\n", f); fclose(f);	// no COST asked until section 11
 	  snprintf(p, sizeof(p), "%s/forums.cfg", dir);
 	  f = fopen(p, "w"); fputs("general; General; 0; 10; Anything; t/forum/general\n", f); fclose(f); }
 	CK(bbs_init(dir), "the core starts, with a federated forum");
@@ -217,10 +218,10 @@ int main(void) {
 		snprintf(m.from, sizeof(m.from), "phil");
 		snprintf(m.subject, sizeof(m.subject), "Mine");
 		mark = nout;
-		CK(fed_post(1, &m, "from here", 9) == 1, "a post: on its way");
+		CK(fed_post(1, &m, "from here", 9, FED_ALG_NONE, false) == 1, "a post: on its way");
 		steps(2);
 		to_fed(mark, buf, sizeof(buf), 1);
-		CK(strstr(buf, "PUB t/forum/general bbs.post json log - ") && strstr(buf, "from here"), "PUBlished to fed");
+		CK(strstr(buf, "PUB t/forum/general bbs.post json log - ") && strstr(buf, "from here") && !strstr(buf, "sig="), "PUBlished to fed, unsigned");
 	}
 
 	// -- 4. a caller whose connection id is fed's: told apart by sender --
@@ -287,7 +288,7 @@ int main(void) {
 		memset(&m, 0, sizeof(m));
 		strcpy(m.from, "phil"); strcpy(m.to, "anna@beta"); strcpy(m.subject, "Hi");
 		mark = nout;
-		CK(fed_mail(&m, "hello", 5) == 1, "a letter to anna@beta: on its way");
+		CK(fed_mail(&m, "hello", 5, FED_ALG_NONE) == 1, "a letter to anna@beta: on its way");
 		steps(2);
 		to_fed(mark, buf, sizeof(buf), 3);
 		CK(strstr(buf, "MAIL beta@t bbs.mail ") && strstr(buf, "\"to\":\"anna\"") && strstr(buf, "\"from\":\"phil\""),
@@ -303,7 +304,7 @@ int main(void) {
 		body[bl] = 0;
 		CK(strstr(body, "anna@beta") && strstr(body, "no mail key for beta yet"), "saying to whom, and why");
 		mark = nout;
-		fed_mail(&m, "again", 5);
+		fed_mail(&m, "again", 5, FED_ALG_NONE);
 		steps(2);
 		to_fed(mark, buf, sizeof(buf), 3);
 		CK(strstr(buf, "MAIL beta") && !strstr(buf, "\"body\":\"hello\""), "and it is out of the outbox: not sent again");
@@ -315,7 +316,7 @@ int main(void) {
 		memset(&p, 0, sizeof(p));
 		strcpy(p.from, "phil"); strcpy(p.subject, "Long one");
 		mark = nout;
-		CK(fed_post(1, &p, "a long post", 11) == 1, "a post: on its way");
+		CK(fed_post(1, &p, "a long post", 11, FED_ALG_NONE, false) == 1, "a post: on its way");
 		steps(2);
 		before = msg_count(0);
 		deliver_data(FED, 3, "ERR 1900 bytes: larger than this network takes (1024)\n");
@@ -457,6 +458,101 @@ int main(void) {
 		steps(2);
 		to_fed(mark, buf, sizeof(buf), 8);
 		CK(strstr(buf, "SUB bbs t/*\n") != NULL, "an older fed refusing the history: subscribed without it (%s)", buf);
+	}
+
+	// -- 11. signatures: what they cost here, chosen per post, and labels --
+	{
+		bbs_cfg.sign_allowed = (1u << FED_ALGS) - 1;
+		bbs_cfg.sign_default = FED_ALG_MLDSA;
+		deliver(FED, Z_PORT_CLOSE, 8, z_obj_none());
+		steps(2);
+		ticks += 6 * Z_TICK_HZ;
+		steps(2);
+		mark = nout;
+		deliver(FED, Z_PORT_CONNECTED, 0, z_obj_uint32(9));
+		steps(2);
+		to_fed(mark, buf, sizeof(buf), 9);
+		CK(strstr(buf, "COST ed25519\n") && strstr(buf, "COST ml-dsa-65\n") && strstr(buf, "COST slh-dsa-sha2-128s\n") &&
+			!strstr(buf, "COST none"), "connected: what each allowed signature costs here, asked (%s)", buf);
+		char hello[700];
+		snprintf(hello, sizeof(hello), "OK %s 0123456789abcdef alpha zfed2:%s:%s ed25519,ml-dsa-65,ml-kem-1024\n"
+			"OK 0 sign\nOK 45 sign\nOK 0 nosign\nOK subscribed after 40\n", self, self, self);
+		deliver_data(FED, 9, hello);
+		steps(2);
+		CK(fed_sign_cost(FED_ALG_NONE) == 0 && fed_sign_cost(FED_ALG_ED25519) == 0 && fed_sign_cost(FED_ALG_MLDSA) == 45 &&
+			fed_sign_cost(FED_ALG_SLH) == -1, "the answers kept: ed25519 0 s, ml-dsa-65 45 s, slh-dsa not here (%d %d %d)",
+			fed_sign_cost(FED_ALG_ED25519), fed_sign_cost(FED_ALG_MLDSA), fed_sign_cost(FED_ALG_SLH));
+		bbs_cfg.sign_allowed &= (uint8_t)~(1u << FED_ALG_ED25519);
+		CK(fed_sign_cost(FED_ALG_ED25519) == -1, "one bbs.cfg does not allow: not offered");
+		bbs_cfg.sign_allowed = (1u << FED_ALGS) - 1;
+
+		msg_t m;
+		memset(&m, 0, sizeof(m));
+		strcpy(m.from, "phil"); strcpy(m.subject, "Signed");
+		mark = nout;
+		CK(fed_post(1, &m, "quantum-proof", 13, FED_ALG_MLDSA, false) == 1, "a post signed with ML-DSA-65: on its way");
+		steps(2);
+		to_fed(mark, buf, sizeof(buf), 9);
+		CK(strstr(buf, "PUB t/forum/general bbs.post json log - ") && strstr(buf, " sig=ml-dsa-65\n{"), "PUB ... sig=ml-dsa-65 (%s)", buf);
+		// signing takes a while here: the link waits for it
+		mark = nout;
+		ticks += 70 * Z_TICK_HZ;
+		steps(2);
+		ticks += 6 * Z_TICK_HZ;
+		steps(2);
+		CK(find(FED, Z_PORT_CONNECT, mark) < 0, "70 s on, still signing: not taken for a fed gone (twice its 45 s, on top)");
+		deliver_data(FED, 9, "OK 3333 41\n");
+		steps(2);
+		mark = nout;
+		CK(fed_post(1, &m, "over the air", 12, FED_ALG_ED25519, true) == 1, "a radio post with Ed25519");
+		steps(2);
+		to_fed(mark, buf, sizeof(buf), 9);
+		CK(strstr(buf, " sig=ed25519 radio\n{") != NULL, "PUB ... sig=ed25519 radio");
+		deliver_data(FED, 9, "OK 4444 42\n");
+		steps(2);
+		strcpy(m.to, "anna@beta");
+		mark = nout;
+		CK(fed_mail(&m, "sealed", 6, FED_ALG_MLDSA) == 1, "a letter signed with ML-DSA-65");
+		steps(2);
+		to_fed(mark, buf, sizeof(buf), 9);
+		CK(strstr(buf, "MAIL beta@t bbs.mail ") && strstr(buf, " sig=ml-dsa-65\n{"), "MAIL ... sig=ml-dsa-65");
+		deliver_data(FED, 9, "OK 5555 43\n");
+		steps(2);
+
+		// labels: stored with the post; a signature gained later, taken
+		char payload[300], obj[1200], line[80];
+		static char whole[1400];
+		int pl = snprintf(payload, sizeof(payload), "{\"from\":\"erin\",\"subject\":\"Labelled\",\"date\":%u,\"body\":\"by radio\"}",
+			(unsigned)plat_now());
+		int ol = snprintf(obj, sizeof(obj), "ZFED2\ntopic: t/forum/general\ntype: bbs.post\nformat: json\nkind: log\n"
+			"origin: %s\ntime: %u\nseq: 9\nradio: yes\nlen: %d\n\n%s", other, (unsigned)plat_now(), pl, payload);
+		int before = msg_count(1);
+		int ln = snprintf(line, sizeof(line), "OBJ 50 %d ed25519 radio air\n", ol);
+		memcpy(whole, line, (size_t)ln); memcpy(whole + ln, obj, (size_t)ol); whole[ln + ol] = 0;
+		deliver_data(FED, 9, whole);
+		steps(2);
+		idx_t e;
+		CK(msg_count(1) == before + 1 && msg_idx(1, before + 1, &e) &&
+			(e.flags & IDX_SIG_MASK) >> IDX_SIG_SHIFT == SIG_ED25519 && (e.flags & IDX_RADIO) && (e.flags & IDX_AIR),
+			"stored with its label: Ed25519, radio, came over the air (%x)", (unsigned)e.flags);
+		ln = snprintf(line, sizeof(line), "OBJ 51 %d slh-dsa-sha2-128s,ed25519 radio\n", ol);
+		memcpy(whole, line, (size_t)ln); memcpy(whole + ln, obj, (size_t)ol); whole[ln + ol] = 0;
+		mark = nout;
+		deliver_data(FED, 9, whole);
+		steps(2);
+		CK(msg_count(1) == before + 1 && msg_idx(1, before + 1, &e) &&
+			(e.flags & IDX_SIG_MASK) >> IDX_SIG_SHIFT == SIG_SLH && (e.flags & IDX_RADIO) && (e.flags & IDX_AIR),
+			"delivered again with SLH-DSA added: not a second message, its label now SLH-DSA; 'by radio' kept (%x)", (unsigned)e.flags);
+		to_fed(mark, buf, sizeof(buf), 9);
+		CK(strstr(buf, "ACK 51\n") != NULL, "and acknowledged");
+		e.flags |= IDX_DELETED;
+		msg_idx_write(1, before + 1, &e);
+		deliver_data(FED, 9, whole);
+		steps(2);
+		CK(msg_idx(1, before + 1, &e) && (e.flags & IDX_DELETED), "a label taken never brings a deleted message back");
+		CK(fed_labels(" unsigned") >> IDX_SIG_SHIFT == SIG_UNSIGNED && fed_labels(" x-new?") >> IDX_SIG_SHIFT == SIG_UNCHECKED &&
+			fed_labels(" x-new,ed25519") >> IDX_SIG_SHIFT == SIG_NEWER && fed_labels(" ml-dsa-65") >> IDX_SIG_SHIFT == SIG_MLDSA &&
+			fed_labels("") >> IDX_SIG_SHIFT == SIG_UNSIGNED, "the other labels: unsigned, not checked, a newer algorithm");
 	}
 
 	printf("bbs fed-link test: %d checks, %d failed\n", checks, fails);
