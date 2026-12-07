@@ -14,6 +14,6 @@
 
 #define Z_DIST_NAME "Machdyne Zeitlos"
 #define Z_DIST_URL  "http://zeitlos.machdyne.com/release/"
-#define Z_DIST_KEYS ""
+#define Z_DIST_KEYS "slh-dsa-sha2-128s:f38e4cf41cc56ebc8c3c7c024fb7cda35a9481a96808b32a1bea3c76c98b37c6 slh-dsa-sha2-128s:a1e8f8b06cb8385627fc566925493212b1fd4ca0664ffa554ace4b932fc05d14"
 
 #endif
