@@ -14,7 +14,25 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef ZMLKEM_TEST_1024
+// The same test for ML-KEM-1024 (Makefile.zmlkem's second build), on
+// mlkem1024_vectors.txt from gen_pq_vectors.py.
+#include "../zmlkem1024.h"
+#define ZMLKEM_EK_BYTES ZMLKEM1024_EK_BYTES
+#define ZMLKEM_DK_BYTES ZMLKEM1024_DK_BYTES
+#define ZMLKEM_CT_BYTES ZMLKEM1024_CT_BYTES
+#define zmlkem_keypair  zmlkem1024_keypair
+#define zmlkem_encaps   zmlkem1024_encaps
+#define zmlkem_decaps   zmlkem1024_decaps
+#define zmlkem_ek_ok    zmlkem1024_ek_ok
+#define zmlkem_dk_ok    zmlkem1024_dk_ok
+#define VECTORS "mlkem1024_vectors.txt"
+#define PSET "ML-KEM-1024"
+#else
 #include "../zmlkem.h"
+#define VECTORS "mlkem_vectors.txt"
+#define PSET "ML-KEM-768"
+#endif
 
 static int unhex(const char *h, uint8_t *b, int cap) {
 	int n = 0;
@@ -25,8 +43,8 @@ static int unhex(const char *h, uint8_t *b, int cap) {
 int main(void) {
 	static char line[20000], src[16], kind[8], a[8000], b[8000], c[8000], d[8000];
 	static uint8_t x1[4000], x2[4000], x3[4000], x4[4000], o1[4000], o2[4000];
-	FILE *f = fopen("mlkem_vectors.txt", "r");
-	if (!f) { printf("no mlkem_vectors.txt\n"); return 1; }
+	FILE *f = fopen(VECTORS, "r");
+	if (!f) { printf("no " VECTORS "\n"); return 1; }
 	if (!fgets(line, sizeof(line), f)) return 1;
 	int n = atoi(line), bad = 0, count[2][5] = { { 0 } };
 	const char *kinds[5] = { "kg", "enc", "dec", "ekc", "dkc" };
@@ -62,7 +80,7 @@ int main(void) {
 		if (k < 5) count[s][k]++;
 		if (!ok) { bad++; if (bad < 5) printf("  FAIL line %d: %s %s\n", i + 2, src, kind); }
 	}
-	printf("NIST FIPS 203 (ML-KEM-768): %d keygen, %d encaps, %d decaps, %d ek checks, %d dk checks\n",
+	printf("NIST FIPS 203 (" PSET "): %d keygen, %d encaps, %d decaps, %d ek checks, %d dk checks\n",
 		count[0][0], count[0][1], count[0][2], count[0][3], count[0][4]);
 	printf("kyber-py: %d keygen, %d encaps, %d decaps (half tampered), %d ek checks, %d dk checks\n",
 		count[1][0], count[1][1], count[1][2], count[1][3], count[1][4]);

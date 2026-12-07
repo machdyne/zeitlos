@@ -46,7 +46,7 @@
 #include "zsha256.h"
 #include "zpaths.h"         /* the card's fixed paths (docs/layout.md) */
 #include "zexec_lz4.h"      /* format 3's LZ4 blocks */
-#include "monocypher-ed25519.h" /* signatures (docs/distribution.md) */
+#include "zslhdsa.h"        /* signatures (docs/distribution.md) */
 
 #define FORMAT          4       // sets; 1 (no CRC), 2 (raw) and 3 (no sets) are still read
 #define MAGIC           "zeitlos-manifest"
@@ -1271,24 +1271,36 @@ static int fetch_small(const char *name, char *buf, int cap, int *len,
 
 // -- signatures (docs/distribution.md) -------------------------------------
 //
-// <name>/manifest.sig: lines of "ed25519 <public key, 64 hex> <signature,
-// 128 hex>", each an Ed25519 signature (RFC 8032) of the manifest's
-// bytes. One by a key this machine trusts, that checks, is enough:
-// several lines are how a distribution changes keys.
+// <name>/manifest.sigs: one line per signature, "<algorithm> <public key,
+// hex> <signature, hex>". The one algorithm this update knows is
 //
-// The manifest is not held in memory, so the check is Monocypher's
-// crypto_ed25519_check() in pieces: SHA-512 over R || A || the manifest
-// as it arrives, reduced, then crypto_eddsa_check_equation().
+//   slh-dsa-sha2-128s    SLH-DSA (FIPS 205), 32-byte key, 7,856-byte
+//                        signature, over SHA-256(the manifest's bytes)
+//                        with the context "zeitlos manifest"
+//
+// and lines in others are passed over, so a later release can add one.
+// One line by a key this machine trusts, that checks, is enough: several
+// are how a distribution changes keys.
+//
+// The manifest is not held in memory: it is hashed as it arrives, and
+// the signatures are checked over the hash. (manifest.sig, beside it, is
+// the Ed25519 signature boards before 0.1.0 check; this update does not
+// read it.)
 
-#define SIG_MAX 8
+#define SIGS_MAX   (40 * 1024)			// two SLH-DSA lines, and room
+#define CAND_MAX   4
+#define SLH_NAME   "slh-dsa-sha2-128s"
+#define SLH_CTX    "zeitlos manifest"
 
 typedef struct {
-	uint8_t pub[32], sig[64];
-	crypto_sha512_ctx c;
+	uint8_t pub[ZSLHDSA_PK_BYTES];
+	const char *sig_hex;				// into sigs_text, ZSLHDSA_SIG_BYTES * 2 digits
 } cand_t;
 
-static cand_t cand[SIG_MAX];
+static char sigs_text[SIGS_MAX];
+static cand_t cand[CAND_MAX];
 static int ncand;
+static z_sha256_ctx sig_sha;
 
 static bool unhex(const char *s, int n, uint8_t *out) {
 	for (int i = 0; i < n; i++) {
@@ -1299,25 +1311,32 @@ static bool unhex(const char *s, int n, uint8_t *out) {
 	return true;
 }
 
+// "slh-dsa-sha2-128s:<64 hex>" keys, separated by spaces or commas. A
+// bare 64-digit key is an Ed25519 one, which this update no longer
+// accepts: -2, so the caller can say so.
 int upd_keys_parse(const char *s, uint8_t *keys, int max) {
 	int n = 0, i = 0, len = (int)strlen(s);
+	const int pl = (int)sizeof(SLH_NAME);			// the name and ':'
 	while (i < len) {
 		while (i < len && (s[i] == ' ' || s[i] == ',' || s[i] == '\t')) i++;
 		int b = i;
 		while (i < len && s[i] != ' ' && s[i] != ',' && s[i] != '\t') i++;
 		if (i == b) continue;
-		if (i - b != 64 || n >= max || !unhex(s + b, 32, keys + 32 * n)) return -1;
+		if (i - b == 64) return -2;
+		if (i - b != pl + 64 || memcmp(s + b, SLH_NAME ":", (size_t)pl) || n >= max ||
+				!unhex(s + b + pl, 32, keys + 32 * n)) return -1;
 		n++;
 	}
 	return n;
 }
 
-// Reads manifest.sig and keeps the lines by keys this machine trusts.
+// Reads manifest.sigs and keeps the lines by keys this machine trusts.
 // UPD_OK when there is at least one; said and UPD_ERR otherwise.
 static int sig_start(const upd_opts_t *o, const char *dir, const char *name) {
-	static char t[2048];
 	char obj[96], err[96], fp[17];
 	int tl;
+	const int nl0 = (int)sizeof(SLH_NAME);			// "slh-dsa-sha2-128s "
+	const int line_len = nl0 + 64 + 1 + 2 * ZSLHDSA_SIG_BYTES;
 	ncand = 0;
 	if (o->nkeys <= 0) {
 		say("update: no key to check %s's signature with: this update was "
@@ -1326,37 +1345,35 @@ static int sig_start(const upd_opts_t *o, const char *dir, const char *name) {
 			"(docs/distribution.md)\n", name);
 		return UPD_ERR;
 	}
-	snprintf(obj, sizeof obj, "%s/%s/manifest.sig", dir, name);
+	snprintf(obj, sizeof obj, "%s/%s/manifest.sigs", dir, name);
 	err[0] = 0;
-	if (fetch_small(obj, t, sizeof t, &tl, err, sizeof err) != UPD_OK) {
+	if (fetch_small(obj, sigs_text, sizeof sigs_text, &tl, err, sizeof err) != UPD_OK) {
 		say("update: %s is not signed (%s: %s), and releases from %s must be: "
 			"refused\n", name, obj, err, o->source);
 		return UPD_ERR;
 	}
 	fp[0] = 0;
-	char *p = t, *end = t + tl;
+	char *p = sigs_text, *end = sigs_text + tl;
 	while (p < end) {
 		char *nl = memchr(p, '\n', end - p);
 		if (!nl) nl = end;
 		cand_t *c = &cand[ncand];
-		if (ncand < SIG_MAX && nl - p == 8 + 64 + 1 + 128 && !memcmp(p, "ed25519 ", 8) &&
-				p[8 + 64] == ' ' && unhex(p + 8, 32, c->pub) &&
-				unhex(p + 8 + 65, 64, c->sig)) {
+		if (ncand < CAND_MAX && nl - p == line_len && !memcmp(p, SLH_NAME " ", (size_t)nl0) &&
+				p[nl0 + 64] == ' ' && unhex(p + nl0, 32, c->pub)) {
 			bool ours = false;
 			for (int k = 0; k < o->nkeys; k++)
 				if (!memcmp(o->keys + 32 * k, c->pub, 32)) ours = true;
 			if (ours) {
-				crypto_sha512_init(&c->c);
-				crypto_sha512_update(&c->c, c->sig, 32);
-				crypto_sha512_update(&c->c, c->pub, 32);
+				c->sig_hex = p + nl0 + 65;
 				ncand++;
 			} else if (!fp[0]) {
-				memcpy(fp, p + 8, 16);
+				memcpy(fp, p + nl0, 16);
 				fp[16] = 0;
 			}
 		}
 		p = nl + 1;
 	}
+	z_sha256_init(&sig_sha);
 	if (ncand) return UPD_OK;
 	say("update: %s is signed%s%s, but not by a key this machine trusts.\n"
 		"        If the distribution changed its key, set system.update.key "
@@ -1368,19 +1385,21 @@ static int sig_start(const upd_opts_t *o, const char *dir, const char *name) {
 }
 
 static void sig_feed(const uint8_t *p, uint32_t n) {
-	for (int i = 0; i < ncand; i++) crypto_sha512_update(&cand[i].c, p, n);
+	z_sha256_update(&sig_sha, p, n);
 }
 
 // UPD_OK if one of the trusted lines checks over what was fed.
 static int sig_finish(const char *name) {
+	static uint8_t sig[ZSLHDSA_SIG_BYTES];
+	uint8_t h[32];
 	char fp[17];
+	z_sha256_final(&sig_sha, h);
 	for (int i = 0; i < ncand; i++) {
-		uint8_t h[64], hr[32];
-		crypto_sha512_final(&cand[i].c, h);
-		crypto_eddsa_reduce(hr, h);
-		if (crypto_eddsa_check_equation(cand[i].sig, cand[i].pub, hr) == 0) {
+		if (!unhex(cand[i].sig_hex, ZSLHDSA_SIG_BYTES, sig)) continue;
+		if (zslhdsa_verify(sig, h, sizeof h, (const uint8_t *)SLH_CTX, sizeof(SLH_CTX) - 1,
+				cand[i].pub)) {
 			to_hex(cand[i].pub, 8, fp);
-			say("update: signed by key %s, which this machine trusts\n", fp);
+			say("update: signed by key %s (SLH-DSA), which this machine trusts\n", fp);
 			return UPD_OK;
 		}
 	}

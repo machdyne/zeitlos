@@ -7,8 +7,20 @@
 #   release/dist.cfg              committed, public: the distribution's
 #                                 name, update URL and public keys
 #   ~/.zeitlos/release.cfg        the release machine's, never in the
-#   ~/.zeitlos/sign.key           repo: where `ship` uploads, and the
-#                                 private signing key
+#   ~/.zeitlos/slh.key            repo: where `ship` uploads, and the
+#   ~/.zeitlos/sign.key           private signing keys
+#
+# The keys (docs/distribution.md, "Signatures"):
+#
+#   slh.key, slh-backup.key   SLH-DSA-SHA2-128s (slhdsa.py), what boards
+#                             check from 0.1.0 on: manifest.sigs. In
+#                             dist.cfg as `key = slh-dsa-sha2-128s:<hex>`.
+#                             The backup's private half belongs offline.
+#   sign.key                  Ed25519, what boards before 0.1.0 check:
+#                             manifest.sig. In dist.cfg as a bare
+#                             `key = <hex>`. Signs only while it is
+#                             there and dist.cfg lists it; after 0.1.0,
+#                             take both away.
 #
 # ($ZEITLOS_HOME replaces ~/.zeitlos.) Nothing in the repository says
 # how to reach the server or holds a secret, since the repository is
@@ -22,7 +34,9 @@
 #
 # release.cfg, `key = value` lines:
 #
-#   sign_key    = ~/.zeitlos/sign.key      the private key (default)
+#   slh_key     = ~/.zeitlos/slh.key       the SLH-DSA private key (default)
+#   sign_key    = ~/.zeitlos/sign.key      the Ed25519 one, for boards
+#                                          before 0.1.0 (default)
 #   ship_store  = zeitlos@host:/srv/zeitlos/release/
 #                                          rsync destination of the store
 #   ship_images = zeitlos@host:/srv/zeitlos/images/
@@ -38,6 +52,9 @@ ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 DIST_CFG = os.path.join(ROOT, "release", "dist.cfg")
 HEADER = os.path.join("sw", "apps", "update", "zdist.h")
 KEY_RE = re.compile(r"^[0-9a-f]{64}$")
+SLH = "slh-dsa-sha2-128s"
+SLH_KEY_RE = re.compile(r"^slh-dsa-sha2-128s:[0-9a-f]{64}$")
+SLH_SK_RE = re.compile(r"^[0-9a-f]{128}$")
 URL_RE = re.compile(r"^http://[A-Za-z0-9.-]+(:[0-9]{1,5})?/([A-Za-z0-9._~/-]*/)?$")
 
 
@@ -63,7 +80,8 @@ class Dist(object):
     def __init__(self):
         self.name = ""
         self.url = ""
-        self.keys = []          # hex public keys
+        self.keys = []          # Ed25519 public keys, hex: boards before 0.1.0
+        self.slh_keys = []      # SLH-DSA public keys, hex: 0.1.0 and later
 
 
 def load(path=DIST_CFG):
@@ -75,8 +93,13 @@ def load(path=DIST_CFG):
             d.url = v
         elif k == "key":
             v = v.lower()
+            if SLH_KEY_RE.match(v):
+                if v[len(SLH) + 1:] not in d.slh_keys:
+                    d.slh_keys.append(v[len(SLH) + 1:])
+                continue
             if not KEY_RE.match(v):
-                raise DistError("%s: key %r is not 64 hex digits" % (path, v))
+                raise DistError("%s: key %r is neither %s:<64 hex digits> nor "
+                                "64 hex digits (Ed25519)" % (path, v, SLH))
             if v not in d.keys:
                 d.keys.append(v)
         else:
@@ -92,7 +115,8 @@ def load(path=DIST_CFG):
 
 
 def header_text(d):
-    keys = " ".join(d.keys)
+    # Only the SLH-DSA keys: updates from 0.1.0 on check nothing else.
+    keys = " ".join("%s:%s" % (SLH, k) for k in d.slh_keys)
     return """#ifndef ZDIST_H
 #define ZDIST_H
 
@@ -102,8 +126,9 @@ def header_text(d):
  *
  * The distribution `update` follows when zeitlos.cfg does not name
  * another (system.update.url, system.update.key): its name, where its
- * releases are, and the Ed25519 public keys whose signatures it
- * accepts, as hex, separated by spaces. docs/distribution.md.
+ * releases are, and the SLH-DSA public keys whose signatures it
+ * accepts, "slh-dsa-sha2-128s:<hex>", separated by spaces.
+ * docs/distribution.md.
  */
 
 #define Z_DIST_NAME "%s"
@@ -127,7 +152,7 @@ def local_cfg():
         return {}
     out = {}
     for k, v in _read_kv(p):
-        if k not in ("sign_key", "ship_store", "ship_images", "ship_ssh"):
+        if k not in ("sign_key", "slh_key", "ship_store", "ship_images", "ship_ssh"):
             raise DistError("%s: unknown setting %r" % (p, k))
         out[k] = v
     return out
@@ -182,12 +207,88 @@ def keygen(path=None, force=False):
 
 
 def add_key(pub_hex, path=DIST_CFG):
+    """Adds `key = <pub_hex>`; pub_hex is a bare Ed25519 key or
+    slh-dsa-sha2-128s:<hex>."""
     d = load(path)
-    if pub_hex in d.keys:
+    if pub_hex in d.keys or pub_hex in ["%s:%s" % (SLH, k) for k in d.slh_keys]:
         return False
     with open(path, "a", encoding="utf-8") as f:
         f.write("key = %s\n" % pub_hex)
     return True
+
+
+# -- SLH-DSA keys: slh.key and slh-backup.key, 64-byte secret keys in hex --
+
+def slh_key_path():
+    p = local_cfg().get("slh_key") or os.path.join(home(), "slh.key")
+    return os.path.expanduser(p)
+
+
+def slh_backup_path():
+    p = slh_key_path()
+    root, ext = os.path.splitext(p)
+    return root + "-backup" + (ext or ".key")
+
+
+def _check_private(path):
+    st = os.stat(path)
+    if st.st_mode & 0o077:
+        raise DistError("%s is readable by others (chmod 600 it)" % path)
+    if os.path.realpath(path).startswith(os.path.realpath(ROOT) + os.sep):
+        raise DistError("%s is inside the repository: keep the private "
+                        "key outside it" % path)
+
+
+def load_slh(path):
+    """An SLH-DSA secret key (64 bytes). DistError if it is not one or
+    others can read it."""
+    _check_private(path)
+    with open(path, encoding="utf-8") as f:
+        text = f.read().strip()
+    if not SLH_SK_RE.match(text):
+        raise DistError("%s: not an SLH-DSA key (128 hex digits)" % path)
+    return bytes.fromhex(text)
+
+
+def load_slh_keys():
+    """The SLH-DSA secret keys on this machine: slh.key, and the backup
+    if it is here too. [] if there is none."""
+    out = []
+    for p in (slh_key_path(), slh_backup_path()):
+        if os.path.isfile(p):
+            out.append(load_slh(p))
+    return out
+
+
+def _write_private(path, text):
+    if os.path.realpath(os.path.dirname(os.path.abspath(path))).startswith(
+            os.path.realpath(ROOT)):
+        raise DistError("%s is inside the repository: keep the private "
+                        "key outside it" % path)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), mode=0o700,
+                exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text + "\n")
+    os.chmod(path, 0o600)
+
+
+def keygen_slh(force=False):
+    """Makes slh.key and slh-backup.key. Returns their public keys as
+    slh-dsa-sha2-128s:<hex>, the primary first."""
+    import slhdsa
+    paths = (slh_key_path(), slh_backup_path())
+    for p in paths:
+        if os.path.exists(p) and not force:
+            raise DistError("%s already exists (--force replaces it, and "
+                            "boards that trust only its key will refuse "
+                            "releases signed with the new one)" % p)
+    pubs = []
+    for p in paths:
+        pk, sk = slhdsa.keygen(os.urandom(48))
+        _write_private(p, sk.hex())
+        pubs.append("%s:%s" % (SLH, pk.hex()))
+    return pubs
 
 
 def main(argv):

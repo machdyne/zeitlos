@@ -1,0 +1,24 @@
+# sw/common/zslhdsa.c on the host against NIST's FIPS 205 vectors and
+# the SPHINCS+ team's own code (slhdsa_vectors.txt, gen_pq_vectors.py);
+# then the RISC-V build checked for divide instructions. The block path
+# against the RTL is Makefile.zslhdsahw (Verilator).
+SL = ../../ext/slhdsa
+SRC = ../zslhdsa.c ../zslhdsa_sw256.c $(SL)/slh_dsa.c $(SL)/slh_sha2.c $(SL)/sha2_512.c
+RVCC ?= riscv-none-elf-gcc
+all:
+	cc -std=c99 -g -Wall -Wextra -O1 -fsanitize=address,undefined -o /tmp/test_zslhdsa test_zslhdsa.c $(SRC)
+	/tmp/test_zslhdsa
+	@# This CPU's divider may take a time that depends on its operands, so
+	@# no divide may touch a secret. The allowed places, all public:
+	@#   gen_len2, get_len: the parameter set's lengths
+	@#   wots_csum: the WOTS+ checksum of the message digest, which the
+	@#     signature reveals anyway
+	@if command -v $(RVCC) >/dev/null; then \
+		mkdir -p /tmp/zslhdsa-rv && for s in $(SRC); do \
+			$(RVCC) -march=rv32im -mabi=ilp32 -Os -c $$s -o /tmp/zslhdsa-rv/$$(basename $$s .c).o || exit 1; done; \
+		$(patsubst %gcc,%objdump,$(RVCC)) -d /tmp/zslhdsa-rv/*.o | \
+			awk '/^[0-9a-f]+ <[^.]/ { fn = $$2 } /[[:space:]](div|divu|rem|remu)[[:space:]]/ { print fn }' > /tmp/zslhdsa-rv/divs.txt; \
+		bad=$$(grep -v -E "^<(gen_len2|get_len|wots_csum)>:$$" /tmp/zslhdsa-rv/divs.txt | sort -u); \
+		if [ -n "$$bad" ]; then echo "FAIL: a divide where a secret may be, in:" $$bad; exit 1; fi; \
+		echo "RISC-V (rv32im, -Os): $$(wc -l < /tmp/zslhdsa-rv/divs.txt) divide or remainder instructions, all on public values"; \
+	else echo "(no $(RVCC): the divide check skipped)"; fi

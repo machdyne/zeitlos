@@ -492,5 +492,9 @@ The contents of this repo are released under the [Lone Dynamics Open License](LI
 - sw/data/font: the BDF fonts (Markus Kuhn's misc-fixed ucs-fonts) and jp12.zfn (converted from the Shinonome fonts) are in the public domain.
 - sw/data/ark uses Creative Commons Attribution-ShareAlike 4.0 International License (CC BY-SA) and the GNU Free Documentation License (GFDL).
 - sw/ext/nextvi uses an ISC license.
+- sw/ext/monocypher is dual-licensed under the 2-clause BSD license and CC0 1.0 (public domain), at your choice; see sw/ext/monocypher/LICENCE.md.
+- sw/ext/mlkem (the pq-crystals ML-KEM reference) is public domain (CC0 1.0) or Apache 2.0, at your choice; its Keccak code is public domain.
+- sw/ext/mldsa (the pq-crystals ML-DSA/Dilithium reference) is public domain (CC0 1.0) or Apache 2.0, at your choice; its Keccak code is public domain.
+- sw/ext/slhdsa (slhdsa-c, SLH-DSA) uses the Apache 2.0, ISC or MIT license, at your choice; see sw/ext/slhdsa/LICENSE.
 - sw/apps/zfpga/ext/prjtrellis-db (the Project Trellis ECP5 database) uses the CC0 1.0 license.
 - sw/apps/zfpga/ext/nextpnr-base (baseline data extracted from nextpnr) uses the ISC license.

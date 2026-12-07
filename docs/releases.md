@@ -112,9 +112,10 @@ release/
   lib/mkflashimg.py     image assembly and region validation
   lib/mkfatimg.py       the card's file list (plan()) and sdcard images, via mtools
   lib/manifest.py       /sys/manifest and update manifests (docs/update.md)
-  lib/store.py          update releases: objects, manifest, manifest.sig
+  lib/store.py          update releases: objects, manifest, manifest.sigs (and .sig)
   lib/dist.py           the distribution: dist.cfg, zdist.h, keygen (docs/distribution.md)
-  lib/ed25519.py        signatures, plain Python (RFC 8032)
+  lib/slhdsa.py         release signatures, plain Python (FIPS 205)
+  lib/ed25519.py        the Ed25519 one for boards before 0.1.0, plain Python (RFC 8032)
   lib/build.py          drives the top-level Makefile
   lib/ship.py           gh release create/upload
   lib/notes.py          NOTES.md, README.txt, MANIFEST.json

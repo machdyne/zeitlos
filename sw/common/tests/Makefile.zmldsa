@@ -1,0 +1,23 @@
+# sw/common/zmldsa.c on the host against NIST's FIPS 204 vectors and
+# dilithium-py's (mldsa_vectors.txt, gen_pq_vectors.py); then the RISC-V
+# build checked for divide instructions.
+ML = ../../ext/mldsa
+DEFS = -DDILITHIUM_MODE=3 -Drandombytes=zmldsa_randombytes
+SRC = ../zmldsa.c $(patsubst %,$(ML)/%.c,sign packing polyvec poly ntt reduce rounding symmetric-shake)
+RVCC ?= riscv-none-elf-gcc
+all:
+	cc -std=c99 -g -Wall -Wextra -O1 $(DEFS) -fsanitize=address,undefined -o /tmp/test_zmldsa test_zmldsa.c $(SRC) \
+		-DZFIPS202_MLDSA ../zfips202.c ../zkeccak.c
+	/tmp/test_zmldsa
+	@# No divide may touch a secret (this CPU's divider is variable-time).
+	@# The one allowed place: poly_uniform, which expands the public
+	@# matrix from the public seed rho (a buffer length).
+	@if command -v $(RVCC) >/dev/null; then \
+		mkdir -p /tmp/zmldsa-rv && for s in $(SRC); do \
+			$(RVCC) -march=rv32im -mabi=ilp32 -Os $(DEFS) -c $$s -o /tmp/zmldsa-rv/$$(basename $$s .c).o || exit 1; done; \
+		$(patsubst %gcc,%objdump,$(RVCC)) -d /tmp/zmldsa-rv/*.o | \
+			awk '/^[0-9a-f]+ <[^.]/ { fn = $$2 } /[[:space:]](div|divu|rem|remu)[[:space:]]/ { print fn }' > /tmp/zmldsa-rv/divs.txt; \
+		bad=$$(grep -v -E "^<pqcrystals_dilithium3_ref_poly_uniform>:$$" /tmp/zmldsa-rv/divs.txt | sort -u); \
+		if [ -n "$$bad" ]; then echo "FAIL: a divide where a secret may be, in:" $$bad; exit 1; fi; \
+		echo "RISC-V (rv32im, -Os): $$(wc -l < /tmp/zmldsa-rv/divs.txt) divide or remainder instructions, all on public values"; \
+	else echo "(no $(RVCC): the divide check skipped)"; fi

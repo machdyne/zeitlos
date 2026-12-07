@@ -11,8 +11,9 @@ CC ?= cc
 COMMON = ../../../common
 CFLAGS = -std=gnu99 -O1 -g -Wall -Wextra -Wno-unused-parameter \
 	-fsanitize=address,undefined -fno-omit-frame-pointer \
-	-I.. -I$(COMMON) -I$(MONO)
-MONO = ../../../ext/monocypher
+	-I.. -I$(COMMON)
+SLH = ../../../ext/slhdsa
+SLHDSA = $(COMMON)/zslhdsa.c $(COMMON)/zslhdsa_sw256.c $(SLH)/slh_dsa.c $(SLH)/slh_sha2.c $(SLH)/sha2_512.c
 FIXTURE = $(CURDIR)/fixture
 
 all: run
@@ -24,7 +25,7 @@ all: run
 test_update: test_update.c ../upd.c ../upd.h $(COMMON)/zsha256.c $(COMMON)/zexec_lz4.c alloc_hook.h
 	$(CC) $(CFLAGS) -c -include alloc_hook.h -o upd_host.o ../upd.c
 	$(CC) $(CFLAGS) -o $@ test_update.c upd_host.o $(COMMON)/zsha256.c \
-		$(COMMON)/zexec_lz4.c $(MONO)/monocypher.c $(MONO)/monocypher-ed25519.c
+		$(COMMON)/zexec_lz4.c $(SLHDSA)
 
 # The mailbox and TFTP source, with the real stream and object code.
 test_net: test_net.c ../upd_net.c ../upd_net.h $(COMMON)/zstream.c $(COMMON)/zobj.c

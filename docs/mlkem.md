@@ -26,6 +26,30 @@ together, secure while either holds ([fed.md](fed.md#quantum-computers)).
 The same code can serve TLS's X25519MLKEM768 in `web` and OpenSSH's
 `mlkem768x25519-sha256` in `net` and netserve later.
 
+## ML-KEM-1024
+
+`sw/common/zmlkem1024.h` / `zmlkem1024.c` provide the highest parameter
+set, for zfed's key exchange. CIRG's advice after the 2026 lattice
+results was the highest level each application supports.
+
+- **The interface** is the same as above, with `zmlkem1024_` in place of
+  `zmlkem_`.
+- **Sizes:**
+  - encapsulation key 1,568 B;
+  - decapsulation key 3,168 B;
+  - ciphertext 1,568 B.
+- **Build:** `zmlkem1024.c` is `zmlkem.c` again, with `ZMLKEM_1024`
+  defined. It and the vendored files are built with `-DKYBER_K=4`. The
+  reference names every function by its parameter set, so a program can
+  link both sizes. The stub `randombytes()` is weak for the same reason.
+- **ML-KEM-768 stays** for SSH (`mlkem768x25519-sha256`) and TLS
+  (`X25519MLKEM768`), where the standards name 768.
+
+`Makefile.zmlkem` runs the ML-KEM-1024 vectors after the ML-KEM-768
+ones: NIST's FIPS 203 cases for 1024 and kyber-py's, from
+`gen_pq_vectors.py` (`mlkem1024_vectors.txt`, 160 cases). The deepest
+frame is `indcpa_enc` at 18 KB (rv32 `-fstack-usage`).
+
 ## Timing leaks
 
 **KyberSlash** (2023-24): code that divided secret values by q leaked

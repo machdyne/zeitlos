@@ -57,6 +57,27 @@ that makes these machines feel fast, and is not proposed.
 6. **Provisional is labelled.** Anything not ready for the promise is
    `Z_PROVISIONAL` in its header and **(provisional)** in its doc entry:
    usable, not promised. The fingerprint leaves it out.
+7. **Cryptography is never frozen.** No public-key scheme has proven
+   hardness -- the elliptic curves were trusted for thirty years -- so
+   algorithms, key and signature formats, suite names and the crypto
+   blocks' register maps (`montmul`, `sha256`, `keccak`) are
+   provisional forever: a 1.x release may add, change or **remove**
+   one, and rule 5 does not apply to them. What is promised is the
+   request -- "a secure connection to this host", "check this file's
+   signature" -- never the method behind it. So:
+   - crypto lives in programs `update` replaces: `netx`, `netserve`,
+     `fed`, `web`, `update` on the card. A copy in flash (`net`'s SSH
+     client, for flash-only boards) is a fallback, labelled
+     *classical*, and `netx` takes over from it when the card has one;
+   - the crypto headers in `sw/common` (`zslhdsa.h`, `zmldsa.h`,
+     `zmlkem*.h`, `z25519.h`, ...) are for those programs, not part of
+     the promise: an app that links them carries its algorithms for
+     life;
+   - every format and protocol names its algorithms, and refuses one it
+     does not know by name, so a change is a new name, not a redesign;
+   - the crypto blocks are found through FEATURES like everything else
+     (rule 4), and every user keeps a software path: a later bitstream
+     may drop or replace a block and lose nothing but speed.
 
 ## Before the freeze: what to fix
 

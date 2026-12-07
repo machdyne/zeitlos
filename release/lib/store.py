@@ -42,6 +42,7 @@
 #
 
 import fcntl
+import hashlib
 import os
 import re
 import shutil
@@ -270,9 +271,10 @@ def publish(store, m, sources, latest=True, verbose=True):
             _write_atomic(cur, m.text.encode("utf-8"))
             # A signature of the old text would now be a bad one: gone,
             # until sign() makes the new one.
-            sig = os.path.join(rdir, SIG_NAME)
-            if os.path.exists(sig):
-                os.unlink(sig)
+            for n in (SIG_NAME, SIGS_NAME):
+                sig = os.path.join(rdir, n)
+                if os.path.exists(sig):
+                    os.unlink(sig)
 
         # The updater itself, by a fixed name, for a card that has none
         # yet (or one too old to read this manifest's format).
@@ -315,15 +317,27 @@ def _without_made(text):
 
 # -- signatures (docs/distribution.md) --
 #
-# <name>/manifest.sig: one line per key that signed the manifest,
+# <name>/manifest.sigs, what boards check from 0.1.0 on: one line per
+# key,
+#
+#   slh-dsa-sha2-128s <public key, 64 hex> <signature, 15712 hex>
+#
+# an SLH-DSA-SHA2-128s signature (FIPS 205, pure, deterministic) of the
+# manifest's SHA-256 with the context "zeitlos manifest" -- the board
+# hashes the manifest as it arrives and never holds it whole.
+#
+# <name>/manifest.sig, what boards before 0.1.0 check: lines of
 #
 #   ed25519 <public key, 64 hex> <signature, 128 hex>
 #
-# an Ed25519 signature (RFC 8032) over the manifest file's bytes exactly.
-# `update` accepts the manifest when any line is by a key it trusts and
-# checks; several lines let a distribution change keys without leaving
-# boards with the old one behind.
+# over the manifest's bytes. Written only while there is an Ed25519 key
+# to sign with: 0.1.0 is the last release that needs it.
+#
+# A board accepts the manifest when any line is by a key it trusts and
+# checks; several lines let a distribution change keys.
 SIG_NAME = "manifest.sig"
+SIGS_NAME = "manifest.sigs"
+SLH_CTX = b"zeitlos manifest"
 
 
 def sig_text(manifest_bytes, seeds):
@@ -336,37 +350,92 @@ def sig_text(manifest_bytes, seeds):
     return "".join(l + "\n" for l in lines)
 
 
-def sign(store, name, seeds):
-    """Signs release `name`'s manifest with each private key in `seeds`
-    (32 bytes each). Returns True if manifest.sig changed."""
-    if not seeds:
+def sigs_text(manifest_bytes, slh_keys):
+    import slhdsa
+    digest = hashlib.sha256(manifest_bytes).digest()
+    lines = []
+    for sk in slh_keys:
+        sig = slhdsa.sign(sk, digest, SLH_CTX)
+        lines.append("%s %s %s" % (slhdsa.NAME, slhdsa.public_key(sk).hex(), sig.hex()))
+    return "".join(l + "\n" for l in lines)
+
+
+def _put(path, text):
+    """Writes text (bytes) to path unless it is there already; None
+    removes path. True if anything changed."""
+    if text is None:
+        if os.path.isfile(path):
+            os.remove(path)
+            return True
+        return False
+    if os.path.isfile(path):
+        with open(path, "rb") as f:
+            if f.read() == text:
+                return False
+    _write_atomic(path, text)
+    return True
+
+
+def sign(store, name, keys):
+    """Signs release `name`'s manifest with each private key in `keys`:
+    64 bytes, an SLH-DSA secret key (manifest.sigs); 32, an Ed25519 seed
+    (manifest.sig). A file with no key for it is removed. Returns True
+    if anything changed."""
+    slh = [k for k in keys if len(k) == 64]
+    ed = [k for k in keys if len(k) == 32]
+    if not slh and not ed:
         raise StoreError("no signing key")
     rdir = os.path.join(store, name)
     with open(os.path.join(rdir, "manifest"), "rb") as f:
         data = f.read()
-    text = sig_text(data, seeds).encode("utf-8")
-    p = os.path.join(rdir, SIG_NAME)
-    if os.path.isfile(p):
-        with open(p, "rb") as f:
-            if f.read() == text:
-                return False
-    _write_atomic(p, text)
-    return True
+    a = _put(os.path.join(rdir, SIGS_NAME), sigs_text(data, slh).encode("utf-8") if slh else None)
+    b = _put(os.path.join(rdir, SIG_NAME), sig_text(data, ed).encode("utf-8") if ed else None)
+    return a or b
+
+
+def _lines(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().split("\n")
+    except OSError:
+        return []
+
+
+def check_sigs(store, name, pubs):
+    """Whether release `name` is signed in manifest.sigs, as a board from
+    0.1.0 on checks it, by one of `pubs` (32-byte SLH-DSA public keys)."""
+    import slhdsa
+    rdir = os.path.join(store, name)
+    try:
+        with open(os.path.join(rdir, "manifest"), "rb") as f:
+            digest = hashlib.sha256(f.read()).digest()
+    except OSError:
+        return False
+    for l in _lines(os.path.join(rdir, SIGS_NAME)):
+        parts = l.split()
+        if len(parts) != 3 or parts[0] != slhdsa.NAME:
+            continue
+        try:
+            pub, sig = bytes.fromhex(parts[1]), bytes.fromhex(parts[2])
+        except ValueError:
+            continue
+        if pub in pubs and slhdsa.verify(pub, digest, sig, SLH_CTX):
+            return True
+    return False
 
 
 def check_sig(store, name, pubs):
-    """Whether release `name` is signed, as the board checks it, by one
-    of `pubs` (32-byte public keys)."""
+    """Whether release `name` is signed in manifest.sig, as a board
+    before 0.1.0 checks it, by one of `pubs` (32-byte Ed25519 public
+    keys)."""
     import ed25519
     rdir = os.path.join(store, name)
     try:
         with open(os.path.join(rdir, "manifest"), "rb") as f:
             data = f.read()
-        with open(os.path.join(rdir, SIG_NAME), encoding="utf-8") as f:
-            lines = f.read().split("\n")
     except OSError:
         return False
-    for l in lines:
+    for l in _lines(os.path.join(rdir, SIG_NAME)):
         parts = l.split()
         if len(parts) != 3 or parts[0] != "ed25519":
             continue

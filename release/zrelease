@@ -180,9 +180,9 @@ def cmd_check(args):
             print("  FAILED")
         else:
             print("  ok -- %s, %s, %d key(s)%s" % (
-                d.name, d.url, len(d.keys),
-                "" if d.keys else ": boards cannot check updates from the "
-                "server until it has one (zrelease keygen --add)"))
+                d.name, d.url, len(d.slh_keys),
+                "" if d.slh_keys else ": boards cannot check updates from the "
+                "server until it has one (zrelease keygen --slh --add)"))
     except dist_mod.DistError as e:
         problems.append(str(e))
         print("  FAILED")
@@ -1188,26 +1188,48 @@ def cmd_tftp(args):
 
 
 def _seeds_checked():
-    """The release machine's private key, refused unless release/dist.cfg
-    trusts it: a release signed with a key boards do not know is one
-    every board refuses."""
+    """The release machine's private keys, as store.sign() takes them:
+    its SLH-DSA keys (what boards from 0.1.0 on check), refused unless
+    release/dist.cfg trusts one of them -- a release signed with a key
+    boards do not know is one every board refuses -- and, while
+    sign.key is there and dist.cfg still lists it, the Ed25519 key that
+    boards before 0.1.0 check (docs/distribution.md, "Signatures")."""
+    import slhdsa
     try:
-        seed = dist_mod.load_seed()
         d = dist_mod.load()
+        slh = dist_mod.load_slh_keys()
     except dist_mod.DistError as e:
         die(str(e))
-    import ed25519
-    pub = ed25519.public_key(seed).hex()
-    if pub not in d.keys:
-        die("the signing key %s... is not in release/dist.cfg, so boards "
-            "would refuse what it signs: `zrelease keygen --add` adds a new "
-            "key, or add `key = %s` yourself" % (pub[:16], pub))
-    return [seed]
+    if not slh:
+        die("no SLH-DSA signing key at %s: `zrelease keygen --slh --add` "
+            "makes one (docs/distribution.md)" % dist_mod.slh_key_path())
+    if not any(slhdsa.public_key(k).hex() in d.slh_keys for k in slh):
+        pub = slhdsa.public_key(slh[0]).hex()
+        die("the SLH-DSA key %s... is not in release/dist.cfg, so boards "
+            "would refuse what it signs: add `key = %s:%s`, or `zrelease "
+            "keygen --slh --add` makes new keys" % (pub[:16], dist_mod.SLH, pub))
+    keys = list(slh)
+    if os.path.isfile(dist_mod.key_path()):
+        import ed25519
+        try:
+            seed = dist_mod.load_seed()
+        except dist_mod.DistError as e:
+            die(str(e))
+        if ed25519.public_key(seed).hex() in d.keys:
+            print("  also signing manifest.sig with the Ed25519 key, for boards "
+                  "before 0.1.0")
+            keys.append(seed)
+        else:
+            print("  %s is not in release/dist.cfg: no manifest.sig (boards "
+                  "before 0.1.0 cannot update from this release)"
+                  % dist_mod.key_path())
+    return keys
 
 
 def cmd_http(args):
     """A signed update store for `update -t http` (docs/distribution.md):
-    the same files as `tftp`, plus manifest.sig. Serve DEST with any web
+    the same files as `tftp`, plus manifest.sigs (and manifest.sig, for
+    boards before 0.1.0, while there is an Ed25519 key). Serve DEST with any web
     server as .../release/."""
     dest = os.path.abspath(args.dest)
     version = mkfatimg.tree_version(ROOT)
@@ -1224,6 +1246,8 @@ def cmd_http(args):
 
 
 def cmd_keygen(args):
+    if args.slh:
+        return _keygen_slh(args)
     # A key that is already there is used, not replaced: `keygen` then
     # `keygen --add` adds the key made the first time.
     if os.path.exists(dist_mod.key_path()) and not args.force:
@@ -1241,6 +1265,8 @@ def cmd_keygen(args):
             die(str(e))
         print("private key: %s (keep it there; never commit it)" % dist_mod.key_path())
     print("public key:  %s" % pub)
+    print("(an Ed25519 key: only boards before 0.1.0 check it -- "
+          "`zrelease keygen --slh` makes the keys releases need now)")
     if args.add:
         if dist_mod.add_key(pub):
             print("added to release/dist.cfg; now `make -C sw/apps/update dist`, "
@@ -1251,6 +1277,45 @@ def cmd_keygen(args):
     else:
         print("add it to release/dist.cfg as `key = %s` (or run with --add)"
               % pub)
+    return 0
+
+
+def _keygen_slh(args):
+    """The SLH-DSA keys: slh.key, which signs, and slh-backup.key, whose
+    public key boards trust too and whose private key belongs offline --
+    the way back if slh.key is lost (docs/distribution.md)."""
+    import slhdsa
+    have = [p for p in (dist_mod.slh_key_path(), dist_mod.slh_backup_path())
+            if os.path.exists(p)]
+    if have and not args.force:
+        pubs = []
+        try:
+            for p in have:
+                pubs.append("%s:%s" % (dist_mod.SLH, slhdsa.public_key(dist_mod.load_slh(p)).hex()))
+        except dist_mod.DistError as e:
+            die(str(e))
+        print("SLH-DSA keys already there (--force makes new ones):")
+        for p, k in zip(have, pubs):
+            print("  %s\n    public: %s" % (p, k))
+    else:
+        try:
+            pubs = dist_mod.keygen_slh(force=args.force)
+        except dist_mod.DistError as e:
+            die(str(e))
+        print("SLH-DSA private keys (never commit them):")
+        print("  %s -- signs releases; keep it there" % dist_mod.slh_key_path())
+        print("  %s -- the backup: move it OFFLINE now (a USB stick, a safe)"
+              % dist_mod.slh_backup_path())
+        for k in pubs:
+            print("  public: %s" % k)
+    if args.add:
+        added = [k for k in pubs if dist_mod.add_key(k)]
+        print("%d added to release/dist.cfg; now `make -C sw/apps/update dist`, "
+              "and commit both" % len(added))
+    else:
+        for k in pubs:
+            print("add to release/dist.cfg: key = %s" % k)
+        print("(or run with --add)")
     return 0
 
 
@@ -1278,11 +1343,15 @@ def ship_server(version, dry=False):
     if not os.path.isfile(os.path.join(st_dir, name, "manifest")):
         die("%s: no update store for %s -- `zrelease build %s` makes it"
             % (st_dir, name, version))
-    seeds = _seeds_checked()
-    store_mod.sign(st_dir, name, seeds)
+    keys = _seeds_checked()
+    store_mod.sign(st_dir, name, keys)
     import ed25519
-    if not store_mod.check_sig(st_dir, name, [ed25519.public_key(x) for x in seeds]):
-        die("%s: the signature does not check" % name)
+    import slhdsa
+    if not store_mod.check_sigs(st_dir, name, [slhdsa.public_key(k) for k in keys if len(k) == 64]):
+        die("%s: the SLH-DSA signature does not check" % name)
+    ed = [ed25519.public_key(k) for k in keys if len(k) == 32]
+    if ed and not store_mod.check_sig(st_dir, name, ed):
+        die("%s: the Ed25519 signature does not check" % name)
     dst = cfg.get("ship_store")
     imgs = cfg.get("ship_images")
     if not dst:
@@ -1596,6 +1665,9 @@ def make_parser():
                    help="add its public key to release/dist.cfg")
     k.add_argument("--force", action="store_true",
                    help="replace an existing key")
+    k.add_argument("--slh", action="store_true",
+                   help="the SLH-DSA keys releases are signed with from 0.1.0 "
+                   "on: slh.key and slh-backup.key")
     k.set_defaults(func=cmd_keygen)
     return p
 

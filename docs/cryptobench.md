@@ -10,7 +10,9 @@ run cryptobench              (posix)
 (run "cryptobench")          (repl)
 ```
 
-It takes a minute or two. Results go to the serial console **and to
+It takes a few minutes. On a board with the SHA-256 block, SLH-DSA's
+real key pair and signature add about a minute of that; without the
+block they are worked out instead, since they would take half an hour. Results go to the serial console **and to
 `/cryptobench.txt`** on the card -- a program's output goes to the
 console by default ([posix.md](posix.md)), so the file is the easy
 place to read them. Run it with nothing else busy: the cycle counter
@@ -40,6 +42,9 @@ reported above the numbers it spoils.
 | montmul, one 2^255-19 multiply with its transfers, and its parts | whether Ed25519 on the block is worth building |
 | **the SHA-256 block**, through `zsha256.c` as every app now links it: 4 KB, and the password hash | [sha256_hw.md](sha256_hw.md) |
 | **montmul's register file**: one MUL and one ADD command | [montmul.md](montmul.md#the-register-file) |
+| **ML-KEM-1024**: keygen, encaps, decaps, with and without the Keccak block | zfed's key exchange ([mlkem.md](mlkem.md#ml-kem-1024)) |
+| **ML-DSA-65**: keygen, sign (mean of 16 messages), verify, with and without the Keccak block | a post's optional signature ([mldsa.md](mldsa.md)) |
+| **SLH-DSA-SHA2-128s**: verify of NIST's signature; one compression; keygen and sign worked out from their exact compression counts; and, through the SHA-256 block, a real keygen and signature | releases, node lists, a post's optional signature ([slhdsa.md](slhdsa.md)) |
 
 The software SHA-256 lines stay software on a board with the block:
 the Makefile builds those copies with `Z_SHA256_NO_HW`, so they remain
@@ -174,3 +179,23 @@ cycles on the block against 132,542 in software** (31x). The first
 figures quoted for "a permutation" were a whole SHAKE block, most of it
 the sponge's byte handling -- the section "Keccak block, taken apart"
 is what showed that.
+
+### The post-quantum set: still to be measured
+
+ML-KEM-1024, ML-DSA-65 and SLH-DSA-SHA2-128s were added in December
+2026. Their known answers are NIST's ACVP vectors (`pq_kat.h`, from
+`tests/gen_pq_kat.py`), each checked against an independent
+implementation when generated: kyber-py, dilithium-py, and the SPHINCS+
+team's own code.
+
+The host build gets every known answer right. Board numbers belong here
+once it has run.
+
+The SLH-DSA section also settles a question: which software SHA-256 is
+faster on this CPU. It compares slhdsa-c's compression (a 16-word
+schedule, unrolled) with `zsha256.c`'s (a 64-word schedule, a loop),
+whose cost is the "SHA-256, 4 KB" line's cycles per block. The faster
+one should become both.
+
+`APP_STACK` is now 128K: ML-DSA-65 signing alone goes ~80 KB deep
+([mldsa.md](mldsa.md#memory)).

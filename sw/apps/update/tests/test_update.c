@@ -1036,6 +1036,10 @@ static void signatures(void) {
 	r = run("wrongname", false, false);
 	CHECK(r == UPD_FAILED && said("is the manifest of s1, not of wrongname"),
 		"a signed manifest under another name: refused (%d)", r);
+	fresh_card();
+	r = run("edonly", false, false);
+	CHECK(r == UPD_FAILED && said("is not signed") && !card_has("/apps/posix"),
+		"signed only with Ed25519, as before 0.1.0: refused (%d)", r);
 	need_sig = false;
 	fresh_card();
 	r = run("shacheck", false, false);
@@ -1070,19 +1074,23 @@ static void signatures(void) {
 	nkeys = 0;
 
 	uint8_t kk[3 * 32];
-	char two[200];
-	snprintf(two, sizeof two, "%s, %s", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-		"ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100");
+	char two[260];
+	snprintf(two, sizeof two, "%s, %s",
+		"slh-dsa-sha2-128s:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+		"slh-dsa-sha2-128s:ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100");
 	CHECK(upd_keys_parse(two, kk, 3) == 2 && kk[1] == 0x11 && kk[32] == 0xff &&
-		upd_keys_parse("abc", kk, 3) == -1 && upd_keys_parse("", kk, 3) == 0,
-		"upd_keys_parse(): hex keys, separated by spaces or commas");
+		upd_keys_parse("abc", kk, 3) == -1 && upd_keys_parse("", kk, 3) == 0 &&
+		upd_keys_parse("ed448:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", kk, 3) == -1,
+		"upd_keys_parse(): slh-dsa-sha2-128s:<hex> keys, separated by spaces or commas");
+	CHECK(upd_keys_parse("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", kk, 3) == -2,
+		"upd_keys_parse(): a bare (Ed25519) key is told apart, to be refused by name");
 }
 
 static void read_keys(void) {
-	char p[700], h1[80], h2[80];
+	char p[700], h1[100], h2[100];
 	snprintf(p, sizeof p, "%s/keys", fx);
 	FILE *f = fopen(p, "r");
-	if (!f || fscanf(f, "k1 %70s\nk2 %70s", h1, h2) != 2 ||
+	if (!f || fscanf(f, "k1 %90s\nk2 %90s", h1, h2) != 2 ||
 			upd_keys_parse(h1, key1, 1) != 1 || upd_keys_parse(h2, key2, 1) != 1) {
 		printf("no keys in %s: run mkfixture.py first\n", p);
 		exit(2);

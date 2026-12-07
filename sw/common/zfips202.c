@@ -35,7 +35,14 @@
 
 #include <stddef.h>
 #include <stdint.h>
+// Built once for ML-KEM (the pq-crystals Kyber names) and once, with
+// ZFIPS202_MLDSA, for ML-DSA: the Dilithium reference has the same
+// SHAKE interface under its own names (sw/ext/mldsa/fips202.h).
+#ifdef ZFIPS202_MLDSA
+#include "../ext/mldsa/fips202.h"
+#else
 #include "../ext/mlkem/fips202.h"
+#endif
 
 #define NROUNDS 24
 #define ROL(a, offset) ((a << offset) ^ (a >> (64-offset)))

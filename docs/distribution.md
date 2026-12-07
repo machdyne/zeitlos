@@ -16,16 +16,20 @@ Three public facts, committed in `release/dist.cfg`:
 ```
 name = Machdyne Zeitlos
 url = http://zeitlos.machdyne.com/release/
-key = <64 hex digits>
+key = slh-dsa-sha2-128s:<64 hex digits>
+key = slh-dsa-sha2-128s:<64 hex digits>
 ```
 
 - **name** is for people: `update` says where it is updating from.
 - **url** is where boards fetch releases: the update store `zrelease`
   writes (objects named by hash, a manifest and its signature per
   release, `LATEST`), served as static files over plain HTTP.
-- **key** is an Ed25519 public key. A board accepts a release whose
-  manifest is signed by one of these keys, and nothing else. There may
-  be several `key` lines (see "Changing the key").
+- **key** is a public key. A board accepts a release whose manifest is
+  signed by one of these keys, and nothing else. From 0.1.0 on they are
+  **SLH-DSA** keys, written `slh-dsa-sha2-128s:<hex>` (see
+  "Signatures"): the primary key, and a backup whose private half is
+  kept offline. A bare `key = <64 hex digits>` is an Ed25519 key, which
+  only boards before 0.1.0 check (see "Signatures" for the change).
 
 `update` is built with them: `sw/apps/update/zdist.h` is made from
 `dist.cfg` (`make -C sw/apps/update dist`) and committed, like
@@ -38,7 +42,9 @@ repository is published: the **private key** that signs releases, and
 `~/.zeitlos/` (or `$ZEITLOS_HOME`):
 
 ```
-~/.zeitlos/sign.key       the private key: 64 hex digits, mode 600
+~/.zeitlos/slh.key        the SLH-DSA private key that signs: 128 hex digits, mode 600
+~/.zeitlos/slh-backup.key its backup -- made here, then moved OFFLINE
+~/.zeitlos/sign.key       the Ed25519 key, for boards before 0.1.0 only
 ~/.zeitlos/release.cfg    where ship uploads (below)
 ```
 
@@ -50,10 +56,9 @@ repository.
 Releases are fetched over plain HTTP, and the trust comes from the
 signature, as Debian's apt has worked for decades:
 
-1. `update` fetches the release's `manifest` and `manifest.sig`, and
-   checks the signature (Monocypher's `crypto_ed25519_check`, RFC 8032)
-   against the keys it trusts **before anything in the manifest is
-   believed**.
+1. `update` fetches the release's `manifest` and `manifest.sigs`, and
+   checks the signature (SLH-DSA, FIPS 205; below) against the keys it
+   trusts **before anything in the manifest is believed**.
 2. The manifest names the release it is (`name v0.0.7`, signed), and
    `update` refuses one that is not the release it asked for: a server
    cannot pass off an older signed release as the one requested.
@@ -72,8 +77,9 @@ server does not let anyone sign.
 
 It also needs no clock, which TLS would (to check a certificate's
 dates), and a new board with no card has none yet; and it costs `update`
-about 14 KB of code where TLS, X.509 and the ciphers would be some 80 KB
-and 33 KB of RAM (measured in `web`).
+far less code than TLS, X.509 and the ciphers would (some 80 KB and
+33 KB of RAM, measured in `web`). And TLS would rest on the same
+elliptic curves the signature no longer does.
 
 What it does not give:
 
@@ -88,12 +94,76 @@ What it does not give:
 TFTP is for development on a LAN: `zrelease tftp` does not sign, and
 `update -t tftp` does not ask for a signature.
 
+## Signatures
+
+Every board's trust in an update rests on one signature, so it is the
+one place Zeitlos uses the most conservative signature there is:
+**SLH-DSA-SHA2-128s** (FIPS 205, [slhdsa.md](slhdsa.md)). It is built
+from SHA-256 and nothing else -- no elliptic curves, which may be broken
+or badly weakened, and no lattices -- and the files are already checked
+by SHA-256 anyway.
+
+`<release>/manifest.sigs`, one line per key:
+
+```
+slh-dsa-sha2-128s <public key, 64 hex> <signature, 15,712 hex>
+```
+
+The signature is pure SLH-DSA, deterministic, over the **SHA-256 of the
+manifest's bytes**, with the context string `zeitlos manifest`. The
+board hashes the manifest as it arrives and never holds it whole; the
+check is ~2,150 SHA-256 compressions (through the SHA-256 block where a
+board has one). `update` reads no other file and knows no other
+algorithm; a line in one it does not know is passed over, so a later
+release can add one.
+
+The release machine signs in plain Python (`release/lib/slhdsa.py`, a
+few seconds a release); the board checks with `sw/common/zslhdsa.c`, a
+different implementation. Both are held to NIST's vectors, and to each
+other: `update`'s tests check what the Python signed.
+
+**The keys.** `zrelease keygen --slh --add` makes two: `slh.key`, which
+signs, and `slh-backup.key`, which boards trust as well and whose
+private half belongs **offline** (a USB stick, a safe) -- the way back if
+`slh.key` is lost, without reflashing a single board. `zrelease` signs
+with every SLH-DSA key it finds, and refuses to sign if `dist.cfg`
+trusts none of them.
+
+### The change, at 0.1.0
+
+Boards up to 0.0.9 check `manifest.sig`, an Ed25519 signature, and read
+it into a 2 KB buffer -- too small for an SLH-DSA line, which is why the
+new signatures are in a file of their own. So 0.1.0 is signed **both
+ways**: `manifest.sigs` for itself and later, and one last
+`manifest.sig` so that 0.0.9 boards can update to it. From 0.1.0 on,
+`update` contains no Ed25519 code at all.
+
+On the release machine:
+
+```
+$ release/zrelease keygen --slh --add   # slh.key, slh-backup.key; both public keys into dist.cfg
+  (move ~/.zeitlos/slh-backup.key offline now)
+$ make -C sw/apps/update dist           # zdist.h: the SLH-DSA keys
+$ git commit release/dist.cfg sw/apps/update/zdist.h
+  ... build and ship 0.1.0: signed with SLH-DSA, and with sign.key while
+      dist.cfg still lists its (bare) key ...
+```
+
+After 0.1.0 is out: delete the bare `key = ...` line from `dist.cfg`
+(the Ed25519 one), and move `sign.key` off the release machine.
+`zrelease` then writes no `manifest.sig`, and 0.0.9 boards update to
+0.1.0 first (`update v0.1.0`), as the release that bridges.
+
+**Until the SLH-DSA keys are in `dist.cfg`, an `update` built from this
+tree trusts no key at all** and refuses every release, saying so. That is
+on purpose: there is no key to fall back to.
+
 ## Making a distribution
 
 On the release machine, once:
 
 ```
-$ release/zrelease keygen --add      # ~/.zeitlos/sign.key, and its public key into release/dist.cfg
+$ release/zrelease keygen --slh --add  # ~/.zeitlos/slh.key and slh-backup.key, their public keys into release/dist.cfg
 $ make -C sw/apps/update dist        # sw/apps/update/zdist.h from it
 $ git commit release/dist.cfg sw/apps/update/zdist.h
 ```
@@ -122,7 +192,8 @@ board would refuse what it signs.
 The server part is rsync, as `~/.zeitlos/release.cfg` says:
 
 ```
-sign_key    = ~/.zeitlos/sign.key              (the default)
+slh_key     = ~/.zeitlos/slh.key               (the default; the backup beside it, slh-backup.key)
+sign_key    = ~/.zeitlos/sign.key              (the default; Ed25519, until 0.1.0)
 ship_store  = zeitlos@host:/srv/zeitlos/release/
 ship_images = zeitlos@host:/srv/zeitlos/images/
 ship_ssh    = ssh -i ~/.ssh/zeitlos_release    (optional)
@@ -186,30 +257,35 @@ A board follows the distribution its `update` was built with, unless
 
 ```
 system.update.url: http://example.org/zeitlos/release/
-system.update.key: <their public key, 64 hex digits>
+system.update.key: slh-dsa-sha2-128s:<their public key, 64 hex digits>
 ```
 
 The URL alone is a **mirror** of the built-in distribution: same keys,
 another server. URL and key are **another distribution**. Since
 `update` needs a card anyway, and `zeitlos.cfg` is a file an update
 keeps once it has been edited, this survives updates and goes with the
-card. `update -t http URL` uses a URL once, with the same keys.
+card. `update -t http URL` uses a URL once, with the same keys. A bare
+64-digit key there is an Ed25519 one, which `update` from 0.1.0 on
+refuses by name.
 
 ## Changing the key
 
 A board knows the keys its `update` was built with (and the one in its
 `zeitlos.cfg`). So a distribution changes keys in two steps:
 
-1. Add the new key to `dist.cfg` and sign with **both**: `manifest.sig`
-   has one line per key, and a board accepts any line by a key it
-   trusts. New flashes carry both keys; old ones keep working.
+1. Add the new key to `dist.cfg` and sign with **both**:
+   `manifest.sigs` has one line per key, and a board accepts any line
+   by a key it trusts. New builds of `update` carry both keys; old ones
+   keep working.
 2. Much later, stop signing with the old one. A board still on the old
    flash then refuses, and says why: reflash it, or put the new key in
    `system.update.key` (`system.update.key2` holds a second one).
 
-Keys need changing rarely: an Ed25519 key that never leaves the release
-machine can last indefinitely. The reason to retire one is that it
-leaked, and then step 1 cannot help -- whoever has it can sign too.
+Keys need changing rarely: a key that never leaves the release machine
+can last as long as its algorithm does. The reasons to retire one are
+that it leaked -- and then step 1 cannot help, since whoever has it can
+sign too, which is what the offline backup key is for -- or that its
+algorithm fell, which is what the change at 0.1.0 was.
 
 ## Known distributions
 
@@ -223,8 +299,10 @@ leaked, and then step 1 cannot help -- whoever has it can sign too.
 |---|---|
 | `release/dist.cfg` | the distribution: name, URL, public keys |
 | `release/lib/dist.py` | reads it, writes `zdist.h`, keygen, the release machine's config |
-| `release/lib/ed25519.py` | signatures, in plain Python (RFC 8032) |
-| `release/lib/store.py` | `sign()`, `check_sig()`: `manifest.sig` |
+| `release/lib/slhdsa.py` | SLH-DSA-SHA2-128s in plain Python (FIPS 205): `manifest.sigs` |
+| `release/lib/ed25519.py` | Ed25519 in plain Python (RFC 8032): `manifest.sig`, for boards before 0.1.0 |
+| `release/lib/store.py` | `sign()`, `check_sigs()`, `check_sig()` |
 | `sw/apps/update/zdist.h` | the distribution as `update` has it (generated) |
-| `sw/apps/update/upd.c` | `check_sig()`: what the board checks |
+| `sw/apps/update/upd.c` | `sig_start()`, `sig_finish()`: what the board checks |
+| `sw/common/zslhdsa.c` | the board's SLH-DSA ([slhdsa.md](slhdsa.md)) |
 | `sw/apps/update/upd_net.c` | the HTTP client |

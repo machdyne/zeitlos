@@ -11,7 +11,8 @@
 #   OUT/ids               "v1 <snapshot id>" and "v2 <snapshot id>"
 #   OUT/v1.manifest1      v1's manifest in format 1 (no CRC)
 #   OUT/store2/           v2 as a format-2 store (raw objects)
-#   OUT/keys              "k1 <hex>" and "k2 <hex>": the fixture's public keys
+#   OUT/keys              "k1 slh-dsa-sha2-128s:<hex>" and "k2 ...": the
+#                         fixture's public keys
 #
 # In the store besides v1, v2 and v2abi (docs/update.md, "Sets";
 # docs/distribution.md), all signed with k1 unless said:
@@ -23,6 +24,8 @@
 #   other        s1's files, signed with k2 only
 #   tamper       signed, then its manifest changed
 #   wrongname    s1's manifest and signature, under another name
+#   edonly       s1's files, signed only with Ed25519 (manifest.sig), as
+#                releases before 0.1.0 were
 #   shacheck     a file whose object has the right size and CRC but not
 #                the SHA-256 the manifest says
 #
@@ -38,11 +41,14 @@ sys.path.insert(0, os.path.join(ROOT, "release", "lib"))
 sys.dont_write_bytecode = True
 
 import ed25519          # noqa: E402
+import slhdsa           # noqa: E402
 import manifest as mf   # noqa: E402
 import store            # noqa: E402
 
-K1 = bytes(range(1, 33))            # the fixture's keys: not secret
-K2 = bytes(range(101, 133))
+# The fixture's keys, SLH-DSA secret keys from fixed seeds: not secret.
+K1 = slhdsa.keygen(bytes(range(1, 49)))[1]
+K2 = slhdsa.keygen(bytes(range(101, 149)))[1]
+KE = bytes(range(1, 33))            # an Ed25519 seed, for edonly
 
 rnd = random.Random(7)
 BIG = bytes(rnd.getrandbits(8) for _ in range(300 * 1024 + 17))
@@ -180,8 +186,9 @@ def main():
     t = open(mp).read().replace("source fixture", "source someone else")
     open(mp, "w").write(t)
     os.makedirs(os.path.join(st, "wrongname"))
-    for f in ("manifest", "manifest.sig"):
+    for f in ("manifest", "manifest.sigs"):
         shutil.copyfile(os.path.join(st, "s1", f), os.path.join(st, "wrongname", f))
+    publish("edonly", S1, src1, st, False, sets=SETS1, keys=(KE,))
     # shacheck: apps/posix's object holds its bytes, but the manifest's
     # SHA-256 is another (the object is named by it): size and CRC match.
     data = S1["apps/posix"][1]
@@ -206,8 +213,8 @@ def main():
     publish("big", BIG_CARD, src, st, False)
 
     with open(os.path.join(out, "keys"), "w") as f:
-        f.write("k1 %s\nk2 %s\n" % (ed25519.public_key(K1).hex(),
-                                      ed25519.public_key(K2).hex()))
+        f.write("k1 slh-dsa-sha2-128s:%s\nk2 slh-dsa-sha2-128s:%s\n"
+                % (slhdsa.public_key(K1).hex(), slhdsa.public_key(K2).hex()))
     with open(os.path.join(out, "ids"), "w") as f:
         f.writelines(ids)
 

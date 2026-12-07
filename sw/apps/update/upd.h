@@ -80,8 +80,9 @@ typedef struct {
 	                        // NULL when it is too old to say (docs/update.md, "ABI")
 	const char *sets;       // -s: sets to add, "games,audio", or "all"; NULL: none
 	// Signatures (docs/distribution.md). need_sig: the manifest must be
-	// signed (Ed25519, manifest.sig) by one of the nkeys 32-byte public
-	// keys at `keys`, and every object is checked by SHA-256 against it.
+	// signed (SLH-DSA-SHA2-128s, manifest.sigs) by one of the nkeys
+	// 32-byte public keys at `keys`, and every object is checked by
+	// SHA-256 against it.
 	// Off for TFTP, which is for development on a LAN.
 	bool need_sig;
 	const uint8_t *keys;
@@ -116,8 +117,10 @@ int upd_abi_check(const char *release_abi, int release_len, const char *kernel_a
 extern int upd_kernel_level;
 void upd_say_levels(const char *release_level);
 
-// Public keys as hex (64 digits each, separated by spaces or commas) into
-// `keys`, 32 bytes each: how many, or -1 if one is not a key.
+// Public keys, "slh-dsa-sha2-128s:<64 hex digits>" each, separated by
+// spaces or commas, into `keys`, 32 bytes each: how many; -1 if one is
+// not a key; -2 if one is a bare 64-digit (Ed25519) key, which updates
+// from 0.1.0 on no longer accept.
 int upd_keys_parse(const char *hex, uint8_t *keys, int max);
 
 #endif

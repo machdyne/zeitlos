@@ -15,12 +15,16 @@ ZFMT_LITE = 1
 ZFMT_NO64 = 1
 
 OBJS = zeitlos.o zobj.o zport.o zwin.o zgfx.o zfont_data.o zstream.o \
-	zdns.o zfsapp.o zcfg.o zsha256.o zexec_lz4.o monocypher.o \
-	monocypher-ed25519.o upd.o upd_net.o update.o
+	zdns.o zfsapp.o zcfg.o zsha256.o zexec_lz4.o $(SLHDSA_OBJS) \
+	upd.o upd_net.o update.o
+# The release signature: SLH-DSA-SHA2-128s (FIPS 205) through
+# sw/common/zslhdsa.c, over slhdsa-c in sw/ext/slhdsa (docs/slhdsa.md).
+# Only verification is linked; --gc-sections drops the rest.
+SLHDSA_OBJS = zslhdsa.o zslhdsa_sw256.o slh_dsa.o slh_sha2.o sha2_512.o
 
 # Signatures (docs/distribution.md): Monocypher's Ed25519 check, as web
 # uses it.
-SRC_DIRS = ../../ext/monocypher
+SRC_DIRS = ../../ext/slhdsa
 
 # Stack and heap. No manifest is held in memory any more: they are read
 # from the card a line at a time (upd.c, "the manifests"), and the heap
@@ -33,7 +37,7 @@ SRC_DIRS = ../../ext/monocypher
 APP_STACK = 64K
 
 # upd.c includes "zsha256.h" plainly, so the host tests can build it.
-APP_CFLAGS = -I../../common -I../../ext/monocypher
+APP_CFLAGS = -I../../common
 
 # The distribution update follows by default: zdist.h, made from
 # release/dist.cfg and committed (docs/distribution.md). The build stops

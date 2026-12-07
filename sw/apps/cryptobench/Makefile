@@ -9,7 +9,8 @@ APP_LISTING = 0
 
 MONO = ../../ext/monocypher
 OBJS = zeitlos.o zobj.o zfsapp.o zsha256.o monocypher.o monocypher-ed25519.o \
-	o2_mono.o o2_ed.o o2_sha.o hwsha.o ecdsa.o z25519.o $(MLKEM_OBJS) cryptobench.o
+	o2_mono.o o2_ed.o o2_sha.o hwsha.o ecdsa.o z25519.o $(MLKEM_OBJS) \
+	$(MLKEM1024_OBJS) $(MLDSA_OBJS) $(SLHDSA_OBJS) cryptobench.o
 
 # ML-KEM-768 (FIPS 203): sw/common/zmlkem.c over the vendored reference
 # in sw/ext/mlkem (docs/mlkem.md)
@@ -25,6 +26,41 @@ zkeccak.o: ../../common/zkeccak.c
 	$(CC) $(CFLAGS) -c $< -o $@
 mlkem_%.o: $(MLKEM)/%.c
 	$(CC) $(CFLAGS) -DKYBER_K=3 -c $< -o $@
+
+# ML-KEM-1024: the same reference again with KYBER_K=4 (its names carry
+# the parameter set, so both link) behind sw/common/zmlkem1024.c
+MLKEM1024_OBJS = zmlkem1024.o $(patsubst %,mlkem1024_%.o,$(MLKEM_SRCS))
+zmlkem1024.o: ../../common/zmlkem1024.c ../../common/zmlkem.c
+	$(CC) $(CFLAGS) -DKYBER_K=4 -c $< -o $@
+mlkem1024_%.o: $(MLKEM)/%.c
+	$(CC) $(CFLAGS) -DKYBER_K=4 -c $< -o $@
+
+# ML-DSA-65 (FIPS 204): sw/common/zmldsa.c over the vendored reference in
+# sw/ext/mldsa (docs/mldsa.md), its SHAKE through zfips202.c built a
+# second time under the Dilithium names
+MLDSA = ../../ext/mldsa
+MLDSA_SRCS = sign packing polyvec poly ntt reduce rounding symmetric-shake
+MLDSA_DEFS = -DDILITHIUM_MODE=3 -Drandombytes=zmldsa_randombytes
+MLDSA_OBJS = zmldsa.o zfips202_mldsa.o $(patsubst %,mldsa_%.o,$(MLDSA_SRCS))
+zmldsa.o: ../../common/zmldsa.c
+	$(CC) $(CFLAGS) $(MLDSA_DEFS) -c $< -o $@
+zfips202_mldsa.o: ../../common/zfips202.c
+	$(CC) $(CFLAGS) -DZFIPS202_MLDSA -c $< -o $@
+mldsa_%.o: $(MLDSA)/%.c
+	$(CC) $(CFLAGS) $(MLDSA_DEFS) -c $< -o $@
+
+# SLH-DSA-SHA2-128s (FIPS 205): sw/common/zslhdsa.c over the vendored
+# slhdsa-c in sw/ext/slhdsa (docs/slhdsa.md)
+SLHDSA = ../../ext/slhdsa
+SLHDSA_OBJS = zslhdsa.o zslhdsa_sw256.o slh_dsa.o slh_sha2.o slh_sha2_512.o
+zslhdsa.o: ../../common/zslhdsa.c
+	$(CC) $(CFLAGS) -c $< -o $@
+zslhdsa_sw256.o: ../../common/zslhdsa_sw256.c
+	$(CC) $(CFLAGS) -c $< -o $@
+slh_%.o: $(SLHDSA)/slh_%.c
+	$(CC) $(CFLAGS) -c $< -o $@
+slh_sha2_512.o: $(SLHDSA)/sha2_512.c
+	$(CC) $(CFLAGS) -c $< -o $@
 
 z25519.o: ../../common/z25519.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -71,19 +107,30 @@ o2_sha.o: o2raw_sha.o o2.syms
 	$(PREFIX)objcopy --redefine-syms=o2.syms $< $@
 
 .PHONY: test
+HOSTCC = cc -std=gnu99 -O1 -Wall -Wextra -I$(CURDIR)/../../common -I$(CURDIR)/$(MONO)
 test:
-	cc -std=gnu99 -O1 -Wall -Wextra -I../../common -I$(MONO) -o /tmp/cryptobench_host \
-		cryptobench.c tests/host.c ../../common/zsha256.c $(MONO)/monocypher.c $(MONO)/monocypher-ed25519.c \
-		../web/ecdsa.c ../../common/z25519.c ../../common/zmlkem.c \
-		$(patsubst %,../../ext/mlkem/%.c,kem indcpa polyvec poly ntt cbd reduce verify symmetric-shake) \
-		../../common/zfips202.c ../../common/zkeccak.c \
-		-DKYBER_K=3 -DZ_APP_NAME='"cryptobench"'
+	rm -rf /tmp/cb_host && mkdir -p /tmp/cb_host
+	cd /tmp/cb_host && $(HOSTCC) -DKYBER_K=3 -DZ_APP_NAME='"cryptobench"' -c \
+		$(CURDIR)/cryptobench.c $(CURDIR)/tests/host.c $(CURDIR)/../../common/zsha256.c \
+		$(CURDIR)/$(MONO)/monocypher.c $(CURDIR)/$(MONO)/monocypher-ed25519.c $(CURDIR)/../web/ecdsa.c \
+		$(CURDIR)/../../common/z25519.c $(CURDIR)/../../common/zmlkem.c \
+		$(patsubst %,$(CURDIR)/$(MLKEM)/%.c,$(MLKEM_SRCS)) $(CURDIR)/../../common/zfips202.c $(CURDIR)/../../common/zkeccak.c \
+		$(CURDIR)/../../common/zslhdsa.c $(CURDIR)/../../common/zslhdsa_sw256.c \
+		$(CURDIR)/$(SLHDSA)/slh_dsa.c $(CURDIR)/$(SLHDSA)/slh_sha2.c $(CURDIR)/$(SLHDSA)/sha2_512.c
+	mkdir -p /tmp/cb_host/k4 /tmp/cb_host/dil
+	cd /tmp/cb_host/k4 && $(HOSTCC) -DKYBER_K=4 -c $(CURDIR)/../../common/zmlkem1024.c $(patsubst %,$(CURDIR)/$(MLKEM)/%.c,$(MLKEM_SRCS)) \
+		&& for f in *.o; do mv $$f k4_$$f; done
+	cd /tmp/cb_host/dil && $(HOSTCC) $(MLDSA_DEFS) -c $(CURDIR)/../../common/zmldsa.c $(patsubst %,$(CURDIR)/$(MLDSA)/%.c,$(MLDSA_SRCS)) \
+		&& $(HOSTCC) -DZFIPS202_MLDSA -c $(CURDIR)/../../common/zfips202.c -o zfips202_mldsa.o
+	cc -o /tmp/cryptobench_host /tmp/cb_host/*.o /tmp/cb_host/k4/*.o /tmp/cb_host/dil/*.o
 	cd /tmp && /tmp/cryptobench_host
 
 CLEAN_EXTRA = o2.syms o2raw_*.o
 
-# 64KB, same reason as fed. The card stores this file as cryptob;
-# the loader reads this header, not that name.
-APP_STACK = 64K
+# 128KB: ML-DSA-65 signing alone puts ~80KB on the stack (the 6x5
+# matrix and its vectors; docs/mldsa.md), and there is no stack guard.
+# The card stores this file as cryptob; the loader reads this header,
+# not that name.
+APP_STACK = 128K
 
 include ../../common/app.mk

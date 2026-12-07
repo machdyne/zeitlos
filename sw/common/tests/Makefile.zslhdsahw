@@ -1,0 +1,18 @@
+# sw/common/zslhdsa.c's block path against rtl/sha256.v, under Verilator:
+# NIST's SLH-DSA vectors with every compression through the RTL.
+VERILATOR ?= verilator
+OUT = /tmp/zslhdsa_hw
+SL = ../../ext/slhdsa
+all:
+	mkdir -p $(OUT)
+	rm -f $(OUT)/obj/test_zslhdsa_hw
+	cc -std=c99 -O2 -DZ_SHA256_HW_TEST -c ../zslhdsa.c -o $(OUT)/zslhdsa.o
+	cc -std=c99 -O2 -c ../zslhdsa_sw256.c -o $(OUT)/sw256.o
+	cc -std=c99 -O2 -c $(SL)/slh_dsa.c -o $(OUT)/slh_dsa.o
+	cc -std=c99 -O2 -c $(SL)/slh_sha2.c -o $(OUT)/slh_sha2.o
+	cc -std=c99 -O2 -c $(SL)/sha2_512.c -o $(OUT)/sha2_512.o
+	$(VERILATOR) --cc ../../../rtl/sha256.v --top-module sha256 --exe $(CURDIR)/test_zslhdsa_hw.cpp \
+		$(OUT)/zslhdsa.o $(OUT)/sw256.o $(OUT)/slh_dsa.o $(OUT)/slh_sha2.o $(OUT)/sha2_512.o \
+		--Mdir $(OUT)/obj --build -j 4 -O3 -Wno-fatal -Wno-lint -Wno-style \
+		-CFLAGS -I$(CURDIR) -CFLAGS -O2 -o test_zslhdsa_hw >/dev/null
+	$(OUT)/obj/test_zslhdsa_hw

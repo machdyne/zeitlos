@@ -49,6 +49,7 @@ EXTRA = [
 # The release tool and the ABI generator: (script, directory to run in).
 PYTHON = [
     ("release/lib/test_store.py", "."),
+    ("release/lib/test_slhdsa.py", "."),
     ("release/lib/test_mkfatimg.py", "."),
     ("release/lib/selftest.py", "."),
     ("release/lib/test_incremental.py", "."),

@@ -404,9 +404,11 @@ update trustworthy. So a signed update over HTTP is paced by hashing on
 a board without the SHA-256 block (about 70 KB/s on a Lakritz), and a
 TFTP one by the link.
 
-About 92 KB on the card (integer-only printf, no FILE layer, no 64-bit
-division; Monocypher's Ed25519 check and the HTTP client since round
-4a), about 200 KB of static buffers, and 64 KB of stack and heap.
+About 100 KB on the card (integer-only printf, no FILE layer, no 64-bit
+division; the HTTP client since round 4a, and from 0.1.0 the SLH-DSA
+check in place of Monocypher's Ed25519 one), about 250 KB of static
+buffers (40 KB of them for `manifest.sigs`), and 64 KB of stack and
+heap.
 
 **No manifest is held in memory.** Until round 4a the heap held the
 release's manifest, the card's, their parsed entries, the plan and the
@@ -488,7 +490,8 @@ from DHCP, which is the point of starting with TFTP.
   LATEST                          v0.0.7
   INDEX                           one line per release
   v0.0.7/manifest                 what a card of v0.0.7 holds, every set
-  v0.0.7/manifest.sig             its signature (HTTP stores; distribution.md)
+  v0.0.7/manifest.sigs            its SLH-DSA signatures (HTTP stores; distribution.md)
+  v0.0.7/manifest.sig             its Ed25519 one, for boards before 0.1.0 (until 0.1.0)
   v0.0.7/manifest.prev            the one it replaced (see "Publishing again")
   v0.0.7/update                   apps/update, by a name to type (see "A card without update")
   o/3f/3f2a9c01e4b7d0a1c2e4.lz    a file's contents as LZ4 blocks, named by its hash
@@ -712,7 +715,9 @@ offered sets and their titles, a card's `installed` line outside the
 snapshot id, a file moved to another set a new snapshot, bad set names
 refused, `-`); signatures (Ed25519 against RFC 8032's test vectors,
 `manifest.sig` written and checked, two keys, a changed manifest no
-longer checking); `release/dist.cfg` and `zdist.h` current, a fork's
+longer checking; SLH-DSA's `manifest.sigs` written, deterministic, over
+the manifest's SHA-256 with its context, beside `manifest.sig` for
+0.1.0, a stale one removed); `release/dist.cfg` and `zdist.h` current, a fork's
 config, bad URLs and keys refused, `keygen` (mode 600, never inside the
 repository, `--add`); `zrelease tftp` from the command line (every set
 offered, not signed) and `zrelease http` refusing a key `dist.cfg` does
@@ -776,11 +781,13 @@ to s2 (base and games updated, net and dev not added, an app moved
 from games to dev kept and updated, a dropped one removed, still up to
 date afterwards); `-n -s dev`, `-s dev`, `-s all`; a set the release
 does not have; `-s` with a release without sets; a card from before
-sets and a blank card, which get every set. **Signatures** (keys and
-signatures from `release/lib/ed25519.py`, checked by the board's
-Monocypher): accepted; not signed, signed by another key (and accepted
-when both are trusted), changed after signing, and another release's
-signed manifest under a new name, all refused with nothing written; a
+sets and a blank card, which get every set. **Signatures** (SLH-DSA
+keys and signatures from `release/lib/slhdsa.py`, checked by the
+board's `zslhdsa.c`): accepted; not signed, signed by another key (and
+accepted when both are trusted), changed after signing, another
+release's signed manifest under a new name, and one signed only with
+Ed25519 as before 0.1.0, all refused with nothing written; a bare
+Ed25519 key told apart from an SLH-DSA one; a
 file with the right size and CRC but not the manifest's SHA-256,
 accepted over TFTP and refused when signed; no key at all; LATEST
 naming an older release refused, `-f` and naming it going back.

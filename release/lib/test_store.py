@@ -397,6 +397,32 @@ def test_sign():
         open(os.path.join(rdir, "manifest"), "a").write("x")
         check(not store.check_sig(st_dir, "v1", [pub, other]),
               "a changed manifest no longer checks")
+
+        # SLH-DSA, manifest.sigs: what boards from 0.1.0 on check
+        import slhdsa
+        sk1 = slhdsa.keygen(bytes(range(48)))[1]
+        sk2 = slhdsa.keygen(bytes(range(1, 49)))[1]
+        p1, p2 = slhdsa.public_key(sk1), slhdsa.public_key(sk2)
+        open(os.path.join(rdir, "manifest"), "w").write(m.text)
+        check(store.sign(st_dir, "v1", [sk1]), "sign() with an SLH-DSA key writes manifest.sigs")
+        check(not os.path.exists(os.path.join(rdir, "manifest.sig")),
+              "and no Ed25519 key: manifest.sig gone (a stale one would not check)")
+        check(not store.sign(st_dir, "v1", [sk1]), "and again changes nothing (deterministic)")
+        check(store.check_sigs(st_dir, "v1", [p1]) and not store.check_sigs(st_dir, "v1", [p2]),
+              "it checks, by its key and not another")
+        text = open(os.path.join(rdir, "manifest.sigs")).read()
+        parts = text.split()
+        check(len(parts) == 3 and parts[0] == "slh-dsa-sha2-128s" and
+              len(bytes.fromhex(parts[2])) == slhdsa.SIG_BYTES and
+              slhdsa.verify(p1, hashlib.sha256(m.text.encode()).digest(),
+                            bytes.fromhex(parts[2]), b"zeitlos manifest"),
+              "the line: over the manifest's SHA-256, context \"zeitlos manifest\"")
+        store.sign(st_dir, "v1", [sk1, sk2, seed])
+        check(store.check_sigs(st_dir, "v1", [p2]) and store.check_sig(st_dir, "v1", [pub]),
+              "SLH-DSA and Ed25519 together: manifest.sigs and manifest.sig (0.1.0)")
+        open(os.path.join(rdir, "manifest"), "a").write("x")
+        check(not store.check_sigs(st_dir, "v1", [p1, p2]),
+              "a changed manifest no longer checks")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -437,6 +463,20 @@ def test_dist():
         open(cfg, "w").write("name = X\nurl = http://e.org/r/\n")
         check(dist.add_key(pub, cfg) and dist.load(cfg).keys == [pub]
               and not dist.add_key(pub, cfg), "--add: the public key into dist.cfg, once")
+        pubs = dist.keygen_slh()
+        check(len(pubs) == 2 and all(p.startswith("slh-dsa-sha2-128s:") for p in pubs) and
+              all(os.stat(p).st_mode & 0o777 == 0o600
+                  for p in (dist.slh_key_path(), dist.slh_backup_path())),
+              "keygen --slh: slh.key and slh-backup.key, mode 600")
+        check(len(dist.load_slh_keys()) == 2, "and both load")
+        raises(lambda: dist.keygen_slh(), dist.DistError, "existing SLH-DSA keys are not replaced")
+        check(dist.add_key(pubs[0], cfg) and dist.add_key(pubs[1], cfg) and
+              dist.load(cfg).slh_keys == [p.split(":")[1] for p in pubs] and
+              dist.load(cfg).keys == [pub] and not dist.add_key(pubs[0], cfg),
+              "--add: typed keys into dist.cfg, apart from the Ed25519 one")
+        check('"slh-dsa-sha2-128s:%s slh-dsa-sha2-128s:%s"' % tuple(p.split(":")[1] for p in pubs)
+              in dist.header_text(dist.load(cfg)) and pub not in dist.header_text(dist.load(cfg)),
+              "zdist.h: only the SLH-DSA keys (boards from 0.1.0 on check nothing else)")
         r = subprocess.run([sys.executable, os.path.join(ROOT, "release", "zrelease"),
                             "http", "--dry-run"], capture_output=True, text=True,
                            env=dict(os.environ))
@@ -480,7 +520,8 @@ def test_cli(root):
         check(names[:1] == ["base"] and "games" in names and "arklite" in names
               and all(mt.set_of[f[0]] in names for f in mt.files),
               "it offers every set (%s), and each file is in one" % " ".join(names))
-        check(not os.path.exists(os.path.join(dest, rel, "manifest.sig")),
+        check(not os.path.exists(os.path.join(dest, rel, "manifest.sig")) and
+              not os.path.exists(os.path.join(dest, rel, "manifest.sigs")),
               "TFTP stores are not signed")
         import dist
         home = os.path.join(tmp, "zhome")
@@ -488,7 +529,13 @@ def test_cli(root):
         old = os.environ.get("ZEITLOS_HOME")
         os.environ["ZEITLOS_HOME"] = home
         try:
+            r = subprocess.run([sys.executable, os.path.join(root, "release", "zrelease"),
+                                "http", "--dest", os.path.join(tmp, "h", "release")],
+                               capture_output=True, text=True, env=env)
+            check(r.returncode != 0 and "no SLH-DSA signing key" in r.stderr,
+                  "zrelease http with no SLH-DSA key: refused, says what to do")
             dist.keygen()
+            dist.keygen_slh()
         finally:
             if old is None:
                 os.environ.pop("ZEITLOS_HOME", None)

@@ -41,6 +41,9 @@
 #include "../web/ecdsa.h"
 #include "../../common/z25519.h"
 #include "../../common/zmlkem.h"
+#include "../../common/zmlkem1024.h"
+#include "../../common/zmldsa.h"
+#include "../../common/zslhdsa.h"
 #include "../../common/zkeccak.h"
 #define KYBER_K 3
 #include "../../ext/mlkem/params.h"
@@ -521,6 +524,186 @@ static void mlkem_bench(void) {
 	keccak_taken_apart();
 }
 
+// -- the post-quantum set (docs/cryptobench.md): ML-KEM-1024, ML-DSA-65, SLH-DSA --
+//
+// Known answers from NIST's ACVP vectors, checked against independent
+// implementations when pq_kat.h was generated (tests/gen_pq_kat.py).
+
+#include "pq_kat.h"
+
+static uint8_t m4_ek[ZMLKEM1024_EK_BYTES], m4_dk[ZMLKEM1024_DK_BYTES], m4_ct[ZMLKEM1024_CT_BYTES];
+static void b_m4_keypair(const impl_t *im, void *arg) {
+	(void)im; (void)arg;
+	uint8_t coins[64];
+	memcpy(coins, m4_d, 32); memcpy(coins + 32, m4_z, 32);
+	zmlkem1024_keypair(m4_ek, m4_dk, coins);
+}
+static void b_m4_encaps(const impl_t *im, void *arg) {
+	(void)im; (void)arg;
+	uint8_t m[32], ss[32];
+	for (int i = 0; i < 32; i++) m[i] = (uint8_t)i;
+	zmlkem1024_encaps(m4_ct, ss, m4_ek, m);
+}
+static void b_m4_decaps(const impl_t *im, void *arg) {
+	(void)im; (void)arg;
+	uint8_t ss[32];
+	zmlkem1024_decaps(ss, m4_ct, m4_dk);
+}
+
+static void mlkem1024_bench(void) {
+	uint8_t h[32], ss[32];
+	out("");
+	out("ML-KEM-1024 (FIPS 203; sw/common/zmlkem1024.c) -- zfed's key exchange");
+	for (int pass = 0; pass < 2; pass++) {
+		uint64_t probe[25] = { 0 };
+		zkeccak_no_hw = pass;
+		zkeccak_f1600(probe);
+		if (pass == 0 && !zkeccak_last_hw) continue;			// no block: software only
+		b_m4_keypair(&impls[0], NULL);
+		z_sha256(h, m4_ek, sizeof(m4_ek));
+		bool ok = !memcmp(h, m4_ek256, 32);
+		z_sha256(h, m4_dk, sizeof(m4_dk));
+		ok = ok && !memcmp(h, m4_dk256, 32);
+		b_m4_encaps(&impls[0], NULL);
+		z_sha256(h, m4_ct, sizeof(m4_ct));
+		ok = ok && !memcmp(h, m4_ct256, 32);
+		ok = ok && zmlkem1024_decaps(ss, m4_ct, m4_dk) && !memcmp(ss, m4_ss, 32);
+		m4_ct[100] ^= 1;
+		ok = ok && zmlkem1024_decaps(ss, m4_ct, m4_dk) && memcmp(ss, m4_ss, 32);	// implicit rejection
+		m4_ct[100] ^= 1;
+		if (!ok) { fail(pass ? "ML-KEM-1024 known answers, software" : "ML-KEM-1024 known answers, Keccak block"); continue; }
+		out("  %s (known answers correct: NIST's key generation, an encapsulation, a tampered ciphertext):",
+			pass ? "software Keccak" : "the Keccak block");
+		line("keygen", "   ", best_cycles(b_m4_keypair, &impls[0], NULL, 2), 0, "");
+		line("encaps", "   ", best_cycles(b_m4_encaps, &impls[0], NULL, 2), 0, "");
+		line("decaps (with FIPS 203's key check)", "   ", best_cycles(b_m4_decaps, &impls[0], NULL, 2), 0, "");
+	}
+	zkeccak_no_hw = 0;
+	out("  a zfed session: each side one encapsulation and one decapsulation (docs/cryptobench.md)");
+}
+
+static uint8_t md_pk[ZMLDSA_PK_BYTES], md_sk[ZMLDSA_SK_BYTES], md_sig[ZMLDSA_SIG_BYTES];
+static void b_md_keypair(const impl_t *im, void *arg) {
+	(void)im; (void)arg;
+	zmldsa_keypair(md_pk, md_sk, md_seed);
+}
+static void b_md_verify(const impl_t *im, void *arg) {
+	(void)im;
+	if (!zmldsa_verify(md_sig, big, 32, NULL, 0, md_pk)) *(int *)arg += 1;
+}
+
+static void mldsa_bench(void) {
+	uint8_t h[32];
+	out("");
+	out("ML-DSA-65 (FIPS 204; sw/common/zmldsa.c, the pq-crystals reference in sw/ext/mldsa) -- a post's optional signature");
+	for (int pass = 0; pass < 2; pass++) {
+		uint64_t probe[25] = { 0 };
+		zkeccak_no_hw = pass;
+		zkeccak_f1600(probe);
+		if (pass == 0 && !zkeccak_last_hw) continue;
+		b_md_keypair(&impls[0], NULL);
+		z_sha256(h, md_pk, sizeof(md_pk));
+		bool ok = !memcmp(h, md_pk256, 32);
+		z_sha256(h, md_sk, sizeof(md_sk));
+		ok = ok && !memcmp(h, md_sk256, 32);
+		ok = ok && zmldsa_sign(md_sig, (const uint8_t *)"cryptobench", 11, NULL, 0, md_sk, NULL);
+		z_sha256(h, md_sig, sizeof(md_sig));
+		ok = ok && !memcmp(h, md_sig256, 32);
+		ok = ok && zmldsa_verify(md_sig, (const uint8_t *)"cryptobench", 11, NULL, 0, md_pk);
+		md_sig[1000] ^= 4;
+		ok = ok && !zmldsa_verify(md_sig, (const uint8_t *)"cryptobench", 11, NULL, 0, md_pk);
+		if (!ok) { fail(pass ? "ML-DSA-65 known answers, software" : "ML-DSA-65 known answers, Keccak block"); continue; }
+		out("  %s (known answers correct: NIST's key generation, a signature, a tampered one refused):",
+			pass ? "software Keccak" : "the Keccak block");
+		line("keygen", "   ", best_cycles(b_md_keypair, &impls[0], NULL, 2), 0, "");
+		// Signing loops until a candidate passes its checks -- ~5 tries on
+		// average for ML-DSA-65, a different number for each message -- so
+		// the mean of 16 different messages, not the fastest run.
+		uint32_t sum = 0, lo = 0xFFFFFFFFu, hi = 0;
+		uint8_t rnd[32] = { 0 };
+		for (int i = 0; i < 16; i++) {
+			big[0] = (uint8_t)i;
+			rnd[0] = (uint8_t)i;
+			uint32_t t0 = z_cycles();
+			zmldsa_sign(md_sig, big, 32, NULL, 0, md_sk, rnd);
+			uint32_t dt = z_cycles() - t0;
+			sum += dt; if (dt < lo) lo = dt; if (dt > hi) hi = dt;
+		}
+		line("sign, mean of 16 messages", "   ", sum / 16, 0, "");
+		line("  the fastest of them", "   ", lo, 0, "");
+		line("  the slowest of them", "   ", hi, 0, "");
+		big[0] = (uint8_t)7;			// as main() filled it
+		zmldsa_sign(md_sig, big, 32, NULL, 0, md_sk, NULL);
+		int bad = 0;
+		line("verify", "   ", best_cycles(b_md_verify, &impls[0], &bad, 2), 0, "");
+		if (bad) fail("an ML-DSA-65 signature that should check did not");
+	}
+	zkeccak_no_hw = 0;
+}
+
+static void slh_line(const char *what, const char *how, uint64_t cycles) {
+	uint64_t ms = cycles * 1000u / Z_SYSCLK_HZ;
+	out("  %-34s %s %12llu cycles %9lu.%03lu s", what, how, (unsigned long long)cycles,
+		(unsigned long)(ms / 1000), (unsigned long)(ms % 1000));
+}
+
+static void slhdsa_bench(void) {
+	static uint8_t sig[ZSLHDSA_SIG_BYTES], pk[ZSLHDSA_PK_BYTES], sk[ZSLHDSA_SK_BYTES];
+	// Exact compressions per operation, counted on the host
+	// (docs/slhdsa.md): they do not depend on the keys, and the message
+	// adds a few.
+	const uint32_t n_keygen = 292352, n_sign = 2218201;
+	out("");
+	out("SLH-DSA-SHA2-128s (FIPS 205; sw/common/zslhdsa.c, slhdsa-c in sw/ext/slhdsa) -- releases, node lists, a post's optional signature");
+	out("  every step is a SHA-256 compression: keygen %lu, sign %lu, verify ~2,150",
+		(unsigned long)n_keygen, (unsigned long)n_sign);
+	for (int pass = 0; pass < 2; pass++) {
+		zslhdsa_no_hw = pass;
+		uint32_t c0 = zslhdsa_compressions, t0 = z_cycles();
+		bool ok = zslhdsa_verify(sl_sig, sl_msg, sizeof(sl_msg), sl_ctx, sizeof(sl_ctx), sl_pk);
+		uint32_t dt = z_cycles() - t0, nv = zslhdsa_compressions - c0;
+		int hw = zslhdsa_used_hw;
+		if (pass == 0 && !hw) { out("  the SHA-256 block is not free or not in this bitstream: software only"); continue; }
+		memcpy(sig, sl_sig, sizeof(sig));
+		sig[5000] ^= 1;
+		ok = ok && !zslhdsa_verify(sig, sl_msg, sizeof(sl_msg), sl_ctx, sizeof(sl_ctx), sl_pk);
+		if (!ok) { fail(pass ? "SLH-DSA known answers, software" : "SLH-DSA known answers, SHA-256 block"); continue; }
+		const char *how = hw ? "hw " : "sw ";
+		out("  %s (NIST's signature checks, a tampered one is refused):", hw ? "through the SHA-256 block" : "software");
+		slh_line("verify, NIST's signature", how, dt);
+		out("  %-34s     %lu compressions", "", (unsigned long)nv);
+		// One compression, through the path the operations take; then the
+		// operations worked out from their counts. A lower bound: the
+		// code around the hashes is left out.
+		uint32_t t1 = z_cycles();
+		zslhdsa_compress_n(2000, !pass);
+		uint32_t per = (z_cycles() - t1) / 2000;
+		out("  %-34s %s %10lu cycles", "one compression", how, (unsigned long)per);
+		slh_line("keygen, worked out (lower bound)", how, (uint64_t)per * n_keygen);
+		slh_line("sign, worked out (lower bound)", how, (uint64_t)per * n_sign);
+		if (hw) {
+			// Through the block, the real thing too: about a minute.
+			uint32_t t2 = z_cycles();
+			zslhdsa_keypair(pk, sk, sl_seed);
+			uint32_t kg = z_cycles() - t2;
+			if (memcmp(pk, sl_kg_pk, sizeof(pk))) { fail("SLH-DSA key generation (NIST's)"); continue; }
+			slh_line("keygen, measured (NIST's key: correct)", how, kg);
+			uint8_t addrnd[16] = { 1 };
+			uint32_t t3 = z_cycles();
+			zslhdsa_sign(sig, (const uint8_t *)"cryptobench", 11, NULL, 0, sk, addrnd);
+			uint32_t sg = z_cycles() - t3;
+			if (!zslhdsa_verify(sig, (const uint8_t *)"cryptobench", 11, NULL, 0, pk)) { fail("an SLH-DSA signature made here"); continue; }
+			slh_line("sign, measured (and it checks)", how, sg);
+		}
+	}
+	zslhdsa_no_hw = 0;
+	// The software line above is slhdsa-c's compression (16-word schedule,
+	// unrolled); zsha256.c's is the "SHA-256, 4 KB" line at the top, per
+	// block. Which is faster here decides which software SHA-256 to keep
+	// (docs/cryptobench.md).
+	out("  (software: compare \"one compression\" with the SHA-256 4 KB line's cycles per block)");
+}
+
 // -- the SHA-256 block, through zsha256.c as apps now get it --
 
 static void sha256_hw_bench(void) {
@@ -881,6 +1064,9 @@ int main(void) {
 	ecdsa_bench();
 	z25519_bench();
 	mlkem_bench();
+	mlkem1024_bench();
+	mldsa_bench();
+	slhdsa_bench();
 
 #ifdef __riscv
 	if (z_soc_has_feature2(Z_FEATURE2_MONTMUL))

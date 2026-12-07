@@ -1,5 +1,7 @@
 # sw/common/zmlkem.c on the host against NIST's FIPS 203 vectors and
-# kyber-py's; then the RISC-V build checked for divide instructions.
+# kyber-py's -- ML-KEM-768, then ML-KEM-1024 (zmlkem1024.c, the same file
+# again; mlkem1024_vectors.txt from gen_pq_vectors.py); then the RISC-V
+# build checked for divide instructions.
 MK = ../../ext/mlkem
 # SHA-3/SHAKE from zfips202.c on zkeccak.c (the Keccak block when there
 # is one) -- not the vendored fips202.c -- as every ML-KEM build links it.
@@ -9,6 +11,9 @@ RVCC ?= riscv-none-elf-gcc
 all:
 	cc -std=c99 -g -Wall -Wextra -O1 -DKYBER_K=3 -fsanitize=address,undefined -o /tmp/test_zmlkem test_zmlkem.c $(SRC)
 	/tmp/test_zmlkem
+	cc -std=c99 -g -Wall -Wextra -O1 -DKYBER_K=4 -DZMLKEM_TEST_1024 -fsanitize=address,undefined -o /tmp/test_zmlkem1024 \
+		test_zmlkem.c $(subst ../zmlkem.c,../zmlkem1024.c,$(SRC))
+	/tmp/test_zmlkem1024
 	@# KyberSlash: no division of a SECRET by q. The compiled code may
 	@# divide only where the operands are public; anywhere else a divide
 	@# fails the build (this CPU's divider may take a time that depends on

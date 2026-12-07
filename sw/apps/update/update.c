@@ -347,16 +347,25 @@ static int run(int argc, char **argv) {
 		if (z_cfg_get("system.update.key", k1, sizeof k1) && k1[0]) {
 			from_cfg = true;
 			int r = upd_keys_parse(k1, keys, 1);
+			if (r == -2) {
+				io_out(NULL, "update: system.update.key in " Z_PATH_SYS_CONFIG " is an "
+					"Ed25519 key, which\n"
+					"        updates no longer accept: releases from 0.1.0 on are "
+					"signed with SLH-DSA\n"
+					"        (slh-dsa-sha2-128s:<64 hex digits>, docs/distribution.md)\n");
+				return UPD_USAGE;
+			}
 			if (r < 0) {
 				io_out(NULL, "update: system.update.key in " Z_PATH_SYS_CONFIG " is not "
-					"a key (64 hex digits)\n");
+					"a key (slh-dsa-sha2-128s:<64 hex digits>)\n");
 				return UPD_USAGE;
 			}
 			nk += r;
 			if (z_cfg_get("system.update.key2", k2, sizeof k2) && k2[0]) {
 				r = upd_keys_parse(k2, keys + 32 * nk, 1);
 				if (r < 0) {
-					io_out(NULL, "update: system.update.key2 is not a key\n");
+					io_out(NULL, "update: system.update.key2 is not a key "
+						"(slh-dsa-sha2-128s:<64 hex digits>)\n");
 					return UPD_USAGE;
 				}
 				nk += r;
