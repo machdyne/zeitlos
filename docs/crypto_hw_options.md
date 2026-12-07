@@ -204,8 +204,8 @@ bearing.
 permutation in software is **169,336 cycles (3.5 ms)** -- 64-bit lanes
 on a 32-bit CPU with no data cache. It is 51-61% of each ML-KEM-768
 operation ([mlkem.md](mlkem.md#measured-on-the-board)), and most of
-ML-DSA verification (the post-quantum signature in zfed's migration
-plan, [fed.md](fed.md#quantum-computers)) and nearly all of SLH-DSA's.
+ML-DSA verification (a post-quantum signature zfed's posts may carry,
+[fed.md](fed.md#quantum-computers)) and nearly all of SLH-DSA's.
 
 **The option**: a block like the SHA-256 one (rtl/sha256.v) -- a
 compact core, one 64-bit lane at a time, the 1600-bit state in block

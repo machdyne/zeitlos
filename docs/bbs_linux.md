@@ -140,4 +140,4 @@ as the `bbs` account -- its socket is readable only by its owner), and
 that line, forums with a topic stay local ([bbs.md](bbs.md),
 "Federation"). Its
 network is managed with `sudo fed key`, `nodes`, `add`, `set` and
-`remove` ([fed.md](fed.md), "Managing a network").
+`remove` ([fed.md](fed.md), "Configuration and commands").

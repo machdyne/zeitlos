@@ -75,10 +75,14 @@ static bool have(const uint8_t id16[FRADIO_ID]) {
 }
 
 // May it go over the radio? Small enough; not the radio's own.
+// What may go on the air: a post its poster marked for radio, within the
+// link's limit, unsigned or signed with Ed25519 alone.
 static bool eligible(uint32_t pos, uint8_t id16[FRADIO_ID]) {
 	int n = fstore_get(pos, g_obj, sizeof(g_obj));
 	fobj_t o;
-	if (n <= 0 || (uint32_t)n > g.max_object || fobj_parse(g_obj, (uint32_t)n, 0, &o, NULL)) return false;
+	fsigs_t sg;
+	if (n <= 0 || (uint32_t)n > g.max_object || fstore_rec_parse(g_obj, (uint32_t)n, 0, &o, &sg) || !o.radio) return false;
+	for (int i = 0; i < sg.n; i++) if (strcmp(sg.s[i].name, "ed25519")) return false;
 	memcpy(id16, o.id, FRADIO_ID);
 	return true;
 }
@@ -179,11 +183,13 @@ static void serve(const uint8_t id[FRADIO_ID], const uint8_t *bitmap, uint32_t b
 // -- putting back together --
 
 static void complete(asm_t *a) {
+	static uint8_t rec[FSTORE_REC_MAX];
 	fobj_t o;
+	fsigs_t sg;
 	uint32_t pos;
 	a->used = false;
 	uint32_t now_s = g.clock ? g.clock(g.ctx) : 0;
-	if (fobj_parse(a->buf, a->total, now_s, &o, NULL) || o.size != a->total || memcmp(o.id, a->id, FRADIO_ID)) {
+	if (fstore_rec_parse(a->buf, a->total, now_s, &o, &sg) || memcmp(o.id, a->id, FRADIO_ID)) {
 		// not the object announced: a fragment damaged on the way. Again.
 		g_st.objects_rejected++;
 		if (a->tries < g.retries) {
@@ -193,12 +199,15 @@ static void complete(asm_t *a) {
 		return;
 	}
 	if ((g.wants && !fsess_wanted(g.wants, o.topic)) || (g.origin_ok && !g.origin_ok(o.origin, o.topic, g.ctx)) ||
-			(g.admit && !g.admit(&o, g.ctx)) || fobj_verify(&o)) {
+			(g.accept && !g.accept(&o, &sg, g.ctx))) {
 		g_st.objects_rejected++;
 		return;
 	}
-	int r = fstore_put_from(a->buf, a->total, now_s, g_src, &pos);
-	if (r == FSTORE_NEW) {
+	memcpy(rec, a->buf, o.size);
+	int bl = fsig_write(&sg, rec + o.size, sizeof(rec) - o.size);
+	if (bl < 0) { g_st.objects_rejected++; return; }
+	int r = fstore_put_from(rec, o.size + (uint32_t)bl, now_s, g_src, &pos);
+	if (r == FSTORE_NEW || r == FSTORE_MORE) {
 		g_st.objects_in++;
 		fstore_sync();
 		if (g.stored) g.stored(&o, g.ctx);
@@ -229,6 +238,8 @@ static void got_frag(const uint8_t *p, uint32_t n) {
 }
 
 // -- the interface --
+
+uint64_t fradio_source(void) { return g_src; }
 
 void fradio_init(const fradio_cfg_t *cfg, uint32_t now_ms) {
 	g = *cfg;

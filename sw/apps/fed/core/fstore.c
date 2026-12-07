@@ -42,6 +42,13 @@
 #include "../../../common/zplat.h"
 #include "../../../common/zsha256.h"
 
+// -- records: an object, then its signature block --
+
+int fstore_rec_parse(const uint8_t *rec, uint32_t n, uint64_t now, fobj_t *o, fsigs_t *s) {
+	if (n > FSTORE_REC_MAX || fobj_parse(rec, n, now, o, NULL)) return -1;
+	return fsig_parse(rec + o->size, n - o->size, s);
+}
+
 #define P_MAX 200
 #define IDX_HDR 16
 #define IDX_ENT 20				// offset, length and flags, expiry, SOURCE (8)
@@ -49,7 +56,7 @@
 #define F_STATE 0x40000000u
 #define F_SUPER 0x80000000u
 #define F_CANCEL 0x20000000u		// cancelled (docs/fed.md, "Moderation"): not sent to anyone again
-#define LEN_MASK 0x0000FFFFu		// objects are at most FOBJ_MAX (17,559) bytes
+#define LEN_MASK 0x0000FFFFu		// records are at most FSTORE_REC_MAX (29,696) bytes
 #define TBL_HDR 16
 #define PROBE 8
 #define IDS_DEFAULT 16384u
@@ -72,7 +79,7 @@ static uint32_t g_next, g_water;
 static uint32_t g_segs[FSTORE_MAX_SEGS];
 static int g_nseg;
 static uint32_t g_cur_created, g_cur_logend;
-static uint8_t g_buf[FOBJ_MAX + 8];
+static uint8_t g_buf[FSTORE_REC_MAX + 8];
 
 // -- bytes and files --
 
@@ -123,13 +130,13 @@ static bool write_whole(const char *p, const void *buf, uint32_t n) {
 
 // -- the header --
 
-static bool g_old_format;			// the store is ZST1: refused, and said so
+static bool g_old_format;			// a zfed 1 store (ZST1, ZST2): refused, and said so
 
 static bool hdr_write(void) {
 	char p[P_MAX];
 	uint8_t h[32];
 	memset(h, 0, sizeof(h));
-	memcpy(h, "ZST2", 4);
+	memcpy(h, "ZST3", 4);
 	put64(h + 4, g_epoch);
 	put32(h + 12, g_water);
 	put32(h + 16, g_next);
@@ -145,8 +152,8 @@ static bool hdr_read(void) {
 	// a rename that did not finish (Zeitlos unlinks, then renames)
 	if (plat_size(p) < 0 && plat_size(q) == 32) plat_rename(q, p);
 	if (!read_at(p, 0, h, sizeof(h))) return false;
-	if (!memcmp(h, "ZST1", 4)) { g_old_format = true; return false; }	// before sources (fstore_source())
-	if (memcmp(h, "ZST2", 4)) return false;
+	if (!memcmp(h, "ZST1", 4) || !memcmp(h, "ZST2", 4)) { g_old_format = true; return false; }	// zfed 1
+	if (memcmp(h, "ZST3", 4)) return false;
 	g_epoch = get64(h + 4);
 	g_water = get32(h + 12);
 	g_next = get32(h + 16);
@@ -212,7 +219,7 @@ static uint32_t obj_read(uint32_t pos, uint32_t *lenf) {
 	char p[P_MAX];
 	if (pos < fstore_first() || !entry_read(pos, &off, &lf, &exp, NULL)) return 0;
 	uint32_t len = lf & LEN_MASK;
-	if (len > FOBJ_MAX) return 0;
+	if (len > FSTORE_REC_MAX) return 0;
 	seg_path(p, g_segs[seg_find(pos)], "log");
 	if (!read_at(p, off + REC_HDR, g_buf, len)) return 0;
 	if (lenf) *lenf = lf;
@@ -378,7 +385,7 @@ static bool tbl_rebuild(tbl_t *t, uint32_t slots) {
 		uint32_t lf, len = obj_read(pos, &lf);
 		fobj_t o;
 		if (!len || fobj_parse(g_buf + 0, len, 0, &o, NULL)) continue;
-		if (t == &T_ids) { if (!ids_set(o.id, pos, true, slots, &used)) return false; }
+		if (t == &T_ids) { if (!ids_set(o.id, pos, true, slots, &used)) return false; }	// a later copy of an id wins
 		else if ((lf & F_STATE) && !(lf & (F_SUPER | F_CANCEL))) {
 			uint8_t k[16];
 			state_key(&o, k);
@@ -400,7 +407,20 @@ static bool maybe_grow(tbl_t *t) {
 
 // -- applying a record to the tables (idempotent) --
 
+static uint32_t id_pos(const uint8_t id[32]);
+static void supersede(uint32_t pos) {
+	uint32_t off, lf, exp;
+	uint64_t src;
+	if (entry_read(pos, &off, &lf, &exp, &src)) entry_write(pos, off, lf | F_SUPER, exp, src);
+}
+
 static bool apply(uint32_t pos, const fobj_t *o, uint32_t lenf) {
+	// the same object twice: the later record (more signatures) is the one
+	uint32_t p0 = id_pos(o->id);
+	if (p0 && p0 != pos) {
+		if (p0 > pos) { supersede(pos); return true; }
+		supersede(p0);
+	}
 	if (!ids_set(o->id, pos, false, T_ids.slots, &T_ids.used)) return false;
 	if ((lenf & F_STATE) && !(lenf & F_SUPER)) {
 		uint8_t k[16], cur[64];
@@ -472,21 +492,47 @@ bool fstore_have(const uint8_t id[32]) {
 	return i >= 0 && get32(s + 16) >= fstore_first() && get32(s + 16) < g_next;
 }
 
-int fstore_put(const uint8_t *obj, uint32_t n, uint32_t now, uint32_t *pos) {
-	return fstore_put_from(obj, n, now, 0, pos);
+int fstore_put(const uint8_t *rec, uint32_t n, uint32_t now, uint32_t *pos) {
+	return fstore_put_from(rec, n, now, 0, pos);
 }
 
-int fstore_put_from(const uint8_t *obj, uint32_t n, uint32_t now, uint64_t src, uint32_t *pos) {
+// The object is here already: its signatures and these, merged, stored
+// again -- if that adds any.
+static int put_more(const fobj_t *o, const fsigs_t *add, const uint8_t *rec, uint32_t flags, uint32_t exp,
+		uint32_t now, uint64_t src, uint32_t *pos) {
+	static uint8_t merged[FSTORE_REC_MAX];
+	uint32_t p0 = id_pos(o->id), lf, len0;
+	fobj_t o0;
+	fsigs_t have;
+	int added = 0, bl;
+	if (!p0 || !(len0 = obj_read(p0, &lf)) || (lf & F_CANCEL)) return FSTORE_HAVE;
+	if (fstore_rec_parse(g_buf, len0, 0, &o0, &have)) return FSTORE_HAVE;
+	for (int i = 0; i < add->n; i++) {
+		int r = fsig_add(&have, add->s[i].name, add->s[i].sig, add->s[i].len);
+		if (r < 0) break;
+		added += r;
+	}
+	if (!added) return FSTORE_HAVE;
+	memcpy(merged, rec, o->size);
+	if ((bl = fsig_write(&have, merged + o->size, FSTORE_REC_MAX - o->size)) < 0) return FSTORE_HAVE;
+	int r = append(merged, o->size + (uint32_t)bl, flags, exp, now, src, pos);
+	if (r < 0) return r;
+	if (!apply(*pos, o, (o->size + (uint32_t)bl) | flags)) return -FSTORE_E_IO;
+	return FSTORE_MORE;
+}
+
+int fstore_put_from(const uint8_t *rec, uint32_t n, uint32_t now, uint64_t src, uint32_t *pos) {
 	fobj_t o;
+	fsigs_t sg;
 	uint32_t exp, flags = 0, retain;
-	if (n > FOBJ_MAX || fobj_parse(obj, n, 0, &o, NULL) || o.size != n) return -FSTORE_E_OBJ;
+	if (fstore_rec_parse(rec, n, 0, &o, &sg)) return -FSTORE_E_OBJ;
 	if (o.kind == FOBJ_STATE) { exp = 0xFFFFFFFFu; flags = F_STATE; }
 	else {
 		retain = g_retain ? g_retain(o.topic) : FSTORE_RETAIN;
 		exp = o.time + retain > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)(o.time + retain);
 		if (exp <= now) return FSTORE_EXPIRED;
 	}
-	if (fstore_have(o.id)) return FSTORE_HAVE;
+	if (fstore_have(o.id)) return put_more(&o, &sg, rec, flags, exp, now, src, pos);
 	if (o.kind == FOBJ_STATE) {
 		uint8_t k[16], cur[64];
 		long f, i;
@@ -498,7 +544,7 @@ int fstore_put_from(const uint8_t *obj, uint32_t n, uint32_t now, uint64_t src, 
 			if (ct > o.time || (ct == o.time && memcmp(cur + 32, o.id, 32) >= 0)) return FSTORE_STALE;
 		}
 	}
-	int r = append(obj, n, flags, exp, now, src, pos);
+	int r = append(rec, n, flags, exp, now, src, pos);
 	if (r < 0) return r;
 	if (!apply(*pos, &o, n | flags)) return -FSTORE_E_IO;
 	return FSTORE_NEW;
@@ -518,6 +564,7 @@ int fstore_state_get(const char *topic, const uint8_t origin[32], const char *ke
 
 // An id's position, if it is held; 0 if not.
 static uint32_t id_pos(const uint8_t id[32]) {
+	if (!T_ids.slots) return 0;
 	uint8_t s[64];
 	long f, i = tbl_find(&T_ids, false, T_ids.slots, id, 16, s, &f);
 	if (i < 0) return 0;
@@ -537,6 +584,13 @@ int fstore_cancel(const uint8_t id[32]) {
 	if (!p || !entry_read(p, &off, &lf, &exp, &src)) return 0;
 	if (lf & F_CANCEL) return 0;
 	return entry_write(p, off, lf | F_CANCEL, exp, src) ? 1 : -FSTORE_E_IO;
+}
+
+uint64_t fstore_source_of(uint32_t pos) {
+	uint32_t off, lf, exp;
+	uint64_t src = 0;
+	if (pos < fstore_first() || pos >= g_next || !entry_read(pos, &off, &lf, &exp, &src)) return 0;
+	return src;
 }
 
 bool fstore_cancelled(const uint8_t id[32]) {
@@ -615,9 +669,10 @@ static bool recover_current(uint32_t now) {
 		if (!read_at(lp, g_cur_logend, len4, REC_HDR)) break;
 		uint32_t len = get32(len4);
 		uint64_t src = get64(len4 + 4);
-		if (len > FOBJ_MAX || g_cur_logend + REC_HDR + len > (uint32_t)lsz) break;
+		fsigs_t sg;
+		if (len > FSTORE_REC_MAX || g_cur_logend + REC_HDR + len > (uint32_t)lsz) break;
 		if (!read_at(lp, g_cur_logend + REC_HDR, g_buf, len)) break;
-		if (fobj_parse(g_buf, len, 0, &o, NULL) || o.size != len) break;
+		if (fstore_rec_parse(g_buf, len, 0, &o, &sg)) break;
 		uint32_t flags = o.kind == FOBJ_STATE ? F_STATE : 0, exp;
 		if (o.kind == FOBJ_STATE) exp = 0xFFFFFFFFu;
 		else {
@@ -709,7 +764,7 @@ int fstore_expire(uint32_t now) {
 			uint64_t src = 0;
 			fobj_t o;
 			if (!len || !(lf & F_STATE) || (lf & (F_SUPER | F_CANCEL))) continue;	// cancelled: not kept
-			static uint8_t copy[FOBJ_MAX];
+			static uint8_t copy[FSTORE_REC_MAX];
 			memcpy(copy, g_buf, len);
 			if (fobj_parse(copy, len, 0, &o, NULL)) continue;
 			entry_read(pos, &off, &lf2, &exp2, &src);		// its source kept: never echoed back

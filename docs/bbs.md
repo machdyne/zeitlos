@@ -55,9 +55,9 @@ and whose posts go out to the network.
 | 2 | **term**: private modes (`CSI ? 25 l` used to print), save/restore cursor, insert/delete/erase character, the cursor-position report and device attributes answered, DEC special graphics, RI/IND/NEL, SU/SD, full reset; box drawing, blocks and shades as cell codes, drawn at the cell size with dithered shades | **done** -- [terminal.md](terminal.md#escape-sequences-the-emulator-implements) |
 | 3 | **BBS core**: portable core and platform layers (Zeitlos, Linux); `bbs0` with one state machine per caller; the output layer and terminal detection; users, signup, login; bulletins; menus; profiles; who's online; the local sysop; config; Linux deployment (systemd, OpenSSH `ForceCommand`) | **done** -- below, and [bbs_linux.md](bbs_linux.md) |
 | 4 | **Messaging**: message base (append-only log and index, one writer), private mail, forums, new-scan, last-read, reader, editor with quoting | **done** -- "Messages", below |
-| 5 | **fed core**: signed objects on topics, node lists, the hybrid (post-quantum) session, the store, catch-up after downtime, outbound-only nodes, the local interface -- [fed.md](fed.md) | **done** on Linux and Zeitlos; first light on hardware |
-| 6 | **Federated BBS**: forums over fed; mail between nodes, sealed; cancels and moderation; retention | **done** ("Federation", below): the BBS keeps its posts, `fed` lets them go; a forum carried later gets its history. (No posting as someone on another node: an address is `handle@node`, and each node vouches only for its own users -- fed.md, "One person, several nodes") |
-| 7 | **Network profiles** -- LoRa's groundwork: a network's maximum object size and its cryptography, in its node list; a link's size limit, per peer; letters sealed classically where a network chooses it (fed.md, "Constrained links") | **done** |
+| 5 | **fed core**: objects on topics with signatures chosen per post, node lists under a publisher key, the post-quantum session, the store, catch-up after downtime, outbound-only nodes, the local interface -- [fed.md](fed.md) | **done** on Linux and Zeitlos (zfed 2); zfed 1 had first light on hardware |
+| 6 | **Federated BBS**: forums over fed; mail between nodes, sealed; cancels and moderation; retention | **done** ("Federation", below): the BBS keeps its posts, `fed` lets them go; a forum carried later gets its history. (No posting as someone on another node: an address is `handle@node`, and each node vouches only for its own users) |
+| 7 | **Network profiles** -- LoRa's groundwork: a network's maximum object size, the signatures it requires and whether it takes radio posts, in its node list; a link's size limit, per peer (fed.md, "Profiles and links") | **done** |
 | 8 | **The live server**: bbs.machdyne.com configured and running -- the BBS and `fed` on Linux, the end-to-end zfed test with a Zeitlos board | **done**: posts and lists between a board and the server |
 | 9 | **More over fed**: network bulletins; **events** -- announcements to the OS itself (a Zeitlos update, say), signed by a publisher the network names; **LoRa** through `mesh`; an optional FTN gateway | |
 | 10 | **Doors**: the door protocol, a `zdoor` helper, dropfile, relay and time limits; blackjack, then a multiplayer poker table; door leagues; correspondence chess, as a demo | |
@@ -366,8 +366,7 @@ ignored, and logged.
 written, and its number there. Unique without anyone handing numbers
 out. `node.id` is 16 random hex digits made when the BBS first starts;
 **keep it with the messages** -- copied to a new machine, the board is
-the same board. These ids are provisional until the `fed` spec (phase
-5), which will tie a node id to the node's key. A reply names what it
+the same board. (This BBS node id is the BBS's own, not `fed`'s.) A reply names what it
 answers both by number (`reply`, meaningful here) and by id
 (`reply_id`, meaningful anywhere).
 
@@ -450,8 +449,7 @@ that it is trying every 5 seconds.
 `handle@node` -- a node in the network's list (checked as the field is
 left: "No node by that name on the network."); `handle@<this node>` is
 simply a letter here. The letter goes to `fed` as `MAIL`, through the
-outbox like a post, and `fed` seals it to that node (fed.md, "Mail
-between nodes"): every node may carry it, only that one can read it.
+outbox like a post, and `fed` seals it to that node (fed.md, "Mail"): every node may carry it, only that one can read it.
 On the way in, a letter on this node's mail topic goes to `fed` to
 OPEN, and is acknowledged only once it is stored -- in its addressee's
 mailbox, from `phil@alpha`, under its object id (the same one twice,
@@ -500,7 +498,7 @@ arriving, the names file at start -- the parser's 1,024 tokens (24 KB)
 and the names (10 KB). (Its first version held ~200 KB, separate copies
 of that one buffer among it: measured with `nm` on `bbs.elf`, and cut.)
 Names are kept for lists of up to ~110 fully described nodes, keyed by
-the first 16 hex digits of a node's key -- a clash could only show a
+the first 16 hex digits of a node's id -- a clash could only show a
 wrong name; who is accepted is `fed`'s business, in full.
 
 **Testing**: `make -C sw/apps/bbs live` (`tests/live_fed.py`, 18

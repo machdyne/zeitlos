@@ -28,13 +28,16 @@ def free_port():
 base = tempfile.mkdtemp(prefix="bbs-fed-")
 FA, FB, BA, BB = [os.path.join(base, d) for d in ("fed-a", "fed-b", "bbs-a", "bbs-b")]
 for d in (FA, FB, BA, BB): os.makedirs(d)
-def key(d): return subprocess.check_output([FED, "--dir", d, "--print-key"]).decode().strip()
+def key(d): return subprocess.check_output([FED, "--dir", d, "key"]).decode().splitlines()[1]
 ka, kb = key(FA), key(FB)
+# alpha holds the network's publisher key
+pub = [l for l in subprocess.check_output([FED, "--dir", FA, "publisher", "keygen"]).decode().splitlines()
+       if l.startswith("slh-dsa-sha2-128s:")][0]
 pa, ta, tb = free_port(), free_port(), free_port()
 open(os.path.join(FA, "fed.cfg"), "w").write(
-    "name: alpha\nlisten: %d\npoll_seconds: 1\npeer: %s\nsubscribe: t/*\nnetwork: t %s\n" % (pa, kb, ka))
+    "name: alpha\nlisten: %d\npoll_seconds: 1\npeer: %s\nsubscribe: t/*\nnetwork: t %s\n" % (pa, kb, pub))
 open(os.path.join(FB, "fed.cfg"), "w").write(
-    "name: beta\npoll_seconds: 1\npeer: %s 127.0.0.1:%d\nsubscribe: t/*\nnetwork: t %s\n" % (ka, pa, ka))
+    "name: beta\npoll_seconds: 1\npeer: %s 127.0.0.1:%d\nsubscribe: t/*\nnetwork: t %s\n" % (ka, pa, pub))
 FORUMS = "general; General; 0; 10; Anything at all; t/forum/general\nlocal; Local; 0; 10; This node only\n"
 for d, f in ((BA, FA), (BB, FB)):
     open(os.path.join(d, "bbs.cfg"), "w").write("name: %s\nfed: %s/fed.sock\n" % (os.path.basename(d), f))
@@ -137,9 +140,8 @@ def fed_pub(fdir, topic, payload):
 try:
     start("fed-a", [FED, "--dir", FA, "--bind", "127.0.0.1"], os.path.join(FA, "fed.sock"))
     start("fed-b", [FED, "--dir", FB, "--bind", "127.0.0.1"], os.path.join(FB, "fed.sock"))
-    lst = os.path.join(FA, "list.json")
-    open(lst, "w").write(json.dumps({"network": "t", "nodes": [{"key": ka, "name": "alpha"}, {"key": kb, "name": "beta"}]}))
-    ck(subprocess.run([FED, "--dir", FA, "--publish-list", lst], capture_output=True).returncode == 0, "alpha publishes the list")
+    ck(subprocess.run([FED, "--dir", FA, "add", "alpha", ka], capture_output=True).returncode == 0 and
+       subprocess.run([FED, "--dir", FA, "add", "beta", kb], capture_output=True).returncode == 0, "alpha publishes the list")
     start("bbs-a", [BBS, "-d", BA, "-t", str(ta)], os.path.join(BA, "bbs.sock"))
     start("bbs-b", [BBS, "-d", BB, "-t", str(tb)], os.path.join(BB, "bbs.sock"))
     time.sleep(2)
@@ -227,7 +229,7 @@ try:
     lb = log_of(BB, "mail")
     ck("from: phil@alpha" in lb and "to: anna\n" in lb and "Only beta can read it." in lb,
        "from phil@alpha, to anna, the whole letter")
-    ck(in_fed_store(FA, b"ZML1") and in_fed_store(FB, b"ZML1"), "(both fed stores hold the sealed letter)")
+    ck(in_fed_store(FA, b"ZML2") and in_fed_store(FB, b"ZML2"), "(both fed stores hold the sealed letter)")
     ck(not in_fed_store(FA, b"Only beta can read it.") and not in_fed_store(FB, b"Only beta can read it."),
        "and in neither node's fed store in the clear: sealed all the way")
     mail(anna, "phil@alpha", "Re: Hello Anna", ["Got it. Hello back."])

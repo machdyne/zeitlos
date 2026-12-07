@@ -4,63 +4,34 @@
  * Zeitlos
  * Copyright (c) 2026 Lone Dynamics Corporation. All rights reserved.
  *
- * Letters between nodes, sealed. docs/fed.md, "Mail between nodes".
+ * Letters between nodes, sealed to the recipient's KEM keys -- every one
+ * in its bundle this build knows, so that breaking all of them is what
+ * reading one takes. docs/fed.md, "Mail".
  *
- * A node's mail keys are derived from its seed; a letter is sealed to a
- * node's two public mail keys with a hybrid KEM -- X25519 and ML-KEM-768
- * -- so that breaking either alone reads nothing:
+ *   "ZML2" | n (1) | n x ( name length (1) | name | ciphertext )
+ *          | nonce (24) | XChaCha20-Poly1305(the letter) | tag (16)
  *
- *   "ZML1" | ephemeral X25519 key (32) | ML-KEM-768 ciphertext (1088)
- *          | nonce (24) | XChaCha20-Poly1305(letter) | tag (16)
+ *   prk = HMAC-SHA256("zfed mail 2", ss_1 | ... | ss_n)
+ *   key = HMAC-SHA256(prk, "zfed mail key" | recipient id | SHA-256(header) | 0x01)
  *
- *   ss   = ML-KEM shared secret || X25519(eph, recipient's X25519 key)
- *   prk  = HMAC-SHA256("zfed mail 1", ss)
- *   key  = HMAC-SHA256(prk, "zfed mail key" | eph | recipient's X25519 key | 0x01)
- *
- * the header (magic, eph, ciphertext) authenticated as the AEAD's
- * associated data. As X-Wing combines them: X25519's ciphertext (eph)
- * and public key bound in; ML-KEM's, being IND-CCA, need not be.
+ * The header -- the magic through the last ciphertext -- is the
+ * associated data. With ML-KEM-1024 alone: 1,625 bytes on top.
  */
 #include <stdint.h>
 #include <stdbool.h>
-#include "../../../common/zmlkem.h"
+#include "fkeys.h"
 
-#define FMAIL_MAGIC      "ZML1"
-#define FMAIL_HEAD       (4 + 32 + ZMLKEM_CT_BYTES)		// authenticated: 1124
-#define FMAIL_OVERHEAD   (FMAIL_HEAD + 24 + 16)				// 1164
-#define FMAIL_RANDOM     (32 + 32 + 24)						// ephemeral key, ML-KEM's m, nonce
+#define FMAIL_MAGIC      "ZML2"
+#define FMAIL_KEMS       2
+#define FMAIL_OVERHEAD   (5 + 1 + 11 + ZMLKEM1024_CT_BYTES + 24 + 16)	// one ML-KEM-1024: 1,625
 
-// Classical, for networks that choose it in their profile (docs/fed.md,
-// "Network profiles"): X25519 alone -- 76 bytes of overhead, not 1,164,
-// and no protection against a quantum computer:
-//
-//   "ZMX1" | ephemeral X25519 key (32) | nonce (24) | XChaCha20-Poly1305(letter) | tag (16)
-//   prk = HMAC-SHA256("zfed mail x 1", X25519(eph, recipient's key))
-//   key = HMAC-SHA256(prk, "zfed mail key" | eph | recipient's key | 0x01)
-#define FMAIL_X_MAGIC    "ZMX1"
-#define FMAIL_X_HEAD     (4 + 32)
-#define FMAIL_X_OVERHEAD (FMAIL_X_HEAD + 24 + 16)				// 76
-#define FMAIL_X_RANDOM   (32 + 24)
+// A letter sealed to `to`'s KEM keys (its bundle) into out[cap]: its
+// length, or -1 (no room; no KEM this build knows; a key that fails
+// FIPS 203's check).
+int fmail_seal(uint8_t *out, uint32_t cap, const uint8_t *letter, uint32_t len, const fbundle_t *to);
 
-typedef struct {
-	uint8_t xsk[32], xpk[32];
-	uint8_t ek[ZMLKEM_EK_BYTES], dk[ZMLKEM_DK_BYTES];
-} fmail_keys_t;
-
-// The node's mail keys, from its 32-byte seed (HKDF with fixed labels).
-void fmail_keys(fmail_keys_t *k, const uint8_t seed[32]);
-
-// A letter sealed to (xpk, ek) into out: its length, or -1 (no room;
-// ek fails FIPS 203's check; xpk of low order). `rnd`: FMAIL_RANDOM
-// fresh random bytes.
-int fmail_seal(uint8_t *out, uint32_t cap, const uint8_t *letter, uint32_t len,
-	const uint8_t xpk[32], const uint8_t ek[ZMLKEM_EK_BYTES], const uint8_t rnd[FMAIL_RANDOM]);
-
-int fmail_seal_classical(uint8_t *out, uint32_t cap, const uint8_t *letter, uint32_t len,
-	const uint8_t xpk[32], const uint8_t rnd[FMAIL_X_RANDOM]);
-
-// A sealed letter -- either kind -- opened with our keys into out: its
+// A sealed letter opened with this node's keys (fkeys.h) into out: its
 // length, or -1: not ours, or tampered with, or not a sealed letter.
-int fmail_open(uint8_t *out, uint32_t cap, const uint8_t *sealed, uint32_t len, const fmail_keys_t *k);
+int fmail_open(uint8_t *out, uint32_t cap, const uint8_t *sealed, uint32_t len);
 
 #endif

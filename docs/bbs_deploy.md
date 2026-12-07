@@ -49,9 +49,9 @@ Everything runs as the `bbs` account. It has no password and the shell
 sudo fed key
 ```
 
-makes the node's key and prints its **public key** -- safe to share.
-The **private key** stays in `/var/lib/fed/node.key`; nothing prints
-it. **Back it up** (step 9).
+makes the node's seed and prints its **key line** -- `zfed2:...`, public,
+safe to share -- and its fingerprint. The seed stays in
+`/var/lib/fed/node.key`; nothing prints it. **Back it up** (step 9).
 
 Then `/var/lib/fed/fed.cfg` (`sudo -u bbs nano /var/lib/fed/fed.cfg`),
 one of two ways:
@@ -59,20 +59,33 @@ one of two ways:
 **Starting a network** -- your node publishes its list:
 
 ```
+sudo fed publisher keygen
+```
+
+makes `/var/lib/fed/publisher.key` and prints its public key,
+`slh-dsa-sha2-128s:...`. That key decides who is in your network: back
+the file up offline, and publish the public key where members will look
+for it -- your website, your repository. Then:
+
+```
 name: mynode
 listen: 9070
-network: mynet <your public key>
+network: mynet slh-dsa-sha2-128s:<the publisher key>
 subscribe: mynet/*
 ```
 
-**Joining one** -- send your public key to its publisher first; they
-tell you the network's name, their public key and their address:
+and, once `fed` runs (step 5), put your own node on the list:
+`sudo fed add mynode <your key line> addr=bbs.example.com:9070`.
+
+**Joining one** -- send your key line to its publisher first; they tell
+you the network's name, their key line and their address; the publisher
+key you take from where they publish it:
 
 ```
 name: mynode
 listen: 9070
-network: mynet <the publisher's public key>
-peer: <the publisher's public key> bbs.publisher.example:9070
+network: mynet slh-dsa-sha2-128s:<the publisher key>
+peer: <the publisher's key line> bbs.publisher.example:9070
 subscribe: mynet/*
 ```
 
@@ -135,9 +148,9 @@ sudo ufw enable
 
 ## 8. Adding a node -- another server, or a Zeitlos board
 
-1. **The new node's public key:** `sudo fed key` on a server, `run fed
-   key` on a board.
-2. **On the publisher:** `sudo fed add newnode <its public key>`.
+1. **The new node's key line:** `sudo fed key` on a server, `run fed
+   key` on a board. Compare fingerprints with its sysop.
+2. **On the publisher:** `sudo fed add newnode <its key line>`.
 3. **On the new node:** its `fed.cfg` as in step 3 ("Joining"), and its
    BBS as in step 4. On a board the files ship ready in `/data/fed` and
    `/data/bbs`: fill in the three commented lines of `/data/fed/fed.cfg`,
@@ -147,9 +160,13 @@ sudo ufw enable
 
 ## 9. Keeping it
 
-- **Back up `/var/lib/fed/node.key`** off the server. If your node
-  publishes its network's list, **that key is the network**.
-  Also `/var/lib/bbs`: the users and messages.
+- **Back up `/var/lib/fed/node.key`** off the server, and
+  **`publisher.key`** if your node publishes its network's list: that
+  key decides who is in the network. If it is ever lost or stolen, make a
+  new one (`sudo fed publisher keygen`, the old file moved away), `sudo
+  fed trust mynet <the new key>`, and announce it where members look:
+  each of them runs the same `fed trust` ([fed.md](fed.md), "The
+  publisher key"). Also `/var/lib/bbs`: the users and messages.
 - **Updating:** `git -C ~/zeitlos pull`, build and install (step 2's
   `make` and `install` lines), `sudo systemctl restart fed bbs`.
 - **Logs:** `journalctl -u fed -u bbs -u sshd-bbs`.

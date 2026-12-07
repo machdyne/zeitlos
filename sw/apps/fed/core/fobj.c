@@ -2,8 +2,7 @@
  * Zeitlos
  * Copyright (c) 2026 Lone Dynamics Corporation. All rights reserved.
  *
- * zfed objects. docs/fed.md, "Objects" and "Encoding, exactly"; the
- * layout in fobj.h.
+ * zfed objects. docs/fed.md, "Objects"; the layout in fobj.h.
  *
  * An object is checked as the bytes it is, never re-encoded: a node
  * stores and forwards exactly what it received. So the parser is strict
@@ -17,10 +16,6 @@
 #include "fobj.h"
 #include "../../../common/zsha256.h"
 #include "../../../common/zjson.h"
-#include "../../../common/z25519.h"
-#include "../../../ext/monocypher/monocypher-ed25519.h"
-
-static const char sig_prefix[12] = { 'z','f','e','d',' ','o','b','j','e','c','t', 0 };
 
 // -- field rules, shared by parse and make --
 
@@ -129,6 +124,11 @@ int fobj_parse(const uint8_t *b, uint32_t n, uint64_t now, fobj_t *o, uint32_t *
 	FIELD("seq");
 	if (!dec_ok(v, vl, &o->seq)) FAIL(FOBJ_E_NUMBER);
 	if (o->seq == 0) FAIL(FOBJ_E_SEQ);
+	if (c.pos + 6 <= n && !memcmp(b + c.pos, "radio:", 6)) {
+		FIELD("radio");
+		if (!is(v, vl, "yes")) FAIL(FOBJ_E_RADIO);
+		o->radio = true;
+	}
 	if (o->kind == FOBJ_STATE) {
 		FIELD("key");
 		if (!name_ok(v, vl, FOBJ_KEY_MAX, true)) FAIL(FOBJ_E_KEY);
@@ -146,16 +146,11 @@ int fobj_parse(const uint8_t *b, uint32_t n, uint64_t now, fobj_t *o, uint32_t *
 	c.pos++;
 	if (c.pos > FOBJ_HEADER_MAX) FAIL(FOBJ_E_HEADER);
 
-	// the payload, then the signature line
+	// the payload: the object's last bytes
 	uint32_t hdr = c.pos;
-	if ((uint64_t)hdr + o->len + FOBJ_SIGLINE > n) { c.where = n; FAIL(FOBJ_E_SHORT); }
+	if ((uint64_t)hdr + o->len > n) { c.where = n; FAIL(FOBJ_E_SHORT); }
 	o->payload = b + hdr;
-	c.pos = hdr + o->len;
-	c.where = c.pos;
-	if (memcmp(b + c.pos, "\nsig: ", 6) || b[c.pos + FOBJ_SIGLINE - 1] != '\n' ||
-			!hex_ok(b + c.pos + 6, 128, o->sig, 64))
-		FAIL(FOBJ_E_SIGLINE);
-	o->size = c.pos + FOBJ_SIGLINE;
+	o->size = hdr + o->len;
 
 	if ((o->format == FOBJ_JSON || o->format == FOBJ_TEXT) && !zjson_utf8((const char *)o->payload, o->len)) {
 		c.where = hdr;
@@ -169,22 +164,14 @@ int fobj_parse(const uint8_t *b, uint32_t n, uint64_t now, fobj_t *o, uint32_t *
 #undef FIELD
 }
 
-int fobj_verify(const fobj_t *o) {
-	uint8_t m[44];
-	memcpy(m, sig_prefix, 12);
-	memcpy(m + 12, o->id, 32);
-	return z_ed25519_check(o->sig, o->origin, m, sizeof(m)) == 0 ? 0 : -FOBJ_E_SIG;
-}
-
 // -- make --
 
-int fobj_make(fobj_t *o, const uint8_t *payload, const uint8_t secret_key[64], uint8_t *out, uint32_t cap) {
+int fobj_make(fobj_t *o, const uint8_t *payload, uint8_t *out, uint32_t cap) {
 	static const char *fmts[] = { "", "json", "text", "bytes" };
 	static const char *kinds[] = { "", "log", "state" };
-	char origin[65], sig[129];
+	char origin[65];
 	int h;
 
-	memcpy(o->origin, secret_key + 32, 32);		// Monocypher: seed, then the public key
 	if (!name_ok((const uint8_t *)o->topic, (uint32_t)strlen(o->topic), FOBJ_TOPIC_MAX, true)) return -FOBJ_E_TOPIC;
 	if (!name_ok((const uint8_t *)o->type, (uint32_t)strlen(o->type), FOBJ_TYPE_MAX, false)) return -FOBJ_E_TYPE;
 	if (o->format < FOBJ_JSON || o->format > FOBJ_BYTES) return -FOBJ_E_FORMAT;
@@ -200,30 +187,17 @@ int fobj_make(fobj_t *o, const uint8_t *payload, const uint8_t secret_key[64], u
 	fobj_hex(o->origin, 32, origin);
 	fobj_u64_dec(tm, o->time);			// by hand: never 64 bits through printf (fobj.h)
 	fobj_u64_dec(sq, o->seq);
-	if (o->kind == FOBJ_STATE)
-		h = snprintf((char *)out, cap, FOBJ_MAGIC "\ntopic: %s\ntype: %s\nformat: %s\nkind: %s\norigin: %s\n"
-			"time: %s\nseq: %s\nkey: %s\nlen: %u\n\n", o->topic, o->type, fmts[o->format], kinds[o->kind],
-			origin, tm, sq, o->key, (unsigned)o->len);
-	else
-		h = snprintf((char *)out, cap, FOBJ_MAGIC "\ntopic: %s\ntype: %s\nformat: %s\nkind: %s\norigin: %s\n"
-			"time: %s\nseq: %s\nlen: %u\n\n", o->topic, o->type, fmts[o->format], kinds[o->kind],
-			origin, tm, sq, (unsigned)o->len);
+	h = snprintf((char *)out, cap, FOBJ_MAGIC "\ntopic: %s\ntype: %s\nformat: %s\nkind: %s\norigin: %s\n"
+		"time: %s\nseq: %s\n%s%s%s%slen: %u\n\n", o->topic, o->type, fmts[o->format], kinds[o->kind],
+		origin, tm, sq, o->radio ? "radio: yes\n" : "",
+		o->kind == FOBJ_STATE ? "key: " : "", o->kind == FOBJ_STATE ? o->key : "",
+		o->kind == FOBJ_STATE ? "\n" : "", (unsigned)o->len);
 	if (h < 0 || h > FOBJ_HEADER_MAX) return -FOBJ_E_HEADER;
-	if ((uint64_t)h + o->len + FOBJ_SIGLINE > cap) return -FOBJ_E_SHORT;
+	if ((uint64_t)h + o->len > cap) return -FOBJ_E_SHORT;
 	memcpy(out + h, payload, o->len);
 	z_sha256(o->id, out, (uint32_t)h + o->len);
-	{
-		uint8_t m[44];
-		memcpy(m, sig_prefix, 12);
-		memcpy(m + 12, o->id, 32);
-		crypto_ed25519_sign(o->sig, secret_key, m, sizeof(m));
-	}
-	fobj_hex(o->sig, 64, sig);
-	memcpy(out + h + o->len, "\nsig: ", 6);
-	memcpy(out + h + o->len + 6, sig, 128);
-	out[h + o->len + FOBJ_SIGLINE - 1] = '\n';
 	o->payload = out + h;
-	o->size = (uint32_t)h + o->len + FOBJ_SIGLINE;
+	o->size = (uint32_t)h + o->len;
 	return (int)o->size;
 }
 
@@ -235,17 +209,15 @@ void fobj_hex(const uint8_t *b, uint32_t n, char *out) {
 	out[2 * n] = 0;
 }
 
-void fobj_short_id(const uint8_t public_key[32], char out[17]) {
-	uint8_t h[32];
-	z_sha256(h, public_key, 32);
-	fobj_hex(h, 8, out);
+void fobj_short_id(const uint8_t id[32], char out[17]) {
+	fobj_hex(id, 8, out);
 }
 
 const char *fobj_strerror(int err) {
 	static const char *names[] = { "ok", "not a zfed object (magic)", "bad header line", "missing, unknown or misordered field",
 		"bad topic", "bad type", "bad format", "bad kind", "bad origin", "bad number", "time too far ahead",
-		"seq is 0", "bad key", "payload too long", "header too long", "truncated", "bad signature line",
-		"payload is not UTF-8", "signature does not check", "stray space" };
+		"seq is 0", "bad key", "payload too long", "header too long", "truncated",
+		"payload is not UTF-8", "stray space", "bad radio field" };
 	if (err < 0) err = -err;
 	return err < (int)(sizeof(names) / sizeof(names[0])) ? names[err] : "?";
 }

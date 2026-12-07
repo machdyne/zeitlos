@@ -3,6 +3,12 @@
  * Copyright (c) 2026 Lone Dynamics Corporation. All rights reserved.
  *
  * A zfed node, portable. docs/fed.md; the interface in fnode.h.
+ *
+ * Who is who: a node is its id, and a network's list binds each id to
+ * the pin of its keys (its bundle). A bundle is a state object the node
+ * publishes itself, on fed/node/<short id>; it is taken only when its
+ * hash is the pin a list gives. A list is taken only when signed by the
+ * publisher key this node's fed.cfg trusts for that network.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +17,8 @@
 #include "fnode.h"
 #include "fstore.h"
 #include "fobj.h"
+#include "fsig.h"
+#include "fkeys.h"
 #include "fnet.h"
 #include "fmail.h"
 #include "fradio.h"
@@ -18,33 +26,41 @@
 #include "../../../common/zjson.h"
 #include "../../../common/zplat.h"
 #include "../../../ext/monocypher/monocypher.h"
-#include "../../../ext/monocypher/monocypher-ed25519.h"
 
 static fcfg_t g_cfg;
 static char g_dir[160];
-static uint8_t g_sk[64], g_pk[32];
-static fmail_keys_t g_mail;			// derived from the seed: fmail.h
-// Shared, since no two of their users run at once: a stored object read
-// back (node info, a list, a cancel's target), and a letter sealed or
-// opened. ~33 KB, not ~99.
-static uint8_t g_mobj[FOBJ_MAX];
+static unsigned g_flags;
+// Shared, since no two of their users run at once: a stored record read
+// back (a list, a cancel's target, an object to sign again), a bundle,
+// and a letter sealed or opened.
+static uint8_t g_rec[FSTORE_REC_MAX];
+static uint8_t g_bun[FKEYS_BUNDLE_MAX + FOBJ_HEADER_MAX];
 static uint8_t g_mletter[FOBJ_PAYLOAD_MAX];
 static uint32_t g_now_ms;
 static uint32_t g_expire_ms;
+static uint64_t g_radio_src;			// fradio_source(): what came over the air
 
 const fcfg_t *fnode_cfg(void) { return &g_cfg; }
-const uint8_t *fnode_public_key(void) { return g_pk; }
+const uint8_t *fnode_id(void) { return fkeys_id(); }
 
 // -- configuration --
 
-static bool hexkey(const char *s, uint8_t out[32]) {
-	for (int i = 0; i < 32; i++) {
-		unsigned v;
-		if (!isxdigit((unsigned char)s[2*i]) || !isxdigit((unsigned char)s[2*i+1]) || sscanf(s + 2*i, "%2x", &v) != 1) return false;
-		out[i] = (uint8_t)v;
+static bool unhex(const char *s, uint8_t *out, uint32_t n) {
+	for (uint32_t i = 0; i < 2 * n; i++) {
+		char c = s[i];
+		int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+		if (d < 0) return false;
+		if (i & 1) out[i / 2] |= (uint8_t)d; else out[i / 2] = (uint8_t)(d << 4);
 	}
-	return s[64] == 0 || s[64] == ' ' || s[64] == '\t';
+	return true;
 }
+
+// 64 lowercase hex digits, then the end or a space.
+static bool hexid(const char *s, uint8_t out[32]) {
+	return strlen(s) >= 64 && unhex(s, out, 32) && (s[64] == 0 || s[64] == ' ' || s[64] == '\t');
+}
+
+static bool hex32(const char *s, uint8_t out[32]) { return strlen(s) == 64 && unhex(s, out, 32); }
 
 // "90d", "12h", "30m", "45s" (a bare number is days)
 static bool duration(const char *s, uint32_t *secs) {
@@ -64,6 +80,7 @@ static char *trim(char *s) {
 	while (n && (s[n-1] == ' ' || s[n-1] == '\t' || s[n-1] == '\r')) s[--n] = 0;
 	return s;
 }
+
 
 bool fnode_config(const char *text, fcfg_t *c, char *err, int errlen) {
 	static char buf[8192];
@@ -89,21 +106,27 @@ bool fnode_config(const char *text, fcfg_t *c, char *err, int errlen) {
 		else if (!strcmp(k, "poll_minutes")) c->poll_s = (uint32_t)atoi(v) * 60;
 		else if (!strcmp(k, "poll_seconds")) c->poll_s = (uint32_t)atoi(v);			// for tests
 		else if (!strcmp(k, "network")) {
-			// network: <name> <publisher key>
-			char *sp = strchr(v, ' ');
+			// network: <name> <algorithm>:<publisher key, hex>
+			char *sp = strchr(v, ' '), *kc;
+			const falg_t *a;
 			if (c->nnetworks >= FNODE_NETWORKS) { snprintf(err, (size_t)errlen, "line %d: too many networks", lineno); return false; }
-			if (!sp) { snprintf(err, (size_t)errlen, "line %d: network: <name> <publisher key>", lineno); return false; }
+			if (!sp) { snprintf(err, (size_t)errlen, "line %d: network: <name> <algorithm>:<publisher key>", lineno); return false; }
 			*sp = 0;
 			char *pk = trim(sp + 1);
 			if (!fnet_name_ok(v)) { snprintf(err, (size_t)errlen, "line %d: a network name is 1-32 bytes of a-z 0-9 -", lineno); return false; }
-			if (!hexkey(pk, c->networks[c->nnetworks].publisher)) { snprintf(err, (size_t)errlen, "line %d: not a 64-hex-digit key", lineno); return false; }
-			// one network, one name: topics are named by it, so two with one
-			// name would compete for the same topics -- and whichever list came
-			// first would decide who is a member. Following two networks that
-			// share a name is not possible; the sysop chooses one.
+			if (!(kc = strchr(pk, ':'))) { snprintf(err, (size_t)errlen, "line %d: network: <name> <algorithm>:<publisher key>", lineno); return false; }
+			*kc = 0;
+			// lists are signed with SLH-DSA alone: hash-based, the most conservative there is
+			if (!(a = falg_find(pk)) || strcmp(pk, "slh-dsa-sha2-128s")) {
+				snprintf(err, (size_t)errlen, "line %d: '%s': not a publisher key algorithm this fed knows (slh-dsa-sha2-128s)", lineno, pk);
+				return false;
+			}
+			if (!hex32(kc + 1, c->networks[c->nnetworks].publisher)) { snprintf(err, (size_t)errlen, "line %d: the key is 64 hex digits", lineno); return false; }
+			// one network, one name: topics are named by it
 			for (int j = 0; j < c->nnetworks; j++)
 				if (!strcmp(c->networks[j].name, v)) { snprintf(err, (size_t)errlen, "line %d: network %s is here already", lineno, v); return false; }
 			snprintf(c->networks[c->nnetworks].name, sizeof(c->networks[0].name), "%s", v);
+			snprintf(c->networks[c->nnetworks].alg, sizeof(c->networks[0].alg), "%s", pk);
 			c->nnetworks++;
 		}
 		else if (!strcmp(k, "radio")) {
@@ -122,35 +145,37 @@ bool fnode_config(const char *text, fcfg_t *c, char *err, int errlen) {
 				else { snprintf(err, (size_t)errlen, "line %d: radio: port=256-65535 channel=0-7 max=512-%d pace=ms", lineno, FRADIO_MAX); return false; }
 			}
 		}
-		else if (!strcmp(k, "peer") || !strcmp(k, "member") || !strcmp(k, "block")) {
-			uint8_t key[32];
-			if (!hexkey(v, key)) { snprintf(err, (size_t)errlen, "line %d: not a 64-hex-digit key", lineno); return false; }
+		else if (!strcmp(k, "member") || !strcmp(k, "block")) {
+			uint8_t id[32];
+			if (!hexid(v, id)) { snprintf(err, (size_t)errlen, "line %d: not a node id (64 hex digits)", lineno); return false; }
 			if (!strcmp(k, "member")) {
 				if (c->nmembers >= FNODE_MEMBERS) { snprintf(err, (size_t)errlen, "line %d: too many members", lineno); return false; }
-				memcpy(c->members[c->nmembers++], key, 32);
-			} else if (!strcmp(k, "block")) {
-				if (c->nblocked >= FNODE_BLOCKED) { snprintf(err, (size_t)errlen, "line %d: too many blocks", lineno); return false; }
-				memcpy(c->blocked[c->nblocked++], key, 32);
+				memcpy(c->members[c->nmembers++], id, 32);
 			} else {
-				if (c->npeers >= FNODE_PEERS) { snprintf(err, (size_t)errlen, "line %d: too many peers", lineno); return false; }
-				fpeer_t *p = &c->peers[c->npeers++];
-				memset(p, 0, sizeof(*p));
-				memcpy(p->key, key, 32);
-				for (char *w = strtok(v + 64, " \t"); w; w = strtok(NULL, " \t")) {
-					if (!strcmp(w, "trusted-relay")) p->trusted = true;
-					else if (!strncmp(w, "max=", 4)) {
-						// this link's limit: objects larger are not sent over it (fed.md, "Network profiles")
-						long m = atol(w + 4);
-						if (m < 512 || m > FOBJ_MAX) { snprintf(err, (size_t)errlen, "line %d: max= is 512-%d bytes", lineno, FOBJ_MAX); return false; }
-						p->max_object = (uint32_t)m;
-					} else {
-						char *pc = strrchr(w, ':');
-						if (!pc || pc == w) { snprintf(err, (size_t)errlen, "line %d: not host:port", lineno); return false; }
-						*pc = 0;
-						snprintf(p->host, sizeof(p->host), "%s", w);
-						p->port = (uint16_t)atoi(pc + 1);
-						if (!p->port) { snprintf(err, (size_t)errlen, "line %d: no port", lineno); return false; }
-					}
+				if (c->nblocked >= FNODE_BLOCKED) { snprintf(err, (size_t)errlen, "line %d: too many blocks", lineno); return false; }
+				memcpy(c->blocked[c->nblocked++], id, 32);
+			}
+		}
+		else if (!strcmp(k, "peer")) {
+			// peer: zfed2:<id>:<pin> [host:port] [max=N]
+			if (c->npeers >= FNODE_PEERS) { snprintf(err, (size_t)errlen, "line %d: too many peers", lineno); return false; }
+			fpeer_t *p = &c->peers[c->npeers];
+			memset(p, 0, sizeof(*p));
+			if (!fkeys_line_parse(v, p->id, p->pin)) { snprintf(err, (size_t)errlen, "line %d: not a key line (zfed2:<id>:<pin>, from `fed key`)", lineno); return false; }
+			c->npeers++;
+			for (char *w = strtok(v + FKEYS_LINE, " \t"); w; w = strtok(NULL, " \t")) {
+				if (!strncmp(w, "max=", 4)) {
+					// this link's limit: objects larger are not sent over it
+					long m = atol(w + 4);
+					if (m < 512 || m > FSTORE_REC_MAX) { snprintf(err, (size_t)errlen, "line %d: max= is 512-%d bytes", lineno, FSTORE_REC_MAX); return false; }
+					p->max_object = (uint32_t)m;
+				} else {
+					char *pc = strrchr(w, ':');
+					if (!pc || pc == w) { snprintf(err, (size_t)errlen, "line %d: '%s': not host:port or max=N", lineno, w); return false; }
+					*pc = 0;
+					snprintf(p->host, sizeof(p->host), "%s", w);
+					p->port = (uint16_t)atoi(pc + 1);
+					if (!p->port) { snprintf(err, (size_t)errlen, "line %d: no port", lineno); return false; }
 				}
 			}
 		} else if (!strcmp(k, "subscribe")) {
@@ -193,10 +218,12 @@ static bool in_list(const void *l, int n, const uint8_t k[32]) {
 	return false;
 }
 
-static int peer_of(const uint8_t k[32]) {
-	for (int i = 0; i < g_cfg.npeers; i++) if (!memcmp(g_cfg.peers[i].key, k, 32)) return i;
+static int peer_of(const uint8_t id[32]) {
+	for (int i = 0; i < g_cfg.npeers; i++) if (!memcmp(g_cfg.peers[i].id, id, 32)) return i;
 	return -1;
 }
+
+static bool is_me(const uint8_t id[32]) { return !memcmp(id, fkeys_id(), 32); }
 
 // -- networks: each one's current list --
 
@@ -207,33 +234,35 @@ static bool (*g_resolve)(const char *host, char *ip, int cap);
 
 void fnode_set_resolver(bool (*resolve)(const char *host, char *ip, int cap)) { g_resolve = resolve; }
 
-static bool member_of(int n, const uint8_t k[32]) {
-	return g_haslist[n] && fnet_has(&g_list[n], k, NULL);
+static bool member_of(int n, const uint8_t id[32]) {
+	return g_haslist[n] && fnet_has(&g_list[n], id, NULL, NULL);
 }
 
-static bool in_a_network(const uint8_t k[32]) {
-	for (int n = 0; n < g_cfg.nnetworks; n++) if (member_of(n, k)) return true;
+static bool in_a_network(const uint8_t id[32]) {
+	for (int n = 0; n < g_cfg.nnetworks; n++) if (member_of(n, id)) return true;
 	return false;
 }
 
 // Configured by the sysop, or on a current list -- and not blocked.
-static bool known(const uint8_t k[32]) {
-	if (in_list(g_cfg.blocked, g_cfg.nblocked, k)) return false;
-	return peer_of(k) >= 0 || in_list(g_cfg.members, g_cfg.nmembers, k) || in_a_network(k);
+static bool known(const uint8_t id[32]) {
+	if (in_list(g_cfg.blocked, g_cfg.nblocked, id)) return false;
+	return peer_of(id) >= 0 || in_list(g_cfg.members, g_cfg.nmembers, id) || in_a_network(id);
 }
 
-// Network n's list from the store: refused whole if anything in it is
-// wrong, the previous one kept.
+static void list_topic(int n, char *out, int cap) { snprintf(out, (size_t)cap, "%.32s/nodes", g_cfg.networks[n].name); }
+
+// Network n's list from the store -- its slot is the trusted key's --
+// refused whole if anything in it is wrong, the previous one kept.
 static int load_list(int n) {
-	static uint8_t buf[FOBJ_MAX];
 	char topic[FOBJ_TOPIC_MAX + 1], err[120], line[240];
 	fnet_list_t *fresh_p = fnet_scratch();		// shared: fnet.h
 #define fresh (*fresh_p)
 	fobj_t o;
-	snprintf(topic, sizeof(topic), "%.32s/nodes", g_cfg.networks[n].name);
-	int r = fstore_state_get(topic, g_cfg.networks[n].publisher, "list", buf, sizeof(buf));
+	fsigs_t sg;
+	list_topic(n, topic, sizeof(topic));
+	int r = fstore_state_get(topic, g_cfg.networks[n].publisher, "list", g_rec, sizeof(g_rec));
 	if (r <= 0) return 0;
-	if (fobj_parse(buf, (uint32_t)r, 0, &o, NULL) || strcmp(o.type, "fed.nodes") || o.format != FOBJ_JSON) {
+	if (fstore_rec_parse(g_rec, (uint32_t)r, 0, &o, &sg) || strcmp(o.type, "fed.nodes") || o.format != FOBJ_JSON) {
 		snprintf(line, sizeof(line), "fed: %s: the current list is not a fed.nodes JSON object -- ignored", g_cfg.networks[n].name);
 		plat_log(line);
 		return 0;
@@ -254,9 +283,8 @@ static int load_list(int n) {
 		if (!g_resolve(host, g_ip[n][i], sizeof(g_ip[n][i]))) {
 			g_ip[n][i][0] = 0;
 			// said only where it matters: the address is checked on
-			// connections this node TAKES -- a node that only connects
-			// out takes none, and none come from itself
-			if (g_cfg.listen && memcmp(g_list[n].key[i], g_pk, 32)) {
+			// connections this node TAKES
+			if (g_cfg.listen && !is_me(g_list[n].id[i])) {
 				snprintf(line, sizeof(line), "fed: %s: cannot resolve %s -- that node's address is not checked",
 					g_cfg.networks[n].name, host);
 				plat_log(line);
@@ -284,11 +312,58 @@ static int network_of(const char *topic) {
 	return -1;
 }
 
+// Is this a network's list topic? Its network, or -1.
+static int list_net(const char *topic) {
+	int n = network_of(topic);
+	char t[FOBJ_TOPIC_MAX + 1];
+	if (n < 0) return -1;
+	list_topic(n, t, sizeof(t));
+	return strcmp(topic, t) ? -1 : n;
+}
+
+static bool is_bundle_obj(const fobj_t *o) {
+	return !strncmp(o->topic, "fed/node/", 9) && o->kind == FOBJ_STATE && !strcmp(o->key, "keys");
+}
+
+// The pin of a node's keys: what the lists give it -- or, for a node no
+// list names, its peer: line. False if none, or if two lists disagree.
+static bool pin_of(const uint8_t id[32], uint8_t pin[32]) {
+	bool have = false;
+	if (is_me(id)) { memcpy(pin, fkeys_pin(), 32); return true; }
+	for (int n = 0; n < g_cfg.nnetworks; n++) {
+		const uint8_t *p;
+		if (!g_haslist[n] || !fnet_has(&g_list[n], id, NULL, &p)) continue;
+		if (have && memcmp(pin, p, 32)) {
+			char sid[17], line[160];
+			fobj_short_id(id, sid);
+			snprintf(line, sizeof(line), "fed: two lists pin different keys for %s -- refused until they agree", sid);
+			plat_log(line);
+			return false;
+		}
+		memcpy(pin, p, 32);
+		have = true;
+	}
+	if (!have) {
+		int i = peer_of(id);
+		if (i >= 0) { memcpy(pin, g_cfg.peers[i].pin, 32); have = true; }
+	}
+	return have;
+}
+
+// A node's bundle, from the store, if it has the pin it should.
+static bool bundle_of(const uint8_t id[32], fbundle_t *b) {
+	uint8_t pin[32];
+	fobj_t o;
+	fsigs_t sg;
+	int n;
+	if (!pin_of(id, pin) || (n = fsess_bundle_get(id, pin, g_bun, sizeof(g_bun))) <= 0) return false;
+	return !fstore_rec_parse(g_bun, (uint32_t)n, 0, &o, &sg) && !fbundle_parse(o.payload, o.len, b);
+}
+
 bool fnode_origin_ok(const uint8_t origin[32], const char *topic) {
 	if (in_list(g_cfg.blocked, g_cfg.nblocked, origin)) return false;
-	if (!strcmp(topic, "fed/join")) return false;			// join requests are never stored or relayed
-	// a node's info -- its mail keys -- from that node and no other: else
-	// anyone could plant a key of their own for someone, and read their mail
+	// a node's bundle -- its keys -- from that node and no other (and its
+	// pin decides, in accept())
 	if (!strncmp(topic, "fed/node/", 9)) {
 		char sid[17];
 		fobj_short_id(origin, sid);
@@ -296,25 +371,23 @@ bool fnode_origin_ok(const uint8_t origin[32], const char *topic) {
 	}
 	int n = network_of(topic);
 	if (n >= 0) {
-		char nodes[FOBJ_TOPIC_MAX + 1];
-		snprintf(nodes, sizeof(nodes), "%.32s/nodes", g_cfg.networks[n].name);
-		if (!strcmp(topic, nodes)) return !memcmp(origin, g_cfg.networks[n].publisher, 32);	// its list: the publisher only
+		if (list_net(topic) == n) return !memcmp(origin, g_cfg.networks[n].publisher, 32);	// its list: under the trusted key
 		// its other topics: its members (and whom the sysop configured)
-		return !memcmp(origin, g_pk, 32) || member_of(n, origin) || peer_of(origin) >= 0 ||
+		return is_me(origin) || member_of(n, origin) || peer_of(origin) >= 0 ||
 			in_list(g_cfg.members, g_cfg.nmembers, origin);
 	}
-	return !memcmp(origin, g_pk, 32) || known(origin);
+	return is_me(origin) || known(origin);
 }
 
-// The address check (docs/fed.md, "The handshake", step 0): where a list
-// gives a member an address it resolved, the connection must come from it.
-bool fnode_connect_ok(const uint8_t key[32], const char *addr) {
-	if (!known(key)) return false;
+// The address check: where a list gives a member an address it
+// resolved, the connection must come from it.
+bool fnode_connect_ok(const uint8_t id[32], const char *addr) {
+	if (!known(id)) return false;
 	bool listed = false, match = false;
 	for (int n = 0; n < g_cfg.nnetworks; n++) {
 		if (!g_haslist[n]) continue;
 		for (int i = 0; i < g_list[n].n; i++) {
-			if (memcmp(g_list[n].key[i], key, 32) || !g_ip[n][i][0]) continue;
+			if (memcmp(g_list[n].id[i], id, 32) || !g_ip[n][i][0]) continue;
 			listed = true;
 			if (addr && !strcmp(g_ip[n][i], addr)) match = true;
 		}
@@ -368,49 +441,26 @@ bool fnode_admit(const char *addr, uint32_t now_ms) {
 	return lim_ok(hash(addr, (uint32_t)strlen(addr)));
 }
 
-// -- sessions --
-
-typedef struct {
-	fsess_t s;
-	bool used, initiator;
-	int peer;
-	char addr[64];
-	uint32_t gen;					// g_member_gen when it began
-} slot_t;
-static slot_t g_slot[FNODE_SESSIONS];
-
-static bool cb_allowed(const uint8_t key[32], void *ctx) {
-	slot_t *sl = ctx;
-	if (!fnode_connect_ok(key, sl->addr) || !lim_ok(hash(key, 32))) return false;
-	int p = peer_of(key);
-	if (p >= 0 && g_cfg.peers[p].trusted) sl->s.cfg.trusted = true;
-	if (p >= 0) sl->s.cfg.max_object = g_cfg.peers[p].max_object;	// its link's limit, when it dials us too
-	return true;
-}
 
 // -- cancels (docs/fed.md, "Moderation") --
 //
 // A cancel -- fed.cancel on <network>/cancel: {"id": ..., "topic": ...} --
-// is honoured when it comes from its target's origin, or from a
-// moderator the network's list names for the target's topic -- judged
-// by the TARGET's own topic, always, never by what the cancel says, so
-// a moderator gains nothing by misnaming it. The cancel's topic must
-// still agree, or the cancel is malformed and ignored (a consistency
-// rule: the live test's "lie" is refused on authority alone, and
-// removing this check changes nothing it can see). A target held already is marked cancelled; one that
-// has not arrived -- flooding brings things in any order -- is refused
-// when it does: the cancel is remembered, a ring of FNODE_CANCELS.
+// always signed, is honoured when it comes from its target's origin, or
+// from a moderator the network's list names for the target's topic --
+// judged by the TARGET's own topic, never by what the cancel says. The
+// cancel's topic must still agree, or it is ignored. A target held
+// already is marked cancelled; one that has not arrived is refused when
+// it does: the cancel is remembered, a ring of FNODE_CANCELS.
 
 #define FNODE_CANCELS 256
 static struct { bool used; uint8_t id[32], by[32], th[8]; } g_cx[FNODE_CANCELS];
 static int g_cx_next;
 
-// The largest object a network takes on this topic (fed.md, "Network
-// profiles"); 0: no limit but the protocol's. Its node list is exempt.
-static uint32_t net_max(const char *topic, const char *type) {
-	int n = network_of(topic);
-	if (n < 0 || !g_haslist[n] || !g_list[n].max_object) return 0;
-	if (!strcmp(type, "fed.nodes")) return 0;
+// The largest object a network takes on this topic; 0: no limit but the
+// protocol's. Lists and bundles are exempt.
+static uint32_t net_max(const fobj_t *o) {
+	int n = network_of(o->topic);
+	if (n < 0 || !g_haslist[n] || !g_list[n].max_object || list_net(o->topic) >= 0) return 0;
 	return g_list[n].max_object;
 }
 
@@ -425,8 +475,6 @@ static void topic_hash(const char *t, uint8_t h[8]) {
 	z_sha256(d, (const uint8_t *)t, (uint32_t)strlen(t));
 	memcpy(h, d, 8);
 }
-
-static bool hex32(const char *s, uint8_t out[32]);
 
 static void cancel_arrived(const fobj_t *o) {
 	static zjson_tok_t t[16];
@@ -444,9 +492,9 @@ static void cancel_arrived(const fobj_t *o) {
 			(tp = zjson_get(js, t, 0, "topic")) < 0 || !zjson_str(js, &t[tp], topic, sizeof(topic)) || strlen(topic) > FOBJ_TOPIC_MAX)
 		return;
 	// held: cancelled now, if it may be
-	int r = fstore_get_id(id, g_mobj, FOBJ_MAX);
+	int r = fstore_get_id(id, g_rec, sizeof(g_rec));
 	fobj_t tg;
-	if (r > 0 && !fobj_parse(g_mobj, (uint32_t)r, 0, &tg, NULL)) {
+	if (r > 0 && !fobj_parse(g_rec, (uint32_t)r, 0, &tg, NULL)) {
 		if (!strcmp(tg.topic, topic) && may_cancel(o->origin, tg.origin, tg.topic) && fstore_cancel(id) == 1) {
 			char by[17];
 			fobj_short_id(o->origin, by);
@@ -464,10 +512,7 @@ static void cancel_arrived(const fobj_t *o) {
 	g_cx_next = (g_cx_next + 1) % FNODE_CANCELS;
 }
 
-static bool cb_admit(const fobj_t *o, void *ctx) {
-	(void)ctx;
-	uint32_t mx = net_max(o->topic, o->type);
-	if (mx && o->size > mx) return false;			// larger than its network takes
+static bool cancelled_before(const fobj_t *o) {
 	for (int i = 0; i < FNODE_CANCELS; i++) {
 		if (!g_cx[i].used || memcmp(g_cx[i].id, o->id, 32)) continue;
 		uint8_t th[8];
@@ -477,42 +522,158 @@ static bool cb_admit(const fobj_t *o, void *ctx) {
 			fobj_hex(o->id, 32, idh);
 			snprintf(line, sizeof(line), "fed: %.16s on %s refused: cancelled before it came", idh, o->topic);
 			plat_log(line);
-			return false;
+			return true;
 		}
 	}
+	return false;
+}
+
+// -- accepting an object: its signatures checked, the policies applied --
+
+enum { VIA_SESSION = 0, VIA_RADIO, VIA_LOCAL };
+
+static char g_why[160];				// why accept() refused, for PUB's ERR
+#define REFUSE(...) do { snprintf(g_why, sizeof(g_why), __VA_ARGS__); return false; } while (0)
+
+static bool has_sig(const fsigs_t *sg, const char *name) {
+	for (int i = 0; i < sg->n; i++) if (!strcmp(sg->s[i].name, name)) return true;
+	return false;
+}
+
+// Signatures this build can check, and did: at least one?
+static bool any_checked(const fsigs_t *sg) {
+	for (int i = 0; i < sg->n; i++) if (falg_find(sg->s[i].name)) return true;
+	return false;
+}
+
+static bool accept(const fobj_t *o, fsigs_t *sg, int via) {
+	int n = network_of(o->topic), ln = list_net(o->topic);
+	uint32_t mx = net_max(o);
+	g_why[0] = 0;
+	if (mx && o->size > mx) REFUSE("%u bytes: larger than this network takes (%u)", (unsigned)o->size, (unsigned)mx);
+	// a list: signed by the publisher key this node trusts, or nothing
+	if (ln >= 0) {
+		fsigs_t keep;
+		memset(&keep, 0, sizeof(keep));
+		if (strcmp(o->type, "fed.nodes") || strcmp(o->key, "list") || o->format != FOBJ_JSON) REFUSE("not a node list");
+		for (int i = 0; i < sg->n; i++)
+			if (!strcmp(sg->s[i].name, g_cfg.networks[ln].alg) &&
+					fsig_check(sg->s[i].name, g_cfg.networks[ln].publisher, 32, o->origin, o->id, sg->s[i].sig, sg->s[i].len))
+				fsig_add(&keep, sg->s[i].name, sg->s[i].sig, sg->s[i].len);
+		*sg = keep;
+		if (!keep.n) REFUSE("a list not signed by %s's publisher key", g_cfg.networks[ln].name);
+		return true;
+	}
+	// a bundle: its pin is its authentication
+	if (is_bundle_obj(o)) {
+		fbundle_t b;
+		uint8_t pin[32];
+		sg->n = 0;
+		if (o->format != FOBJ_BYTES || fbundle_parse(o->payload, o->len, &b) || memcmp(b.id, o->origin, 32)) REFUSE("not a bundle");
+		if (!pin_of(o->origin, pin) || memcmp(pin, b.pin, 32)) REFUSE("keys no list pins");
+		return true;
+	}
+	// anything else: each signature checked against the origin's keys
+	{
+		fsigs_t keep;
+		fbundle_t b;
+		bool have_b = false, tried = false;
+		memset(&keep, 0, sizeof(keep));
+		for (int i = 0; i < sg->n; i++) {
+			const falg_t *a = falg_find(sg->s[i].name);
+			uint16_t pkl;
+			const uint8_t *pk;
+			if (!a) { fsig_add(&keep, sg->s[i].name, sg->s[i].sig, sg->s[i].len); continue; }	// unknown here: passed on
+			if (a->kind != FALG_SIG) continue;
+			if (!tried) { have_b = bundle_of(o->origin, &b); tried = true; }
+			// its keys not here yet: refused for now -- taken again once
+			// they come (a bundle arriving clears the cursors)
+			if (!have_b) REFUSE("its origin's keys have not arrived");
+			if ((pk = fbundle_key(&b, sg->s[i].name, &pkl)) &&
+					fsig_check(sg->s[i].name, pk, pkl, o->origin, o->id, sg->s[i].sig, sg->s[i].len)) {
+				fsig_add(&keep, sg->s[i].name, sg->s[i].sig, sg->s[i].len);
+				continue;
+			}
+			char sid[17], line[200];
+			fobj_short_id(o->origin, sid);
+			snprintf(line, sizeof(line), "fed: a %s signature on %s's object that does not check -- dropped", sg->s[i].name, sid);
+			plat_log(line);
+		}
+		*sg = keep;
+	}
+	// already here: only its signatures were new, and they are checked
+	if (fstore_have(o->id)) return true;
+	if (!strcmp(o->type, "fed.cancel") && !any_checked(sg)) REFUSE("a cancel must be signed");
+	if (cancelled_before(o)) REFUSE("cancelled");
+	if (n >= 0 && g_haslist[n]) {
+		const fnet_list_t *l = &g_list[n];
+		if (l->nreq) {
+			bool ok = false;
+			for (int i = 0; i < sg->n && !ok; i++) ok = fnet_sig_ok(l, sg->s[i].name) && falg_find(sg->s[i].name);
+			if (!ok) REFUSE("%s requires a signature (%s%s%s)", l->network, l->require_sig[0], l->nreq > 1 ? ", " : "",
+				l->nreq > 1 ? l->require_sig[1] : "");
+		}
+		if (o->radio || via == VIA_RADIO) {
+			if (l->radio == FNET_RADIO_OFF) REFUSE("%s takes no radio posts", l->network);
+			if (l->radio == FNET_RADIO_ED25519 && !has_sig(sg, "ed25519")) REFUSE("%s takes radio posts signed with Ed25519 only", l->network);
+		}
+	} else if (via == VIA_RADIO) REFUSE("radio posts only for a network with a list");
+	if (via == VIA_RADIO && !o->radio) REFUSE("not a radio post");
 	return true;
 }
 
-static bool cb_origin(const uint8_t origin[32], const char *topic, void *ctx) {
-	(void)ctx;
-	return fnode_origin_ok(origin, topic);
-}
-
-// A new list from a network's publisher: that network's membership changes now.
-// Membership changes with every new list, and what was refused while
-// it was otherwise -- objects whose origin was not yet known to be a
-// member -- would be lost for good: the cursor moved past them. So a
-// new list clears every cursor, and the next sessions ask from the
-// start; what is already here costs an id lookup, before any signature.
-// A session the list arrived in records its cursor at its END, after
-// that: so its peer's is cleared again when it ends (g_member_gen).
+// -- membership and keys changing --
+//
+// What was refused while membership or keys were otherwise -- objects
+// whose origin was not yet a member, or whose keys had not arrived --
+// would be lost for good: the cursor moved past them. So a new list, or
+// a new bundle, clears every cursor, and the next sessions ask from the
+// start; what is already here costs an id lookup. A session it arrived
+// in records its cursor at its END, after that: so its peer's is
+// cleared again when it ends (g_member_gen).
 static uint32_t g_member_gen;
 
-static void list_arrived(const fobj_t *o) {
-	for (int n = 0; n < g_cfg.nnetworks; n++) {
-		char nodes[FOBJ_TOPIC_MAX + 1];
-		snprintf(nodes, sizeof(nodes), "%.32s/nodes", g_cfg.networks[n].name);
-		if (!strcmp(o->topic, nodes) && !memcmp(o->origin, g_cfg.networks[n].publisher, 32)) {
-			load_list(n);
-			if (g_haslist[n]) {
-				g_member_gen++;
-				fstore_clear_cursors();
-				plat_log("fed: a new node list -- every peer asked again from the start, for what was refused before it");
-			}
-		}
-	}
+static void changed(const char *what) {
+	char line[160];
+	g_member_gen++;
+	fstore_clear_cursors();
+	snprintf(line, sizeof(line), "fed: %s -- every peer asked again from the start, for what was refused before it", what);
+	plat_log(line);
 }
-static void cb_stored(const fobj_t *o, void *ctx) { (void)ctx; list_arrived(o); cancel_arrived(o); }
+
+static void arrived(const fobj_t *o) {
+	int n = list_net(o->topic);
+	if (n >= 0) { load_list(n); if (g_haslist[n]) changed("a new node list"); }
+	else if (is_bundle_obj(o) && !is_me(o->origin)) changed("a node's keys");
+	cancel_arrived(o);
+}
+
+static bool cb_origin(const uint8_t origin[32], const char *topic, void *ctx) { (void)ctx; return fnode_origin_ok(origin, topic); }
+static bool cb_accept(const fobj_t *o, fsigs_t *sg, void *ctx) { (void)ctx; return accept(o, sg, VIA_SESSION); }
+static bool cb_accept_radio(const fobj_t *o, fsigs_t *sg, void *ctx) { (void)ctx; return accept(o, sg, VIA_RADIO); }
+static void cb_stored(const fobj_t *o, void *ctx) { (void)ctx; arrived(o); }
+
+// -- sessions --
+
+typedef struct {
+	fsess_t s;
+	bool used, initiator;
+	int peer;
+	char addr[64];
+	uint8_t pin[32];
+	uint32_t gen;					// g_member_gen when it began
+} slot_t;
+static slot_t g_slot[FNODE_SESSIONS];
+
+static bool cb_allowed(const uint8_t id[32], void *ctx) {
+	slot_t *sl = ctx;
+	if (!fnode_connect_ok(id, sl->addr) || !lim_ok(hash(id, 32))) return false;
+	int p = peer_of(id);
+	if (p >= 0) sl->s.cfg.max_object = g_cfg.peers[p].max_object;	// its link's limit, when it dials us too
+	return true;
+}
+
+static bool cb_pin(const uint8_t id[32], uint8_t pin[32], void *ctx) { (void)ctx; return pin_of(id, pin); }
 
 fsess_t *fnode_session(bool initiator, int peer, const char *addr, uint32_t now_ms) {
 	g_now_ms = now_ms;
@@ -521,6 +682,7 @@ fsess_t *fnode_session(bool initiator, int peer, const char *addr, uint32_t now_
 		if (sl->used) continue;
 		// one outbound at a time (two client sockets in the whole system)
 		if (initiator) for (int j = 0; j < FNODE_SESSIONS; j++) if (g_slot[j].used && g_slot[j].initiator) return NULL;
+		if (initiator && !pin_of(g_cfg.peers[peer].id, sl->pin)) return NULL;
 		sl->used = true;
 		sl->initiator = initiator;
 		sl->peer = peer;
@@ -528,17 +690,17 @@ fsess_t *fnode_session(bool initiator, int peer, const char *addr, uint32_t now_
 		snprintf(sl->addr, sizeof(sl->addr), "%s", addr ? addr : "");
 		fsess_cfg_t c;
 		memset(&c, 0, sizeof(c));
-		c.secret_key = g_sk;
-		c.peer = initiator ? g_cfg.peers[peer].key : NULL;
+		c.peer = initiator ? g_cfg.peers[peer].id : NULL;
+		c.peer_pin = initiator ? sl->pin : NULL;
 		c.allowed = cb_allowed;
+		c.pin_of = cb_pin;
 		c.origin_ok = cb_origin;
+		c.accept = cb_accept;
+		c.stored = cb_stored;
 		c.wants = g_cfg.wants;
 		c.now = plat_now();
 		c.ctx = sl;
-		c.trusted = initiator && g_cfg.peers[peer].trusted;
 		c.max_object = initiator ? g_cfg.peers[peer].max_object : 0;		// a responder learns it in cb_allowed
-		c.stored = cb_stored;
-		c.admit = cb_admit;
 		fsess_init(&sl->s, &c, initiator);
 		fsess_poll(&sl->s, now_ms);
 		return &sl->s;
@@ -552,19 +714,19 @@ void fnode_session_end(fsess_t *s, uint32_t now_ms) {
 	g_now_ms = now_ms;
 	if (!sl->used) return;
 	fsess_closed(s);
-	if (s->state == FS_DONE || s->phase >= 2) fobj_short_id(s->peer_key, sid);
+	static const uint8_t none[32];
+	bool known_peer = memcmp(s->peer_key, none, 32) != 0;
+	if (known_peer) fobj_short_id(s->peer_key, sid);
 	// the membership changed while it ran: its END recorded a cursor past
 	// what it refused before -- cleared again, so the next session asks anew
-	if (sl->gen != g_member_gen && (s->state == FS_DONE || s->phase >= 2)) fstore_set_cursor(s->peer_key, 0, 0);
+	if (sl->gen != g_member_gen && s->state == FS_DONE) fstore_set_cursor(s->peer_key, 0, 0);
 	bool ok = s->state == FS_DONE;
 	if (sl->initiator) {
 		fpeer_t *p = &g_cfg.peers[sl->peer];
 		if (ok) { p->backoff_s = 0; p->due_ms = now_ms + g_cfg.poll_s * 1000; }
 		else {
 			p->backoff_s = p->backoff_s ? p->backoff_s * 2 : 30;
-			// at most ten minutes, as the other side's limit: a node refused
-			// until it was added to the list is let in soon after, not in an
-			// hour; a peer down for hours costs six attempts an hour
+			// at most ten minutes, as the other side's limit
 			if (p->backoff_s > 600) p->backoff_s = 600;
 			p->due_ms = now_ms + p->backoff_s * 1000;
 		}
@@ -574,9 +736,10 @@ void fnode_session_end(fsess_t *s, uint32_t now_ms) {
 		if (ok) { lim_clear(a); lim_clear(k); }
 		else { lim_fail(a); if (s->phase >= 1) lim_fail(k); }
 	}
-	snprintf(line, sizeof(line), "fed: session %s %s: %s -- %u new, %u had, %u refused, %u sent%s%s",
+	snprintf(line, sizeof(line), "fed: session %s %s: %s -- %u new, %u more signed, %u had, %u refused, %u sent%s%s",
 		sl->initiator ? "to" : "from", sid, ok ? "done" : s->error,
-		(unsigned)s->stats.got_new, (unsigned)s->stats.got_have, (unsigned)s->stats.got_rejected, (unsigned)s->stats.sent,
+		(unsigned)s->stats.got_new, (unsigned)s->stats.got_more, (unsigned)s->stats.got_have,
+		(unsigned)s->stats.got_rejected, (unsigned)s->stats.sent,
 		s->stats.withheld ? ", some withheld: larger than this link takes" : "",
 		s->stats.got_expired ? "; some arrived already expired -- is the sending node's clock right?" : "");
 	plat_log(line);
@@ -609,146 +772,163 @@ static uint64_t next_seq(void) {
 	return v;
 }
 
+
+// The publisher key, from <dir>/publisher.key (its 48-byte seed, in hex):
+// for network n's list, if this node holds it.
+static bool publisher_key(int n, uint8_t sk[64]) {
+	char p[200], hx[100];
+	uint8_t seed[48], pk[32];
+	snprintf(p, sizeof(p), "%s/publisher.key", g_dir);
+	int h = plat_open(p, PLAT_READ);
+	if (h < 0) return false;
+	int r = plat_read(h, hx, sizeof(hx) - 1);
+	plat_close(h);
+	if (r < 96 || !unhex(hx, seed, 48)) return false;
+	crypto_wipe(hx, sizeof(hx));
+	fkeys_publisher(seed, pk, sk);
+	crypto_wipe(seed, sizeof(seed));
+	if (!strcmp(g_cfg.networks[n].alg, "slh-dsa-sha2-128s") && !memcmp(pk, g_cfg.networks[n].publisher, 32)) return true;
+	crypto_wipe(sk, 64);
+	return false;
+}
+
+// Makes an object of this node's (or, for a network's list, its
+// publisher key's), signs it as asked, checks it as members will, stores it.
 static int publish(const char *topic, const char *type, const char *format, const char *kind, const char *key,
-	const uint8_t *payload, uint32_t len, char *reply, int cap) {
-	static uint8_t obj[FOBJ_MAX];
+	const uint8_t *payload, uint32_t len, const char *sig, bool radio, char *reply, int cap) {
+	static uint8_t sigbuf[FSIG_BLOCK_MAX];
 	fobj_t o;
+	fsigs_t sg;
 	uint32_t pos;
+	int ln = list_net(topic);
 	memset(&o, 0, sizeof(o));
+	memset(&sg, 0, sizeof(sg));
 	// refused, never cut short: a truncated topic is a DIFFERENT topic
 	if (strlen(topic) > FOBJ_TOPIC_MAX || strlen(type) > FOBJ_TYPE_MAX || strlen(key) > FOBJ_KEY_MAX)
 		return snprintf(reply, (size_t)cap, "ERR a field is too long\n");
-	// nothing no node would take from us: a join request's topic, or a
-	// network's list when this node is not its publisher
-	if (!fnode_origin_ok(g_pk, topic))
+	memcpy(o.origin, ln >= 0 ? g_cfg.networks[ln].publisher : fkeys_id(), 32);
+	if (ln < 0 && !fnode_origin_ok(o.origin, topic))
 		return snprintf(reply, (size_t)cap, "ERR this node may not publish on %s\n", topic);
+	if (sig && !strcmp(sig, "none")) sig = NULL;
+	if (radio && sig && strcmp(sig, "ed25519"))
+		return snprintf(reply, (size_t)cap, "ERR a radio post is unsigned, or signed with ed25519\n");
+	if (sig && ln < 0 && !fkeys_has(sig))
+		return snprintf(reply, (size_t)cap, "ERR this node cannot sign with %s\n", sig);
+	if (!sig && ln < 0 && !strcmp(type, "fed.cancel")) sig = "ml-dsa-65";	// a cancel is always signed
 	snprintf(o.topic, sizeof(o.topic), "%s", topic);
 	snprintf(o.type, sizeof(o.type), "%s", type);
 	o.format = !strcmp(format, "json") ? FOBJ_JSON : !strcmp(format, "text") ? FOBJ_TEXT : !strcmp(format, "bytes") ? FOBJ_BYTES : 0;
 	o.kind = !strcmp(kind, "log") ? FOBJ_LOG : !strcmp(kind, "state") ? FOBJ_STATE : 0;
+	o.radio = radio;
 	if (strcmp(key, "-")) snprintf(o.key, sizeof(o.key), "%s", key);
 	o.time = plat_now();
-	// A state object must be NEWER than this node's current one for the
-	// same topic and key -- or it is refused as older. Two changes in one
-	// second tie on time, and the tie went to whichever id was higher: a
-	// quick second `fed add` was refused half the time (found by
-	// tests/live_admin.py). So it takes the current one's time plus one
-	// when the clock has not moved past it.
+	// A state object must be NEWER than the current one for the same
+	// topic, origin and key -- or it is refused as older. Two changes in
+	// one second would tie: so the current one's time plus one, when the
+	// clock has not moved past it.
 	if (o.kind == FOBJ_STATE) {
 		fobj_t cur;
-		// read into obj: not made yet -- and never the caller's payload
-		int r = fstore_state_get(o.topic, g_pk, o.key, obj, sizeof(obj));
-		if (r > 0 && !fobj_parse(obj, (uint32_t)r, 0, &cur, NULL) && cur.time >= o.time) o.time = cur.time + 1;
+		int r = fstore_state_get(o.topic, o.origin, o.key, g_rec, sizeof(g_rec));
+		if (r > 0 && !fobj_parse(g_rec, (uint32_t)r, 0, &cur, NULL) && cur.time >= o.time) o.time = cur.time + 1;
 	}
 	o.seq = next_seq();
 	o.len = len;
-	int n = fobj_make(&o, payload, g_sk, obj, sizeof(obj));
+	int n = fobj_make(&o, payload, g_rec, sizeof(g_rec));
 	if (n < 0) return snprintf(reply, (size_t)cap, "ERR %s\n", fobj_strerror(n));
-	uint32_t mx = net_max(topic, type);
-	if (mx && (uint32_t)n > mx)
-		return snprintf(reply, (size_t)cap, "ERR %d bytes: larger than this network takes (%u)\n", n, (unsigned)mx);
-	int r = fstore_put(obj, (uint32_t)n, plat_now(), &pos);
-	if (r < 0) return snprintf(reply, (size_t)cap, "ERR the store refused it\n");
-	if (r != FSTORE_NEW) return snprintf(reply, (size_t)cap, "ERR %s\n", r == FSTORE_STALE ? "older than the current state" :
-		r == FSTORE_EXPIRED ? "already past retention" : "already stored");
-	fstore_sync();
-	list_arrived(&o);			// this node publishing a network's list
+	// the signature
+	if (ln >= 0) {
+		uint8_t sk[64];
+		if (!publisher_key(ln, sk))
+			return snprintf(reply, (size_t)cap, "ERR this node does not hold %s's publisher key (publisher.key)\n", g_cfg.networks[ln].name);
+		bool ok = fkeys_publisher_sign(sk, o.origin, o.id, sigbuf);
+		crypto_wipe(sk, sizeof(sk));
+		if (!ok) return snprintf(reply, (size_t)cap, "ERR the list could not be signed\n");
+		fsig_add(&sg, g_cfg.networks[ln].alg, sigbuf, 7856);
+	} else if (sig) {
+		uint32_t sl = fkeys_sign(sig, o.id, sigbuf, sizeof(sigbuf));
+		if (!sl) return snprintf(reply, (size_t)cap, "ERR could not sign with %s\n", sig);
+		fsig_add(&sg, sig, sigbuf, (uint16_t)sl);
+	}
+	// checked as members will check it
 	{
-		fobj_t po;						// ... or a cancel: with its payload, parsed back
-		if (!fobj_parse(obj, (uint32_t)n, 0, &po, NULL)) cancel_arrived(&po);
+		fobj_t po;
+		if (fobj_parse(g_rec, (uint32_t)n, 0, &po, NULL) || !accept(&po, &sg, VIA_LOCAL))
+			return snprintf(reply, (size_t)cap, "ERR %s\n", g_why[0] ? g_why : "refused");
+		int bl = fsig_write(&sg, g_rec + n, sizeof(g_rec) - (uint32_t)n);
+		if (bl < 0) return snprintf(reply, (size_t)cap, "ERR no room for its signatures\n");
+		int r = fstore_put(g_rec, (uint32_t)(n + bl), plat_now(), &pos);
+		if (r < 0) return snprintf(reply, (size_t)cap, "ERR the store refused it\n");
+		if (r != FSTORE_NEW) return snprintf(reply, (size_t)cap, "ERR %s\n", r == FSTORE_STALE ? "older than the current state" :
+			r == FSTORE_EXPIRED ? "already past retention" : "already stored");
+		fstore_sync();
+		fobj_parse(g_rec, (uint32_t)n, 0, &po, NULL);
+		if (ln >= 0) { load_list(ln); if (g_haslist[ln]) changed("a new node list, published here"); }
+		cancel_arrived(&po);
 	}
 	char id[65];
 	fobj_hex(o.id, 32, id);
 	return snprintf(reply, (size_t)cap, "OK %s %u\n", id, (unsigned)pos);
 }
 
-// -- mail between nodes (docs/fed.md, "Mail between nodes") --
-
-static bool unhex(const char *s, uint8_t *out, uint32_t n) {
-	if (strlen(s) != 2 * n) return false;
-	for (uint32_t i = 0; i < n; i++) {
-		int v = 0;
-		for (int j = 0; j < 2; j++) {
-			char c = s[2 * i + j];
-			v = v * 16 + (c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1000);
-		}
-		if (v < 0) return false;
-		out[i] = (uint8_t)v;
-	}
-	return true;
-}
-
-static bool hex32(const char *s, uint8_t out[32]) { return unhex(s, out, 32); }
-
-// This node's info: its name and its public mail keys, on
-// fed/node/<short id> -- published when it differs from what is stored.
-static void publish_node_info(void) {
-	static char js[ZMLKEM_EK_BYTES * 2 + 256], eh[ZMLKEM_EK_BYTES * 2 + 1];
-	uint8_t *buf = g_mobj;
-	char sid[17], topic[40], xh[65], reply[200];
-	fobj_short_id(g_pk, sid);
-	snprintf(topic, sizeof(topic), "fed/node/%s", sid);
-	fobj_hex(g_mail.xpk, 32, xh);
-	fobj_hex(g_mail.ek, ZMLKEM_EK_BYTES, eh);
-	bool named = g_cfg.name[0] && fnet_name_ok(g_cfg.name);
-	int n = snprintf(js, sizeof(js), "{%s%s%s\"mail\":{\"x25519\":\"%s\",\"mlkem\":\"%s\"}}",
-		named ? "\"name\":\"" : "", named ? g_cfg.name : "", named ? "\"," : "", xh, eh);
-	// the full info, and a small one beside it -- the name and the X25519
-	// key alone, ~450 bytes, to cross a link too small for 2.6 KB
-	// (fed.md, "Network profiles"): each published when it changed
-	for (int small = 0; small < 2; small++) {
-		if (small) n = snprintf(js, sizeof(js), "{%s%s%s\"mail\":{\"x25519\":\"%s\"}}",
-			named ? "\"name\":\"" : "", named ? g_cfg.name : "", named ? "\"," : "", xh);
-		const char *key = small ? "x25519" : "info";
-		int r = fstore_state_get(topic, g_pk, key, buf, FOBJ_MAX);
-		fobj_t o;
-		if (r > 0 && !fobj_parse(buf, (uint32_t)r, 0, &o, NULL) && o.len == (uint32_t)n && !memcmp(o.payload, js, (size_t)n)) continue;
-		publish(topic, "fed.node", "json", "state", key, (const uint8_t *)js, (uint32_t)n, reply, sizeof(reply));
-		if (!strncmp(reply, "OK", 2)) plat_log(small ? "fed: this node's info published (small: its X25519 key)" :
-			"fed: this node's info published (its mail keys)");
-		else { reply[strcspn(reply, "\n")] = 0; char line[240]; snprintf(line, sizeof(line), "fed: this node's info: %s", reply); plat_log(line); }
-	}
-}
-
-// A node's public mail keys, from its info in the store: both, from the
-// full info (ek non-NULL); or only the X25519 key, from either.
-static bool keys_from(const uint8_t key[32], const char *skey, uint8_t xpk[32], uint8_t *ek);
-
-static bool mail_keys_of(const uint8_t key[32], uint8_t xpk[32], uint8_t *ek) {
-	if (ek) return keys_from(key, "info", xpk, ek);
-	return keys_from(key, "info", xpk, NULL) || keys_from(key, "x25519", xpk, NULL);
-}
-
-static bool keys_from(const uint8_t key[32], const char *skey, uint8_t xpk[32], uint8_t *ek) {
-	uint8_t *buf = g_mobj;
-	static char eh[ZMLKEM_EK_BYTES * 2 + 2];
-	static zjson_tok_t t[32];
-	char sid[17], topic[40], xh[70];
+// SIGN: one more signature on one of this node's objects.
+static int sign_again(const char *idh, const char *name, char *reply, int cap) {
+	static uint8_t sigbuf[FSIG_BLOCK_MAX];
+	uint8_t id[32];
 	fobj_t o;
-	fobj_short_id(key, sid);
-	snprintf(topic, sizeof(topic), "fed/node/%s", sid);
-	int r = fstore_state_get(topic, key, skey, buf, FOBJ_MAX);
-	if (r <= 0 || fobj_parse(buf, (uint32_t)r, 0, &o, NULL) || o.format != FOBJ_JSON) return false;
-	const char *js = (const char *)o.payload;
-	if (zjson_parse(js, o.len, t, 32, NULL) < 1 || t[0].type != ZJ_OBJECT) return false;
-	int m = zjson_get(js, t, 0, "mail");
-	if (m < 0 || t[m].type != ZJ_OBJECT) return false;
-	int x = zjson_get(js, t, m, "x25519"), e = zjson_get(js, t, m, "mlkem");
-	if (x < 0 || !zjson_str(js, &t[x], xh, sizeof(xh)) || !unhex(xh, xpk, 32)) return false;
-	if (!ek) return true;
-	return e >= 0 && zjson_str(js, &t[e], eh, sizeof(eh)) && unhex(eh, ek, ZMLKEM_EK_BYTES) && zmlkem_ek_ok(ek);
+	fsigs_t sg;
+	uint32_t pos;
+	if (!hex32(idh, id)) return snprintf(reply, (size_t)cap, "ERR not an object id\n");
+	if (!fkeys_has(name)) return snprintf(reply, (size_t)cap, "ERR this node cannot sign with %s\n", name);
+	int n = fstore_get_id(id, g_rec, sizeof(g_rec));
+	if (n <= 0 || fstore_rec_parse(g_rec, (uint32_t)n, 0, &o, &sg)) return snprintf(reply, (size_t)cap, "ERR no such object here\n");
+	if (!is_me(o.origin)) return snprintf(reply, (size_t)cap, "ERR not this node's object\n");
+	if (has_sig(&sg, name)) return snprintf(reply, (size_t)cap, "OK\n");
+	uint32_t sl = fkeys_sign(name, o.id, sigbuf, sizeof(sigbuf));
+	if (!sl) return snprintf(reply, (size_t)cap, "ERR could not sign with %s\n", name);
+	// the record again, with the new signature only: the store merges
+	memset(&sg, 0, sizeof(sg));
+	fsig_add(&sg, name, sigbuf, (uint16_t)sl);
+	int bl = fsig_write(&sg, g_rec + o.size, sizeof(g_rec) - o.size);
+	if (bl < 0 || fstore_put(g_rec, o.size + (uint32_t)bl, plat_now(), &pos) != FSTORE_MORE)
+		return snprintf(reply, (size_t)cap, "ERR could not store it\n");
+	fstore_sync();
+	return snprintf(reply, (size_t)cap, "OK\n");
 }
 
-// A node by its key (64 hex), short id (16 hex) or name in a list: its
-// key and the network whose list has it.
-// A node by its key (64 hex), short id (16 hex), or name in a network's
-// list -- "name@network" to say which. 1: found, its key and network;
+// This node's bundle, published when it differs from what is stored.
+static void publish_bundle(void) {
+	char topic[26], reply[200];
+	uint32_t bl;
+	const uint8_t *b = fkeys_bundle(&bl);
+	fobj_t o;
+	fsigs_t sg;
+	fsess_bundle_topic(fkeys_id(), topic);
+	int r = fstore_state_get(topic, fkeys_id(), "keys", g_rec, sizeof(g_rec));
+	if (r > 0 && !fstore_rec_parse(g_rec, (uint32_t)r, 0, &o, &sg) && o.len == bl && !memcmp(o.payload, b, bl)) return;
+	publish(topic, "fed.keys", "bytes", "state", "keys", b, bl, NULL, false, reply, sizeof(reply));
+	if (!strncmp(reply, "OK", 2)) plat_log("fed: this node's keys published");
+	else { reply[strcspn(reply, "\n")] = 0; char line[240]; snprintf(line, sizeof(line), "fed: this node's keys: %s", reply); plat_log(line); }
+}
+
+// What signing costs here, roughly, in seconds -- for the BBS to show
+// (docs/fed.md, "Algorithms"). -1: this node cannot.
+static int cost(const char *name) {
+	bool fast = g_flags & FNODE_FAST;
+	if (!strcmp(name, "none")) return 0;
+	if (!fkeys_has(name)) return -1;
+	if (!strcmp(name, "ed25519")) return fast ? 0 : 1;
+	if (!strcmp(name, "ml-dsa-65")) return fast ? 0 : 5;
+	if (!strcmp(name, "slh-dsa-sha2-128s")) return fast ? 1 : 60;
+	return -1;
+}
+
+// -- mail between nodes (docs/fed.md, "Mail") --
+
+// A node by its id (64 hex), short id (16 hex), or name in a network's
+// list -- "name@network" to say which. 1: found, its id and network;
 // 0: not in any list here; -1: a bare name two networks' lists give to
-// different nodes. Each list has one publisher, but a node may follow
-// several, and a name in one could otherwise be taken for the same name
-// in another -- a letter sealed to the wrong node. So never a guess.
-static int find_node(const char *who_in, uint8_t key[32], int *net) {
-	uint8_t *buf = g_mobj;
+// different nodes. Never a guess: a letter sealed to the wrong node.
+static int find_node(const char *who_in, uint8_t id[32], int *net) {
 	uint8_t k[32], got[32];
 	char who[80];
 	const char *only = NULL;
@@ -756,55 +936,94 @@ static int find_node(const char *who_in, uint8_t key[32], int *net) {
 	snprintf(who, sizeof(who), "%s", who_in);
 	char *at = strchr(who, '@');
 	if (at) { *at = 0; only = at + 1; }
-	bool bykey = strlen(who) == 64 && hexkey(who, k);
+	bool byid = hex32(who, k);
 	for (int n = 0; n < g_cfg.nnetworks; n++) {
 		if (!g_haslist[n] || (only && strcmp(g_cfg.networks[n].name, only))) continue;
 		bool here = false;
 		for (int i = 0; i < g_list[n].n && !here; i++) {
 			char sid[17];
-			fobj_short_id(g_list[n].key[i], sid);
-			if ((bykey && !memcmp(g_list[n].key[i], k, 32)) || (!bykey && !strcmp(sid, who))) {
-				memcpy(got, g_list[n].key[i], 32);
+			fobj_short_id(g_list[n].id[i], sid);
+			if ((byid && !memcmp(g_list[n].id[i], k, 32)) || (!byid && !strcmp(sid, who))) {
+				memcpy(got, g_list[n].id[i], 32);
 				here = true;
 			}
 		}
-		if (!here && !bykey && fnet_name_ok(who)) {
+		if (!here && !byid && fnet_name_ok(who)) {
 			char topic[FOBJ_TOPIC_MAX + 1];
 			fobj_t o;
-			snprintf(topic, sizeof(topic), "%.32s/nodes", g_cfg.networks[n].name);
-			int r = fstore_state_get(topic, g_cfg.networks[n].publisher, "list", buf, FOBJ_MAX);
-			here = r > 0 && !fobj_parse(buf, (uint32_t)r, 0, &o, NULL) && fnet_find_name(o.payload, o.len, who, got);
+			fsigs_t sg;
+			list_topic(n, topic, sizeof(topic));
+			int r = fstore_state_get(topic, g_cfg.networks[n].publisher, "list", g_rec, sizeof(g_rec));
+			here = r > 0 && !fstore_rec_parse(g_rec, (uint32_t)r, 0, &o, &sg) && fnet_find_name(o.payload, o.len, who, got);
 		}
 		if (!here) continue;
-		if (found && memcmp(got, key, 32)) return -1;		// the same name, another node
-		if (!found) { memcpy(key, got, 32); *net = n; found = 1; }
+		if (found && memcmp(got, id, 32)) return -1;		// the same name, another node
+		if (!found) { memcpy(id, got, 32); *net = n; found = 1; }
 	}
 	return found;
 }
 
 // MAIL: a letter sealed to a node, published on <network>/mail/<its short id>.
-static int send_mail(const char *who, const char *type, const uint8_t *letter, uint32_t len, char *reply, int cap) {
+static int send_mail(const char *who, const char *type, const uint8_t *letter, uint32_t len, const char *sig, char *reply, int cap) {
 	uint8_t *sealed = g_mletter;
-	static uint8_t ek[ZMLKEM_EK_BYTES];
-	uint8_t key[32], xpk[32], rnd[FMAIL_RANDOM];
+	uint8_t id[32];
+	fbundle_t b;
 	int net;
 	if (len > FOBJ_PAYLOAD_MAX - FMAIL_OVERHEAD) return snprintf(reply, (size_t)cap, "ERR a letter is at most %d bytes\n", FOBJ_PAYLOAD_MAX - FMAIL_OVERHEAD);
-	int f = find_node(who, key, &net);
+	int f = find_node(who, id, &net);
 	if (f < 0) return snprintf(reply, (size_t)cap, "ERR %s is a name in more than one network's list: say which (name@network)\n", who);
 	if (!f) return snprintf(reply, (size_t)cap, "ERR no node %s in any network's list\n", who);
-	// sealed as the letter's network chooses: hybrid, or X25519 alone
-	bool classical = g_haslist[net] && g_list[net].classical;
-	if (!mail_keys_of(key, xpk, classical ? NULL : ek))
-		return snprintf(reply, (size_t)cap, "ERR no mail key for %s yet (its node info has not arrived)\n", who);
-	plat_random(rnd, sizeof(rnd));
-	int n = classical ? fmail_seal_classical(sealed, FOBJ_PAYLOAD_MAX, letter, len, xpk, rnd) :
-		fmail_seal(sealed, FOBJ_PAYLOAD_MAX, letter, len, xpk, ek, rnd);
-	crypto_wipe(rnd, sizeof(rnd));
-	if (n < 0) return snprintf(reply, (size_t)cap, "ERR %s's mail key is not usable\n", who);
+	if (!bundle_of(id, &b)) return snprintf(reply, (size_t)cap, "ERR %s's keys have not arrived yet\n", who);
+	int n = fmail_seal(sealed, FOBJ_PAYLOAD_MAX, letter, len, &b);
+	if (n < 0) return snprintf(reply, (size_t)cap, "ERR %s's keys are not usable for mail\n", who);
 	char sid[17], topic[FOBJ_TOPIC_MAX + 1];
-	fobj_short_id(key, sid);
+	fobj_short_id(id, sid);
 	snprintf(topic, sizeof(topic), "%.32s/mail/%s", g_cfg.networks[net].name, sid);
-	return publish(topic, type, "bytes", "log", "-", sealed, (uint32_t)n, reply, cap);
+	return publish(topic, type, "bytes", "log", "-", sealed, (uint32_t)n, sig, false, reply, cap);
+}
+
+// LOAD: a list taken by hand -- checked exactly as one from a peer.
+static int load_record(const uint8_t *rec, uint32_t len, char *reply, int cap) {
+	static uint8_t r2[FSTORE_REC_MAX];
+	fobj_t o;
+	fsigs_t sg;
+	uint32_t pos;
+	if (fstore_rec_parse(rec, len, plat_now(), &o, &sg)) return snprintf(reply, (size_t)cap, "ERR not a record\n");
+	if (list_net(o.topic) < 0) return snprintf(reply, (size_t)cap, "ERR not a list of a network this node follows\n");
+	if (!fnode_origin_ok(o.origin, o.topic)) return snprintf(reply, (size_t)cap, "ERR not under the publisher key this node trusts\n");
+	if (!accept(&o, &sg, VIA_LOCAL)) return snprintf(reply, (size_t)cap, "ERR %s\n", g_why);
+	memcpy(r2, rec, o.size);
+	int bl = fsig_write(&sg, r2 + o.size, sizeof(r2) - o.size);
+	int r = bl < 0 ? -1 : fstore_put(r2, o.size + (uint32_t)bl, plat_now(), &pos);
+	if (r < 0) return snprintf(reply, (size_t)cap, "ERR the store refused it\n");
+	if (r == FSTORE_STALE || r == FSTORE_HAVE) return snprintf(reply, (size_t)cap, "OK not newer than the one here\n");
+	fstore_sync();
+	arrived(&o);
+	return snprintf(reply, (size_t)cap, "OK\n");
+}
+
+// TRUST: a network's publisher key changed (`fed trust`): lists under
+// any other key no longer count, whatever their time; the newest under
+// this one is taken -- from the store if it is here, else from peers,
+// asked again from the start.
+static int trust(const char *net, const char *key, char *reply, int cap) {
+	char line[300], kb[120];
+	snprintf(line, sizeof(line), "network: %s %s\n", net, key);
+	static fcfg_t c;
+	if (!fnode_config(line, &c, kb, sizeof(kb))) return snprintf(reply, (size_t)cap, "ERR %s\n", kb);
+	for (int n = 0; n < g_cfg.nnetworks; n++) {
+		if (strcmp(g_cfg.networks[n].name, net)) continue;
+		memcpy(g_cfg.networks[n].publisher, c.networks[0].publisher, 32);
+		snprintf(g_cfg.networks[n].alg, sizeof(g_cfg.networks[n].alg), "%s", c.networks[0].alg);
+		g_haslist[n] = false;
+		load_list(n);
+		changed("a new publisher key");
+		return snprintf(reply, (size_t)cap, "OK\n");
+	}
+	if (g_cfg.nnetworks == FNODE_NETWORKS) return snprintf(reply, (size_t)cap, "ERR too many networks\n");
+	g_cfg.networks[g_cfg.nnetworks++] = c.networks[0];
+	changed("a new network");
+	return snprintf(reply, (size_t)cap, "OK\n");
 }
 
 // -- clients: the local interface --
@@ -827,9 +1046,9 @@ typedef struct {
 	char hist[100];
 	uint32_t hist_scan, hist_until;
 	bool hist_on;
-	uint8_t in[FOBJ_PAYLOAD_MAX + 512];
+	uint8_t in[FSTORE_REC_MAX + 512];
 	uint32_t in_len;
-	uint8_t out[FOBJ_MAX + 64];
+	uint8_t out[FSTORE_REC_MAX + 512];
 	uint32_t out_head, out_len;
 } client_t;
 static client_t g_cl[FNODE_CLIENTS];
@@ -877,6 +1096,25 @@ static void term_lines(client_t *c) {
 	c->out_len = n;
 }
 
+
+// A delivered object's labels: its signatures' names, strongest first --
+// an algorithm this build does not know as "name?" -- or "unsigned";
+// then "radio" if its poster asked for radio, "air" if it came by it.
+static int labels(const fsigs_t *sg, const fobj_t *o, uint64_t src, char *out, int cap) {
+	int n = 0;
+	out[0] = 0;
+	for (int rank = 1; rank <= 4; rank++)
+		for (int i = 0; i < sg->n; i++) {
+			const falg_t *a = falg_find(sg->s[i].name);
+			if ((a ? a->rank : 4) != rank) continue;
+			n += snprintf(out + n, (size_t)(cap - n), "%s%s%s", n ? "," : "", sg->s[i].name, a ? "" : "?");
+		}
+	if (!n) n = snprintf(out, (size_t)cap, "unsigned");
+	if (o->radio) n += snprintf(out + n, (size_t)(cap - n), " radio");
+	if (g_radio_src && src == g_radio_src) n += snprintf(out + n, (size_t)(cap - n), " air");
+	return n;
+}
+
 // The next object on the client's pattern, if none is in flight.
 static void deliver(client_t *c) {
 	if (!c->sub || c->inflight || c->out_len) return;
@@ -896,15 +1134,17 @@ static void deliver(client_t *c) {
 			if (!p) return;
 			c->scan = p;
 		}
-		uint8_t *b = c->out + 32;
-		int n = fstore_get(p, b, FOBJ_MAX);
+		uint8_t *b = c->out + 400;
+		int n = fstore_get(p, b, FSTORE_REC_MAX);
 		fobj_t o;
-		if (n <= 0 || fobj_parse(b, (uint32_t)n, 0, &o, NULL) || !fsess_wanted(history ? c->hist : c->pattern, o.topic)) continue;
-		char h[32];
-		int hl = snprintf(h, sizeof(h), "OBJ %u %d\n", (unsigned)p, n);
-		memcpy(c->out + 32 - hl, h, (size_t)hl);
-		c->out_head = 32 - (uint32_t)hl;
-		c->out_len = (uint32_t)(hl + n);
+		fsigs_t sg;
+		if (n <= 0 || fstore_rec_parse(b, (uint32_t)n, 0, &o, &sg) || !fsess_wanted(history ? c->hist : c->pattern, o.topic)) continue;
+		char h[400], lab[300];
+		labels(&sg, &o, fstore_source_of(p), lab, sizeof(lab));
+		int hl = snprintf(h, sizeof(h), "OBJ %u %u %s\n", (unsigned)p, (unsigned)o.size, lab);
+		memcpy(c->out + 400 - hl, h, (size_t)hl);
+		c->out_head = 400 - (uint32_t)hl;
+		c->out_len = (uint32_t)hl + o.size;			// the object: its signatures are in the line
 		if (c->mode == CM_TERMINAL) {
 			memmove(c->out, c->out + c->out_head, c->out_len);		// room to grow at the end
 			c->out_head = 0;
@@ -935,9 +1175,22 @@ static void term_input(client_t *c, const uint8_t *d, uint32_t n) {
 	}
 }
 
+
+// The number after a command, and the optional words after it.
+static bool opt_words(char **a, int k, int from, const char **sig, bool *radio) {
+	*sig = NULL;
+	if (radio) *radio = false;
+	for (int i = from; i < k; i++) {
+		if (!strncmp(a[i], "sig=", 4) && a[i][4]) *sig = a[i] + 4;
+		else if (radio && !strcmp(a[i], "radio")) *radio = true;
+		else return false;
+	}
+	return true;
+}
+
 void fnode_client_input(int id, const uint8_t *d, uint32_t n) {
 	client_t *c = &g_cl[id];
-	char reply[160];
+	char reply[400];
 	// who is it: decided, once, by how the first line ends
 	if (c->mode == CM_UNKNOWN) {
 		for (uint32_t i = 0; i < n; i++) {
@@ -974,19 +1227,20 @@ void fnode_client_input(int id, const uint8_t *d, uint32_t n) {
 		line[ll] = 0;
 		uint32_t used = ll + 1;
 		// Split on spaces with no length cap: a field too long for its use
-		// is refused by that use, AFTER its payload has been consumed --
-		// splitting a long field in two would shift every field after it
-		// and lose the stream's place.
-		char *a[8];
+		// is refused by that use, AFTER its payload has been consumed.
+		char *a[10];
 		int k = 0;
-		for (char *t = strtok(line, " "); t && k < 8; t = strtok(NULL, " ")) a[k++] = t;
+		for (char *t = strtok(line, " "); t && k < 10; t = strtok(NULL, " ")) a[k++] = t;
 		int r;
-		if (k == 7 && !strcmp(a[0], "PUB")) {
+		const char *sig;
+		bool radio;
+		if (k >= 7 && !strcmp(a[0], "PUB")) {
 			char *end;
 			unsigned long len = strtoul(a[6], &end, 10);
 			if (*end || len > FOBJ_PAYLOAD_MAX) { say(c, "ERR bad payload length\n", 23); c->in_len = 0; return; }
 			if (c->in_len < used + len) return;			// the rest of the payload is still coming
-			r = publish(a[1], a[2], a[3], a[4], a[5], c->in + used, (uint32_t)len, reply, sizeof(reply));
+			if (!opt_words(a, k, 7, &sig, &radio)) r = snprintf(reply, sizeof(reply), "ERR after the length: sig=NAME, radio\n");
+			else r = publish(a[1], a[2], a[3], a[4], a[5], c->in + used, (uint32_t)len, sig, radio, reply, sizeof(reply));
 			used += (uint32_t)len;
 			say(c, reply, r);
 		} else if ((k == 3 || k == 4) && !strcmp(a[0], "SUB") && (strlen(a[1]) >= sizeof(c->name) || strlen(a[2]) >= sizeof(c->pattern))) {
@@ -1009,58 +1263,88 @@ void fnode_client_input(int id, const uint8_t *d, uint32_t n) {
 			}
 			r = snprintf(reply, sizeof(reply), "OK subscribed after %u\n", (unsigned)c->acked);
 			say(c, reply, r);
-		} else if (k == 4 && !strcmp(a[0], "MAIL")) {
+		} else if (k >= 4 && !strcmp(a[0], "MAIL")) {
 			char *end;
 			unsigned long len = strtoul(a[3], &end, 10);
 			if (*end || len > FOBJ_PAYLOAD_MAX) { say(c, "ERR bad payload length\n", 23); c->in_len = 0; return; }
 			if (c->in_len < used + len) return;
-			r = send_mail(a[1], a[2], c->in + used, (uint32_t)len, reply, sizeof(reply));
+			if (!opt_words(a, k, 4, &sig, NULL)) r = snprintf(reply, sizeof(reply), "ERR after the length: sig=NAME\n");
+			else r = send_mail(a[1], a[2], c->in + used, (uint32_t)len, sig, reply, sizeof(reply));
 			used += (uint32_t)len;
 			say(c, reply, r);
-		} else if (k == 2 && !strcmp(a[0], "OPEN")) {
-			uint8_t *letter = g_mletter;
+		} else if (k == 2 && (!strcmp(a[0], "OPEN") || !strcmp(a[0], "LOAD"))) {
 			char *end;
 			unsigned long len = strtoul(a[1], &end, 10);
-			if (*end || len > FOBJ_PAYLOAD_MAX) { say(c, "ERR bad payload length\n", 23); c->in_len = 0; return; }
+			if (*end || len > FSTORE_REC_MAX) { say(c, "ERR bad payload length\n", 23); c->in_len = 0; return; }
 			if (c->in_len < used + len) return;
-			int n = fmail_open(letter, FOBJ_PAYLOAD_MAX, c->in + used, (uint32_t)len, &g_mail);
-			used += (uint32_t)len;
-			if (n < 0) say(c, "ERR not a letter to this node, or tampered with\n", 48);
-			else {
-				r = snprintf(reply, sizeof(reply), "OK %d\n", n);
+			if (!strcmp(a[0], "LOAD")) {
+				r = load_record(c->in + used, (uint32_t)len, reply, sizeof(reply));
 				say(c, reply, r);
-				say_raw(c, (const char *)letter, n);
-				crypto_wipe(letter, (size_t)n);
+			} else {
+				uint8_t *letter = g_mletter;
+				int m = len > FOBJ_PAYLOAD_MAX ? -1 : fmail_open(letter, FOBJ_PAYLOAD_MAX, c->in + used, (uint32_t)len);
+				if (m < 0) say(c, "ERR not a letter to this node, or tampered with\n", 48);
+				else {
+					r = snprintf(reply, sizeof(reply), "OK %d\n", m);
+					say(c, reply, r);
+					say_raw(c, (const char *)letter, m);
+					crypto_wipe(letter, (size_t)m);
+				}
 			}
-		} else if (k == 2 && !strcmp(a[0], "LIST")) {
-			// a network's current list, as published: for `fed nodes`, `fed add`
-			int n = -1;
-			for (int i = 0; i < g_cfg.nnetworks; i++) if (!strcmp(g_cfg.networks[i].name, a[1])) n = i;
-			if (n < 0) { r = snprintf(reply, sizeof(reply), "ERR this node does not follow a network called %s\n", a[1]); say(c, reply, r); }
+			used += (uint32_t)len;
+		} else if (k == 2 && (!strcmp(a[0], "LIST") || !strcmp(a[0], "RECORD"))) {
+			// a network's current list: as published (LIST), or its whole
+			// record, signed (RECORD: `fed list save`, for a radio-only node)
+			int nn = -1;
+			for (int i = 0; i < g_cfg.nnetworks; i++) if (!strcmp(g_cfg.networks[i].name, a[1])) nn = i;
+			if (nn < 0) { r = snprintf(reply, sizeof(reply), "ERR this node does not follow a network called %s\n", a[1]); say(c, reply, r); }
 			else {
 				char topic[FOBJ_TOPIC_MAX + 1];
 				fobj_t o;
-				snprintf(topic, sizeof(topic), "%.32s/nodes", g_cfg.networks[n].name);
-				int got = fstore_state_get(topic, g_cfg.networks[n].publisher, "list", g_mobj, FOBJ_MAX);
-				if (got <= 0 || fobj_parse(g_mobj, (uint32_t)got, 0, &o, NULL)) say(c, "OK 0\n", 5);	// none yet
-				else {
+				fsigs_t sg;
+				list_topic(nn, topic, sizeof(topic));
+				int got = fstore_state_get(topic, g_cfg.networks[nn].publisher, "list", g_rec, sizeof(g_rec));
+				if (got <= 0 || fstore_rec_parse(g_rec, (uint32_t)got, 0, &o, &sg)) say(c, "OK 0\n", 5);	// none yet
+				else if (!strcmp(a[0], "RECORD")) {
+					r = snprintf(reply, sizeof(reply), "OK %d\n", got);
+					say(c, reply, r);
+					say_raw(c, (const char *)g_rec, got);
+				} else {
 					r = snprintf(reply, sizeof(reply), "OK %u\n", (unsigned)o.len);
 					say(c, reply, r);
 					say_raw(c, (const char *)o.payload, (int)o.len);
 				}
 			}
 		} else if (k == 2 && !strcmp(a[0], "CANCELLED")) {
-			// was this object cancelled here? (a client that has it already asks)
-			uint8_t id[32];
-			if (!hex32(a[1], id)) say(c, "ERR not an object id\n", 21);
-			else { r = snprintf(reply, sizeof(reply), "OK %s\n", fstore_cancelled(id) ? "yes" : "no"); say(c, reply, r); }
+			uint8_t oid[32];
+			if (!hex32(a[1], oid)) say(c, "ERR not an object id\n", 21);
+			else { r = snprintf(reply, sizeof(reply), "OK %s\n", fstore_cancelled(oid) ? "yes" : "no"); say(c, reply, r); }
+		} else if (k == 3 && !strcmp(a[0], "TRUST")) {
+			// TRUST <network> <alg>:<key>: the publisher key fed.cfg now
+			// names (`fed trust` wrote it there), taken at once
+			r = trust(a[1], a[2], reply, sizeof(reply));
+			say(c, reply, r);
+		} else if (k == 3 && !strcmp(a[0], "SIGN")) {
+			r = sign_again(a[1], a[2], reply, sizeof(reply));
+			say(c, reply, r);
+		} else if (k == 2 && !strcmp(a[0], "COST")) {
+			int s = cost(a[1]);
+			r = s < 0 ? snprintf(reply, sizeof(reply), "OK 0 nosign\n") : snprintf(reply, sizeof(reply), "OK %d sign\n", s);
+			say(c, reply, r);
 		} else if (k == 1 && !strcmp(a[0], "KEY")) {
-			// this node's key, short id and name: a client tells its own
-			// objects from others', and knows its mail topic
-			char h[65], sid[17];
-			fobj_hex(g_pk, 32, h);
-			fobj_short_id(g_pk, sid);
-			r = snprintf(reply, sizeof(reply), "OK %s %s %s\n", h, sid, g_cfg.name[0] ? g_cfg.name : "-");
+			// this node's id, short id, name, key line and algorithms
+			char h[65], sid[17], ln[FKEYS_LINE + 1], algs[160];
+			fbundle_t b;
+			uint32_t bl;
+			const uint8_t *bb = fkeys_bundle(&bl);
+			int m = 0;
+			algs[0] = 0;
+			if (!fbundle_parse(bb, bl, &b))
+				for (int i = 0; i < b.n; i++) m += snprintf(algs + m, sizeof(algs) - (size_t)m, "%s%s", m ? "," : "", b.k[i].name);
+			fobj_hex(fkeys_id(), 32, h);
+			fobj_short_id(fkeys_id(), sid);
+			fkeys_line(ln);
+			r = snprintf(reply, sizeof(reply), "OK %s %s %s %s %s\n", h, sid, g_cfg.name[0] ? g_cfg.name : "-", ln, algs);
 			say(c, reply, r);
 		} else if (k == 2 && !strcmp(a[0], "ACK")) {
 			uint32_t p = (uint32_t)strtoul(a[1], NULL, 10);
@@ -1094,7 +1378,6 @@ void fnode_client_consumed(int id, uint32_t n) {
 	if (!c->out_len) c->out_head = 0;
 }
 
-// -- start, stop, tick --
 
 // -- the radio link (fradio.c) --
 
@@ -1113,10 +1396,6 @@ static bool radio_send(const uint8_t *p, uint32_t n, void *ctx) {
 }
 static uint32_t radio_clock(void *ctx) { (void)ctx; return plat_now(); }
 
-static void cb_stored(const fobj_t *o, void *ctx);
-static bool cb_admit(const fobj_t *o, void *ctx);
-static bool cb_origin(const uint8_t origin[32], const char *topic, void *ctx);
-
 static void radio_start(void) {
 	g_radio_on = false;
 	if (!g_cfg.radio) return;
@@ -1129,9 +1408,10 @@ static void radio_start(void) {
 	c.clock = radio_clock;
 	c.wants = g_cfg.wants;
 	c.origin_ok = cb_origin;
-	c.admit = cb_admit;
+	c.accept = cb_accept_radio;
 	c.stored = cb_stored;
 	fradio_init(&c, g_now_ms);
+	g_radio_src = fradio_source();
 	g_radio_on = true;
 }
 
@@ -1145,10 +1425,12 @@ void fnode_radio_packet(const uint8_t *p, uint32_t n, uint32_t now_ms) {
 	if (g_radio_on) fradio_packet(p, n, now_ms);
 }
 
-int fnode_start(const char *dir, const uint8_t seed[32], char *err, int errlen) {
+// -- start, stop, tick --
+
+int fnode_start(const char *dir, const uint8_t seed[32], unsigned flags, char *err, int errlen) {
 	char p[200], text[8192];
-	uint8_t s[32];
 	snprintf(g_dir, sizeof(g_dir), "%s", dir);
+	g_flags = flags;
 	snprintf(p, sizeof(p), "%s/fed.cfg", dir);
 	int h = plat_open(p, PLAT_READ);
 	if (h < 0) { snprintf(err, (size_t)errlen, "no %s", p); return -1; }
@@ -1156,38 +1438,10 @@ int fnode_start(const char *dir, const uint8_t seed[32], char *err, int errlen) 
 	plat_close(h);
 	text[n > 0 ? n : 0] = 0;
 	if (!fnode_config(text, &g_cfg, err, errlen)) return -1;
-	fmail_keys(&g_mail, seed);
-	// Wanted whatever subscribe: says, since nothing works without them:
-	// every node's info (the mail keys), and in each network this node
-	// follows, its list (membership) and this node's own mail. Following
-	// a network without subscribing to its topics would otherwise break
-	// membership without a word.
-	{
-		uint8_t pk[32], sk64[64], sd[32];
-		char sid[17], need[FNODE_NETWORKS * 2 + 1][FOBJ_TOPIC_MAX + 2];
-		int nn = 0;
-		memcpy(sd, seed, 32);
-		crypto_ed25519_key_pair(sk64, pk, sd);
-		crypto_wipe(sk64, sizeof(sk64));
-		fobj_short_id(pk, sid);
-		if (g_cfg.nnetworks) snprintf(need[nn++], sizeof(need[0]), "fed/node/*");
-		for (int n = 0; n < g_cfg.nnetworks; n++) {
-			snprintf(need[nn++], sizeof(need[0]), "%.32s/nodes", g_cfg.networks[n].name);
-			snprintf(need[nn++], sizeof(need[0]), "%.32s/mail/%s", g_cfg.networks[n].name, sid);
-		}
-		for (int i = 0; i < nn; i++) {
-			char probe[sizeof(need[0])];
-			memcpy(probe, need[i], sizeof(probe));		// the same size: the whole entry, its NUL with it
-			size_t pl = strlen(probe);
-			if (pl && probe[pl - 1] == '*') snprintf(probe + pl - 1, sizeof(probe) - pl + 1, "0000000000000000");
-			if (fsess_wanted(g_cfg.wants, probe)) continue;
-			size_t o = strlen(g_cfg.wants);
-			if (o + strlen(need[i]) + 2 < sizeof(g_cfg.wants))
-				snprintf(g_cfg.wants + o, sizeof(g_cfg.wants) - o, "%s%s", o ? "\n" : "", need[i]);
-		}
-	}
-	memcpy(s, seed, 32);
-	crypto_ed25519_key_pair(g_sk, g_pk, s);		// wipes s
+	// the keys: the id first (no SLH-DSA yet -- its key takes long to
+	// make), then the store, then the whole bundle with the SLH-DSA key
+	// the store holds from before, if it does
+	fkeys_init(seed, false, NULL);
 	snprintf(p, sizeof(p), "%s/store", dir);
 	int so = fstore_open(p, plat_now(), retain_for, 0);
 	if (so == -FSTORE_E_FORMAT) {
@@ -1196,20 +1450,61 @@ int fnode_start(const char *dir, const uint8_t seed[32], char *err, int errlen) 
 		return -1;
 	}
 	if (so < 0) { snprintf(err, (size_t)errlen, "the store in %s would not open", p); return -1; }
+	{
+		uint8_t slh[32];
+		bool have = false;
+		char topic[26];
+		fobj_t o;
+		fsigs_t sg;
+		fbundle_t b;
+		uint16_t kl;
+		const uint8_t *k;
+		fsess_bundle_topic(fkeys_id(), topic);
+		int r = fstore_state_get(topic, fkeys_id(), "keys", g_rec, sizeof(g_rec));
+		if (r > 0 && !fstore_rec_parse(g_rec, (uint32_t)r, 0, &o, &sg) && !fbundle_parse(o.payload, o.len, &b) &&
+				(k = fbundle_key(&b, "slh-dsa-sha2-128s", &kl)) && kl == 32) { memcpy(slh, k, 32); have = true; }
+		if (flags & FNODE_SLH) {
+			if (!have) plat_log("fed: making this node's SLH-DSA key -- once, and it takes a while on a board");
+			fkeys_init(seed, true, have ? slh : NULL);
+		}
+	}
+	// Wanted whatever subscribe: says, since nothing works without them:
+	// every node's keys, and in each network this node follows, its list
+	// (membership) and this node's own mail.
+	{
+		char sid[17], need[FNODE_NETWORKS * 2 + 1][FOBJ_TOPIC_MAX + 2];
+		int nn = 0;
+		fobj_short_id(fkeys_id(), sid);
+		if (g_cfg.nnetworks) snprintf(need[nn++], sizeof(need[0]), "fed/node/*");
+		for (int i = 0; i < g_cfg.nnetworks; i++) {
+			list_topic(i, need[nn++], sizeof(need[0]));
+			snprintf(need[nn++], sizeof(need[0]), "%.32s/mail/%s", g_cfg.networks[i].name, sid);
+		}
+		for (int i = 0; i < nn; i++) {
+			char probe[sizeof(need[0])];
+			memcpy(probe, need[i], sizeof(probe));
+			size_t pl = strlen(probe);
+			if (pl && probe[pl - 1] == '*') snprintf(probe + pl - 1, sizeof(probe) - pl + 1, "0000000000000000");
+			if (fsess_wanted(g_cfg.wants, probe)) continue;
+			size_t o = strlen(g_cfg.wants);
+			if (o + strlen(need[i]) + 2 < sizeof(g_cfg.wants))
+				snprintf(g_cfg.wants + o, sizeof(g_cfg.wants) - o, "%s%s", o ? "\n" : "", need[i]);
+		}
+	}
 	memset(g_slot, 0, sizeof(g_slot));
 	memset(g_cl, 0, sizeof(g_cl));
 	memset(g_lim, 0, sizeof(g_lim));
 	memset(g_haslist, 0, sizeof(g_haslist));
-	fnode_reload_lists();
-	publish_node_info();
+	// a network with no list under the key fed.cfg trusts -- new, or a key
+	// just changed with `fed trust` -- asks every peer from the start
+	if (fnode_reload_lists() < g_cfg.nnetworks) fstore_clear_cursors();
+	publish_bundle();
 	radio_start();
 	return 0;
 }
 
 void fnode_stop(void) {
 	fstore_close();
-	crypto_wipe(g_sk, sizeof(g_sk));
-	crypto_wipe(&g_mail, sizeof(g_mail));
 }
 
 void fnode_tick(uint32_t now_ms) {

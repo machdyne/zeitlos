@@ -36,8 +36,8 @@ reported above the numbers it spoils.
 | SHA-256, per 64-byte block | zfed's object ids; the BBS's passwords; the case for a SHA-256 block |
 | the BBS password hash, 200 and 2000 rounds | the ~5 s login (bbs.md, "Passwords") |
 | SHA-512 and BLAKE2b, 1 KB and 16 KB | what standard Ed25519 hashes; what zfed no longer uses |
-| Ed25519 sign; check of 32 bytes and of 16 KB | signing an object's id rather than its bytes |
-| X25519 | the zfed and SSH handshakes |
+| Ed25519 sign; check of 32 bytes and of 16 KB | signing a short message (zfed signs an object's id) rather than its bytes |
+| X25519 | the SSH and TLS key exchanges, beside ML-KEM-768 |
 | XChaCha20-Poly1305, 1 KB and 16 KB | zfed's session frames |
 | montmul, one 2^255-19 multiply with its transfers, and its parts | whether Ed25519 on the block is worth building |
 | **the SHA-256 block**, through `zsha256.c` as every app now links it: 4 KB, and the password hash | [sha256_hw.md](sha256_hw.md) |
@@ -113,8 +113,7 @@ What they decided:
   16 KB object signed whole costs 1.09 s, its id 0.72 s.
 - **zfed hashes with SHA-256, not BLAKE2b**: per byte, SHA-256 is
   ~690 cycles, BLAKE2b ~1,150.
-- **A signature check is 0.72 s**, a handshake about 1.8 s (two X25519
-  and a check). fed.md's D5 is settled from these.
+- **An Ed25519 check is 0.72 s** in software.
 - **montmul as it is would speed Ed25519 up by at most ~2.6x** on its
   multiplies: 3,450 cycles against software's ~8,900 (worked out from
   X25519). **80% of the 3,450 is moving numbers** and the code around

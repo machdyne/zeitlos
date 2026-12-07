@@ -16,7 +16,6 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "../core/fstore.h"
-#include "../../../ext/monocypher/monocypher-ed25519.h"
 
 extern int plat_quiet;
 
@@ -24,9 +23,9 @@ static int checks, fails;
 #define CK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 static char dir[128];
-static uint8_t sk[4][64];
+static uint8_t org[4][32];
 static uint32_t seqs[4];
-static uint8_t obj[FOBJ_MAX], got[FOBJ_MAX];
+static uint8_t obj[FSTORE_REC_MAX], got[FSTORE_REC_MAX];
 
 // An object: kind, key (state), time, payload size.
 static int make(int who, const char *topic, int state, const char *key, uint64_t time, uint32_t plen, fobj_t *o) {
@@ -40,8 +39,9 @@ static int make(int who, const char *topic, int state, const char *key, uint64_t
 	o->time = time;
 	o->seq = ++seqs[who];
 	o->len = plen;
+	memcpy(o->origin, org[who], 32);
 	for (uint32_t i = 0; i < plen; i++) payload[i] = (uint8_t)(i * 31 + o->seq);
-	return fobj_make(o, payload, sk[who], obj, sizeof(obj));
+	return fobj_make(o, payload, obj, sizeof(obj));
 }
 
 static int put(int who, const char *topic, int state, const char *key, uint64_t time, uint32_t plen, uint32_t now, fobj_t *o, uint32_t *pos) {
@@ -64,11 +64,7 @@ int main(void) {
 	uint32_t now = 1790505386, pos;
 	fobj_t o;
 	plat_quiet = getenv("FSTORE_TEST_LOG") ? 0 : 1;
-	for (int i = 0; i < 4; i++) {
-		uint8_t seed[32], pk[32];
-		memset(seed, 40 + i, 32);
-		crypto_ed25519_key_pair(sk[i], pk, seed);
-	}
+	for (int i = 0; i < 4; i++) memset(org[i], 40 + i, 32);
 	snprintf(dir, sizeof(dir), "/tmp/fstore-test-%d", (int)getpid());
 
 	// -- 1. a fresh store; logs in, back out --
@@ -152,7 +148,7 @@ int main(void) {
 		// this test appended literal backslashes, and so never tested what
 		// it said it did.)
 		char cmd[400];
-		snprintf(cmd, sizeof(cmd), "printf '\\100\\000\\000\\000ZFED1\\ntopic: torn' >> %s.log", file(segname));
+		snprintf(cmd, sizeof(cmd), "printf '\\100\\000\\000\\000ZFED2\\ntopic: torn' >> %s.log", file(segname));
 		fstore_close();
 		sh(cmd);
 		CK(fstore_open(dir, now, NULL, 64) == 0 && fstore_last() == last, "a torn record: not an object");
@@ -165,7 +161,7 @@ int main(void) {
 		// (after the store above wrote over the first torn record: the
 		// scan stops at the first record that is not whole)
 		fstore_close();
-		snprintf(cmd, sizeof(cmd), "printf '\\024\\000\\000\\000ZFED1\\ntopic: xxxxxxxx' >> %s.log", file(segname));
+		snprintf(cmd, sizeof(cmd), "printf '\\024\\000\\000\\000ZFED2\\ntopic: xxxxxxxx' >> %s.log", file(segname));
 		sh(cmd);
 		CK(fstore_open(dir, now, NULL, 64) == 0 && fstore_last() == last, "a torn record whose length fits: still not an object");
 	}
@@ -345,9 +341,9 @@ int main(void) {
 			if (r > 0 && !fobj_parse(got, (uint32_t)r, 0, &q, NULL)) { if (!memcmp(q.id, lg.id, 32)) sent++; else others++; }
 		}
 		CK(sent == 0 && others == 3, "not delivered or relayed; the others are (%d, %d)", sent, others);
-		CK(fstore_cancel(st.id) == 1 && fstore_state_get("net/prof", (sk[1] + 32), "me", got, sizeof(got)) == 0,
+		CK(fstore_cancel(st.id) == 1 && fstore_state_get("net/prof", org[1], "me", got, sizeof(got)) == 0,
 			"a cancelled state object: no longer the current state");
-		CK(fstore_state_get("net/prof", (sk[2] + 32), "me", got, sizeof(got)) > 0, "another origin's, still");
+		CK(fstore_state_get("net/prof", org[2], "me", got, sizeof(got)) > 0, "another origin's, still");
 		uint8_t unknown[32];
 		memset(unknown, 0x5a, 32);
 		CK(fstore_cancel(unknown) == 0 && !fstore_cancelled(unknown), "an id not held: nothing to cancel");
@@ -355,8 +351,8 @@ int main(void) {
 		fobj_t late;
 		put(0, "net/forum", 0, NULL, now + 31 * 86400, 10, now + 31 * 86400, &late, &po);		// a new segment
 		fstore_expire(now + 400 * 86400);
-		CK(fstore_state_get("net/prof", (sk[1] + 32), "me", got, sizeof(got)) == 0 &&
-			fstore_state_get("net/prof", (sk[2] + 32), "me", got, sizeof(got)) > 0,
+		CK(fstore_state_get("net/prof", org[1], "me", got, sizeof(got)) == 0 &&
+			fstore_state_get("net/prof", org[2], "me", got, sizeof(got)) > 0,
 			"its segment expired: the cancelled state gone for good, the other carried forward");
 		fstore_close();
 	}
@@ -395,21 +391,79 @@ int main(void) {
 		put(3, "net/forum", 0, NULL, now + 31 * 86400, 10, now + 31 * 86400, &late, &pl);	// a new segment
 		fstore_expire(now + 400 * 86400);
 		// by day 400 all else has expired: only the state object is left, copied forward
-		CK(fstore_state_get("net/prof", (sk[1] + 32), "me", got, sizeof(got)) > 0 && fstore_first() == fstore_last() &&
+		CK(fstore_state_get("net/prof", org[1], "me", got, sizeof(got)) > 0 && fstore_first() == fstore_last() &&
 			count_for(A) == 0 && count_for(B) == 1,
 			"a state object copied forward keeps its source: still not sent back to A, sent to B");
 		fstore_close();
-		// a store from before sources: refused, and left as it was
+		// a zfed 1 store: refused, and left as it was
 		snprintf(cmd, sizeof(cmd), "rm -rf %s && mkdir -p %s", dir, dir);
 		sh(cmd);
 		uint8_t old[32] = { 'Z', 'S', 'T', '1', 9, 9, 9 }, back[32];
 		FILE *f = fopen(file("store.hdr"), "wb");
 		fwrite(old, 1, 32, f);
 		fclose(f);
-		CK(fstore_open(dir, now, NULL, 64) == -FSTORE_E_FORMAT, "a store from before sources: refused -- not read as another");
+		CK(fstore_open(dir, now, NULL, 64) == -FSTORE_E_FORMAT, "a zfed 1 store: refused -- not read as another");
 		f = fopen(file("store.hdr"), "rb");
 		CK(f && fread(back, 1, 32, f) == 32 && !memcmp(back, old, 32), "and not overwritten as if new");
 		if (f) fclose(f);
+	}
+
+	// -- signatures: a copy that brings more is stored again, merged --
+	{
+		char cmd[300];
+		static uint8_t rec[FSTORE_REC_MAX];
+		uint8_t s1[64], s2[3309], s3[64];
+		fsigs_t sg;
+		fobj_t back;
+		uint32_t p0, p1, p2;
+		snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+		sh(cmd);
+		CK(fstore_open(dir, now, NULL, 64) == 0, "a fresh store, for signatures");
+		memset(s1, 1, sizeof(s1)); memset(s2, 2, sizeof(s2)); memset(s3, 3, sizeof(s3));
+		int n = make(1, "net/forum", 0, NULL, now, 100, &o);
+		memcpy(rec, obj, (size_t)n);
+		CK(fstore_put(rec, (uint32_t)n, now, &p0) == FSTORE_NEW, "an unsigned post");
+		// the same post, signed: stored again, merged, at a new position
+		memset(&sg, 0, sizeof(sg));
+		fsig_add(&sg, "ed25519", s1, 64);
+		int bl = fsig_write(&sg, rec + n, sizeof(rec) - (uint32_t)n);
+		CK(fstore_put(rec, (uint32_t)(n + bl), now, &p1) == FSTORE_MORE && p1 > p0, "the same post with a signature: stored again");
+		CK(fstore_put(rec, (uint32_t)(n + bl), now, &p2) == FSTORE_HAVE, "and once more: nothing new");
+		CK(fstore_put(rec, (uint32_t)n, now, &p2) == FSTORE_HAVE, "an unsigned copy: never replaces the signed one");
+		CK(fstore_next(p0 - 1) == p1 && fstore_next(p1) == 0, "the old copy is superseded: only the new one is sent");
+		// another copy with a different signature: merged with the first
+		memset(&sg, 0, sizeof(sg));
+		fsig_add(&sg, "ml-dsa-65", s2, sizeof(s2));
+		bl = fsig_write(&sg, rec + n, sizeof(rec) - (uint32_t)n);
+		CK(fstore_put(rec, (uint32_t)(n + bl), now, &p2) == FSTORE_MORE && p2 > p1, "a copy with another signature: merged");
+		int g = fstore_get_id(o.id, got, sizeof(got));
+		CK(g > 0 && fstore_rec_parse(got, (uint32_t)g, 0, &back, &sg) == 0 && sg.n == 2 &&
+			!strcmp(sg.s[0].name, "ed25519") && !strcmp(sg.s[1].name, "ml-dsa-65") && !memcmp(back.id, o.id, 32),
+			"by id: the object with both signatures");
+		// a state object, the same way
+		n = make(2, "net/prof", 1, "me", now, 10, &o);
+		memcpy(rec, obj, (size_t)n);
+		CK(fstore_put(rec, (uint32_t)n, now, &p0) == FSTORE_NEW, "a state object, unsigned");
+		memset(&sg, 0, sizeof(sg));
+		fsig_add(&sg, "ed25519", s3, 64);
+		bl = fsig_write(&sg, rec + n, sizeof(rec) - (uint32_t)n);
+		CK(fstore_put(rec, (uint32_t)(n + bl), now, &p1) == FSTORE_MORE, "signed: stored again");
+		g = fstore_state_get("net/prof", org[2], "me", got, sizeof(got));
+		CK(g == n + bl && !memcmp(got, rec, (size_t)g), "the current state is the signed copy");
+		// a crash after the new copy was written, before the old was marked
+		fstore_close();
+		snprintf(cmd, sizeof(cmd), "rm -f %s/ids.tbl %s/state.tbl", dir, dir);
+		sh(cmd);
+		CK(fstore_open(dir, now, NULL, 64) == 0, "tables lost: rebuilt");
+		g = fstore_state_get("net/prof", org[2], "me", got, sizeof(got));
+		CK(g == n + bl, "the signed copy is still the current state");
+		int k = 0;
+		for (uint32_t p = 0; (p = fstore_next(p)); ) k++;
+		CK(k == 2, "two objects to send, each once (%d)", k);
+		// a record whose block is malformed: refused
+		rec[n] = 9;
+		CK(fstore_put(rec, (uint32_t)(n + bl), now, &p2) == -FSTORE_E_OBJ, "a malformed signature block: refused");
+		fstore_close();
 	}
 
 	printf("fstore: %d checks, %d failed\n", checks, fails);

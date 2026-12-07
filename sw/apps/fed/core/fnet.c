@@ -44,6 +44,20 @@ bool fnet_addr_ok(const char *addr) {
 	return port >= 1 && port <= 65535 && q[0] != '0';
 }
 
+// A list of algorithm names: 1-FNET_ALGS strings of a-z 0-9 -.
+static int names(const char *js, int arr, char out[FNET_ALGS][32], int *n) {
+	if (g_tok[arr].type != ZJ_ARRAY || g_tok[arr].size > FNET_ALGS) return -1;
+	int u = arr + 1;
+	*n = 0;
+	for (uint32_t j = 0; j < g_tok[arr].size; j++, u = zjson_next(g_tok, u)) {
+		if (!zjson_str(js, &g_tok[u], out[j], 32) || !out[j][0]) return -1;
+		for (const char *c = out[j]; *c; c++)
+			if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-')) return -1;
+		*n = (int)j + 1;
+	}
+	return 0;
+}
+
 static bool hexkey(const char *s, uint8_t out[32]) {
 	if (strlen(s) != 64) return false;
 	for (int i = 0; i < 64; i++) {
@@ -77,11 +91,16 @@ int fnet_parse(const char *network, const uint8_t *json, uint32_t len, fnet_list
 	int t = arr + 1;
 	for (uint32_t i = 0; i < g_tok[arr].size; i++, t = zjson_next(g_tok, t)) {
 		if (g_tok[t].type != ZJ_OBJECT) FAIL("node %u: not an object", (unsigned)i);
-		int k = zjson_get((const char *)json, g_tok, t, "key");
-		if (k < 0 || !zjson_str((const char *)json, &g_tok[k], buf, sizeof(buf)) || !hexkey(buf, out->key[i]))
-			FAIL("node %u: no key, or not 64 lowercase hex digits", (unsigned)i);
-		for (int j = 0; j < (int)i; j++)
-			if (!memcmp(out->key[j], out->key[i], 32)) FAIL("node %u: the same key as node %d", (unsigned)i, j);
+		int k = zjson_get((const char *)json, g_tok, t, "id");
+		if (k < 0 || !zjson_str((const char *)json, &g_tok[k], buf, sizeof(buf)) || !hexkey(buf, out->id[i]))
+			FAIL("node %u: no id, or not 64 lowercase hex digits", (unsigned)i);
+		k = zjson_get((const char *)json, g_tok, t, "keys");
+		if (k < 0 || !zjson_str((const char *)json, &g_tok[k], buf, sizeof(buf)) || !hexkey(buf, out->pin[i]))
+			FAIL("node %u: no keys (the pin of its keys), or not 64 lowercase hex digits", (unsigned)i);
+		for (int j = 0; j < (int)i; j++) {
+			if (!memcmp(out->id[j], out->id[i], 32)) FAIL("node %u: the same id as node %d", (unsigned)i, j);
+			if (!memcmp(out->pin[j], out->pin[i], 32)) FAIL("node %u: the same keys as node %d", (unsigned)i, j);
+		}
 		int f = zjson_get((const char *)json, g_tok, t, "name");
 		g_names[i][0] = 0;
 		if (f >= 0) {
@@ -121,14 +140,23 @@ int fnet_parse(const char *network, const uint8_t *json, uint32_t len, fnet_list
 				FAIL("\"max_object\" is 512-%d bytes", FOBJ_MAX);
 			out->max_object = (uint32_t)g_tok[m].num;
 		}
-		int su = zjson_get((const char *)json, g_tok, pr, "suite");
-		if (su >= 0) {
-			if (!zjson_str((const char *)json, &g_tok[su], buf, sizeof(buf)) || (strcmp(buf, "hybrid") && strcmp(buf, "classical")))
-				FAIL("\"suite\" is \"hybrid\" or \"classical\"");
-			out->classical = !strcmp(buf, "classical");
+		int rs = zjson_get((const char *)json, g_tok, pr, "require_sig");
+		if (rs >= 0 && names((const char *)json, rs, out->require_sig, &out->nreq))
+			FAIL("\"require_sig\" is a list of up to %d algorithm names", FNET_ALGS);
+		int km = zjson_get((const char *)json, g_tok, pr, "kem");
+		if (km >= 0 && (names((const char *)json, km, out->kem, &out->nkem) || !out->nkem))
+			FAIL("\"kem\" is a list of 1-%d algorithm names", FNET_ALGS);
+		int ra = zjson_get((const char *)json, g_tok, pr, "radio");
+		if (ra >= 0) {
+			if (!zjson_str((const char *)json, &g_tok[ra], buf, sizeof(buf))) FAIL("\"radio\" is \"off\", \"ed25519\" or \"any\"");
+			if (!strcmp(buf, "off")) out->radio = FNET_RADIO_OFF;
+			else if (!strcmp(buf, "ed25519")) out->radio = FNET_RADIO_ED25519;
+			else if (!strcmp(buf, "any")) out->radio = FNET_RADIO_ANY;
+			else FAIL("\"radio\" is \"off\", \"ed25519\" or \"any\"");
 		}
 	}
-	// moderators: optional; each a key and 1-8 patterns inside this network
+	if (!out->nkem) { out->nkem = 1; snprintf(out->kem[0], sizeof(out->kem[0]), "ml-kem-1024"); }
+	// moderators: optional; each an id and 1-8 patterns inside this network
 	int mo = zjson_get((const char *)json, g_tok, 0, "moderators");
 	if (mo >= 0) {
 		if (g_tok[mo].type != ZJ_ARRAY) FAIL("\"moderators\" is not an array");
@@ -136,9 +164,9 @@ int fnet_parse(const char *network, const uint8_t *json, uint32_t len, fnet_list
 		t = mo + 1;
 		for (uint32_t i = 0; i < g_tok[mo].size; i++, t = zjson_next(g_tok, t)) {
 			if (g_tok[t].type != ZJ_OBJECT) FAIL("moderator %u: not an object", (unsigned)i);
-			int k = zjson_get((const char *)json, g_tok, t, "key");
-			if (k < 0 || !zjson_str((const char *)json, &g_tok[k], buf, sizeof(buf)) || !hexkey(buf, out->mod_key[i]))
-				FAIL("moderator %u: no key, or not 64 lowercase hex digits", (unsigned)i);
+			int k = zjson_get((const char *)json, g_tok, t, "id");
+			if (k < 0 || !zjson_str((const char *)json, &g_tok[k], buf, sizeof(buf)) || !hexkey(buf, out->mod_id[i]))
+				FAIL("moderator %u: no id, or not 64 lowercase hex digits", (unsigned)i);
 			int tp = zjson_get((const char *)json, g_tok, t, "topics");
 			if (tp < 0 || g_tok[tp].type != ZJ_ARRAY || g_tok[tp].size < 1 || g_tok[tp].size > 8)
 				FAIL("moderator %u: \"topics\" is 1-8 patterns", (unsigned)i);
@@ -177,9 +205,9 @@ static bool pat_match(const char *pat, size_t pl, const char *topic) {
 	return strlen(topic) == pl && !strncmp(topic, pat, pl);
 }
 
-bool fnet_moderates(const fnet_list_t *l, const uint8_t key[32], const char *topic) {
+bool fnet_moderates(const fnet_list_t *l, const uint8_t id[32], const char *topic) {
 	for (int i = 0; i < l->nmods; i++) {
-		if (memcmp(l->mod_key[i], key, 32)) continue;
+		if (memcmp(l->mod_id[i], id, 32)) continue;
 		for (const char *p = l->mod_pats[i]; *p; ) {
 			const char *e = strchr(p, '\n');
 			size_t pl = e ? (size_t)(e - p) : strlen(p);
@@ -191,22 +219,27 @@ bool fnet_moderates(const fnet_list_t *l, const uint8_t key[32], const char *top
 	return false;
 }
 
-bool fnet_has(const fnet_list_t *l, const uint8_t key[32], const char **addr) {
+bool fnet_has(const fnet_list_t *l, const uint8_t id[32], const char **addr, const uint8_t **pin) {
 	for (int i = 0; i < l->n; i++)
-		if (!memcmp(l->key[i], key, 32)) { if (addr) *addr = l->addr[i]; return true; }
+		if (!memcmp(l->id[i], id, 32)) { if (addr) *addr = l->addr[i]; if (pin) *pin = l->pin[i]; return true; }
 	return false;
 }
 
-bool fnet_find_name(const uint8_t *json, uint32_t len, const char *name, uint8_t key[32]) {
+bool fnet_sig_ok(const fnet_list_t *l, const char *name) {
+	for (int i = 0; i < l->nreq; i++) if (!strcmp(l->require_sig[i], name)) return true;
+	return false;
+}
+
+bool fnet_find_name(const uint8_t *json, uint32_t len, const char *name, uint8_t id[32]) {
 	char buf[FNET_ADDR_MAX + 2];
 	if (zjson_parse((const char *)json, len, g_tok, FNET_TOKENS, NULL) < 1 || g_tok[0].type != ZJ_OBJECT) return false;
 	int arr = zjson_get((const char *)json, g_tok, 0, "nodes");
 	if (arr < 0 || g_tok[arr].type != ZJ_ARRAY) return false;
 	int t = arr + 1;
 	for (uint32_t i = 0; i < g_tok[arr].size; i++, t = zjson_next(g_tok, t)) {
-		int f = zjson_get((const char *)json, g_tok, t, "name"), k = zjson_get((const char *)json, g_tok, t, "key");
+		int f = zjson_get((const char *)json, g_tok, t, "name"), k = zjson_get((const char *)json, g_tok, t, "id");
 		if (f < 0 || k < 0 || !zjson_str((const char *)json, &g_tok[f], buf, sizeof(buf)) || strcmp(buf, name)) continue;
-		return zjson_str((const char *)json, &g_tok[k], buf, sizeof(buf)) && hexkey(buf, key);
+		return zjson_str((const char *)json, &g_tok[k], buf, sizeof(buf)) && hexkey(buf, id);
 	}
 	return false;
 }

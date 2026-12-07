@@ -9,7 +9,8 @@
  * sw/common/zplat.h; files opened briefly, one at a time.
  *
  *   <dir>/store.hdr          the epoch, the watermark (atomic rewrite)
- *   <dir>/seg/XXXXXXXX.log   records: u32 length, the object's bytes
+ *   <dir>/seg/XXXXXXXX.log   records: u32 length, u64 source, the object
+ *                            then its signature block (fsig.h)
  *   <dir>/seg/XXXXXXXX.idx   16-byte header; 12 bytes a record
  *   <dir>/ids.tbl            id -> position: open addressing
  *   <dir>/state.tbl          (topic, origin, key) -> the current object
@@ -21,6 +22,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "fobj.h"
+#include "fsig.h"
+
+// A record: an object, then its signature block.
+#define FSTORE_REC_MAX     (FOBJ_MAX + FSIG_BLOCK_MAX)
 
 #define FSTORE_SEG_BYTES   (1024u * 1024u)		// a new segment past 1 MB ...
 #define FSTORE_SEG_SECONDS (30u * 86400u)		// ... or 30 days
@@ -36,9 +41,10 @@ enum {
 	FSTORE_HAVE = 2,		// already here: nothing to do
 	FSTORE_STALE = 3,		// a state object older than the one we have
 	FSTORE_EXPIRED = 4,		// already past its retention: not stored
+	FSTORE_MORE = 5,		// already here, and it brought signatures we lacked: stored again, at a new position
 };
 enum { FSTORE_E_IO = 1, FSTORE_E_OBJ, FSTORE_E_FULL, FSTORE_E_CORRUPT,
-	FSTORE_E_FORMAT };		// an older store (ZST1, before sources): remove it; peers send it all again
+	FSTORE_E_FORMAT };		// an older store (zfed 1): remove it; peers send it all again
 
 // Opens the store in dir -- making it if it is not there -- and brings it
 // up to date after a crash: records the index lacks are indexed, a torn
@@ -52,27 +58,36 @@ uint64_t fstore_epoch(void);
 uint32_t fstore_last(void);			// the newest position; 0 if empty
 uint32_t fstore_first(void);		// the oldest position still held
 
-// Stores a whole object (n bytes, one object: parsed and checked by the
-// caller -- the signature is the caller's). FSTORE_NEW and its position
-// in *pos, or FSTORE_HAVE / _STALE / _EXPIRED, or -error.
-int fstore_put(const uint8_t *obj, uint32_t n, uint32_t now, uint32_t *pos);
+// Splits a record (exactly n bytes) into its object and its signatures.
+// 0, or -1 if either is malformed. `now` as for fobj_parse().
+int fstore_rec_parse(const uint8_t *rec, uint32_t n, uint64_t now, fobj_t *o, fsigs_t *s);
+
+// Stores a record (n bytes: an object and its signature block, checked by
+// the caller -- every signature in it is one the caller accepts).
+// FSTORE_NEW and its position in *pos; FSTORE_MORE (and *pos) when the
+// object was here and the record adds signatures: the two blocks are
+// merged and the object stored again, the old copy superseded; or
+// FSTORE_HAVE / _STALE / _EXPIRED, or -error.
+int fstore_put(const uint8_t *rec, uint32_t n, uint32_t now, uint32_t *pos);
 
 // The same, marking the object with its SOURCE -- fstore_source() of the
 // peer that delivered it; 0 is "made here". Kept in the index and the log.
-int fstore_put_from(const uint8_t *obj, uint32_t n, uint32_t now, uint64_t src, uint32_t *pos);
+int fstore_put_from(const uint8_t *rec, uint32_t n, uint32_t now, uint64_t src, uint32_t *pos);
 
 // A peer's source tag, for its current epoch: 8 bytes of SHA-256 of its
 // key and epoch, never 0. A new epoch (the peer lost its store) is a NEW
 // source, so what it sent before is sent back to it. No table, no limit.
 uint64_t fstore_source(const uint8_t peer[32], uint64_t epoch);
+// The source the record at pos came from (0: made here, or not held).
+uint64_t fstore_source_of(uint32_t pos);
 
 bool fstore_have(const uint8_t id[32]);
 
-// The current state object for (topic, origin, key), into buf[cap]: its
-// size, 0 if there is none, -error.
+// The current state object for (topic, origin, key), as a record, into
+// buf[cap]: its size, 0 if there is none, -error.
 int fstore_state_get(const char *topic, const uint8_t origin[32], const char *key, uint8_t *buf, uint32_t cap);
 
-// The object at pos into buf[cap]: its size, 0 if the position is not
+// The record at pos into buf[cap]: its size, 0 if the position is not
 // held (expired, or never), -error.
 int fstore_get(uint32_t pos, uint8_t *buf, uint32_t cap);
 

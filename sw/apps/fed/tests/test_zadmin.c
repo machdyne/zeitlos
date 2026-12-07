@@ -170,27 +170,28 @@ static int adm(const char *words, const char *dir) {
 
 int main(int argc, char **argv) {
 	const char *fed = argc > 1 ? argv[1] : "./fed-linux";
-	char dir[] = "/tmp/fed-zadmin-XXXXXX", cmd[600], hex[65], kb[65];
+	char dir[] = "/tmp/fed-zadmin-XXXXXX", cmd[900], kb[200], pubkey[120];
 	if (!k_install()) { printf("zadmin: skipped (cannot map page 0 -- vm.mmap_min_addr)\n"); return 0; }
 	signal(SIGPIPE, SIG_IGN);
 	if (!mkdtemp(dir)) return 1;
 	char bdir[340];
 	snprintf(bdir, sizeof(bdir), "%s/b", dir);
-	snprintf(cmd, sizeof(cmd), "mkdir -p %s && %s --dir %s --print-key >/dev/null && %s --dir %s --print-key > %s/kb", bdir, fed, dir, fed, bdir, dir);
+	// this node's seed made by the Linux fed (the same file), beta's key
+	// line, and a publisher key -- the one the Linux fed here holds
+	snprintf(cmd, sizeof(cmd), "mkdir -p %s && %s --dir %s key >/dev/null && %s --dir %s key | sed -n 2p > %s/kb && "
+		"%s --dir %s publisher keygen | grep '^slh-dsa' > %s/pk", bdir, fed, dir, fed, bdir, dir, fed, dir, dir);
 	if (system(cmd)) return 1;
 	snprintf(cmd, sizeof(cmd), "%s/kb", dir);
 	FILE *f = fopen(cmd, "r"); if (!f || !fgets(kb, sizeof(kb), f)) return 1; fclose(f);
+	kb[strcspn(kb, "\n")] = 0;
+	snprintf(cmd, sizeof(cmd), "%s/pk", dir);
+	f = fopen(cmd, "r"); if (!f || !fgets(pubkey, sizeof(pubkey), f)) return 1; fclose(f);
+	pubkey[strcspn(pubkey, "\n")] = 0;
 	snprintf(cmd, sizeof(cmd), "%s/node.key", dir);
 	f = fopen(cmd, "rb"); if (!f || fread(kv_seed, 1, 32, f) != 32) return 1; fclose(f);
-	{	// from a copy: crypto_ed25519_key_pair() wipes the seed it is given
-		uint8_t sk[64], pk[32], seed[32];
-		memcpy(seed, kv_seed, 32);
-		crypto_ed25519_key_pair(sk, pk, seed);
-		fobj_hex(pk, 32, hex);
-	}
 	snprintf(cmd, sizeof(cmd), "%s/fed.cfg", dir);
 	f = fopen(cmd, "w");
-	fprintf(f, "name: alpha\nsubscribe: t/*\nnetwork: t %s\n", hex);
+	fprintf(f, "name: alpha\nsubscribe: t/*\nnetwork: t %s\n", pubkey);
 	fclose(f);
 	snprintf(g_sock_path, sizeof(g_sock_path), "%s/fed.sock", dir);
 	pid_t pid = fork();
@@ -199,19 +200,43 @@ int main(int argc, char **argv) {
 	plat_quiet = 1;
 
 	int rc = adm("key", dir);
-	CK(rc == 0 && strstr(said, "PUBLIC key") && strstr(said, hex) && strstr(said, "key/value store"),
-		"run fed key: the public key, on the posix terminal; the private one only named (%s)", said);
+	CK(rc == 0 && strstr(said, "key line") && strstr(said, "zfed2:") && strstr(said, "Fingerprint") && strstr(said, "key/value store"),
+		"run fed key: the key line, on the posix terminal; the private key only named (%s)", said);
+	{
+		// the same line the Linux fed gives for the same seed
+		char mine[200] = "";
+		snprintf(cmd, sizeof(cmd), "%s --dir %s key | sed -n 2p", fed, dir);
+		FILE *q = popen(cmd, "r");
+		if (q && fgets(mine, sizeof(mine), q)) mine[strcspn(mine, "\n")] = 0;
+		if (q) pclose(q);
+		CK(mine[0] && strstr(said, mine), "the same key line as the Linux fed's, for the same seed");
+	}
 	CK(strstr(said, "\r\n") != NULL, "lines end \\r\\n, as a terminal wants");
 
 	rc = adm("nodes", dir);
 	CK(rc == 0 && strstr(said, "no list yet"), "run fed nodes: none yet (%s)", said);
 
-	char words[300];
-	kb[64] = 0;
+	char words[1000];
 	snprintf(words, sizeof(words), "add beta %s sysop=bob", kb);
 	rc = adm(words, dir);
-	CK(rc == 0 && strstr(said, "published: t now has 2 nodes") && strstr(said, "as alpha"),
-		"run fed add beta ...: the first list, published through the real fed (%s)", said);
+	CK(rc == 2, "run fed add beta <key line>: longer than a launch argument -- refused, nothing done");
+	{
+		// the way on a board: the list in a file, then `run fed list publish`
+		char me[200] = "";
+		snprintf(cmd, sizeof(cmd), "%s --dir %s key | sed -n 2p", fed, dir);
+		FILE *q = popen(cmd, "r");
+		if (q && fgets(me, sizeof(me), q)) me[strcspn(me, "\n")] = 0;
+		if (q) pclose(q);
+		snprintf(cmd, sizeof(cmd), "%s/l.json", dir);
+		FILE *lf = fopen(cmd, "w");
+		fprintf(lf, "{\"network\":\"t\",\"nodes\":[{\"id\":\"%.64s\",\"keys\":\"%.64s\",\"name\":\"alpha\"},"
+			"{\"id\":\"%.64s\",\"keys\":\"%.64s\",\"name\":\"beta\",\"sysop\":\"bob\"}]}", me + 6, me + 71, kb + 6, kb + 71);
+		fclose(lf);
+		snprintf(words, sizeof(words), "list publish t %s", cmd);
+		rc = adm(words, dir);
+	}
+	CK(rc == 0 && strstr(said, "published: t now has 2 nodes"),
+		"run fed list publish: the list, published through the real fed (%s)", said);
 	rc = adm("nodes", dir);
 	CK(rc == 0 && strstr(said, "beta") && strstr(said, "bob") && strstr(said, "(this node)"), "run fed nodes: both (%s)", said);
 	// and the real fed agrees
@@ -225,7 +250,7 @@ int main(int argc, char **argv) {
 	rc = adm("remove beta", dir);
 	CK(rc == 0 && strstr(said, "now has 1 node"), "run fed remove beta (%s)", said);
 	rc = adm("add gamma 0123", dir);
-	CK(rc == 1 && strstr(said, "not a public key"), "a bad key: refused, and said why (%s)", said);
+	CK(rc == 1 && strstr(said, "not a key line"), "not a key line: refused, and said why (%s)", said);
 
 	kill(pid, SIGTERM);
 	waitpid(pid, NULL, 0);

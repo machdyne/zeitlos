@@ -186,14 +186,14 @@ int main(void) {
 		char payload[300], obj[1200], line[40];
 		int pl = snprintf(payload, sizeof(payload), "{\"from\":\"carol\",\"subject\":\"Hello\",\"date\":%u,\"body\":\"from far away\"}",
 			(unsigned)plat_now());
-		int ol = snprintf(obj, sizeof(obj), "ZFED1\ntopic: t/forum/general\ntype: bbs.post\nformat: json\nkind: log\n"
-			"origin: %s\ntime: %u\nseq: 1\nlen: %d\n\n%s\nsig: %0128d\n", other, (unsigned)plat_now(), pl, payload, 0);
+		int ol = snprintf(obj, sizeof(obj), "ZFED2\ntopic: t/forum/general\ntype: bbs.post\nformat: json\nkind: log\n"
+			"origin: %s\ntime: %u\nseq: 1\nlen: %d\n\n%s", other, (unsigned)plat_now(), pl, payload);
 		char hello[200];
 		snprintf(hello, sizeof(hello), "OK %s alpha\nOK subscribed after 0\n", self);
 		mark = nout;
 		deliver_data(FED, 1, hello);
 		steps(1);
-		int ln = snprintf(line, sizeof(line), "OBJ 7 %d\n", ol);
+		int ln = snprintf(line, sizeof(line), "OBJ 7 %d unsigned\n", ol);
 		static char first[1300];
 		memcpy(first, line, (size_t)ln);
 		memcpy(first + ln, obj, 100);
@@ -329,8 +329,8 @@ int main(void) {
 
 	// -- 9. fed restarted on the SAME pid: it looks alive -- its silence tells --
 	{
-		char key[200];
-		snprintf(key, sizeof(key), "OK %s 0123456789abcdef alpha\n", self);
+		char key[400];
+		snprintf(key, sizeof(key), "OK %s 0123456789abcdef alpha zfed2:%s:%s ed25519,ml-dsa-65,ml-kem-1024\n", self, self, self);
 		// a fresh link, nothing outstanding: fed closes, the BBS comes back,
 		// its KEY and SUB answered
 		deliver(FED, Z_PORT_CLOSE, 3, z_obj_none());
@@ -339,7 +339,7 @@ int main(void) {
 		steps(2);
 		deliver(FED, Z_PORT_CONNECTED, 0, z_obj_uint32(4));
 		steps(2);
-		char hello[260];
+		char hello[600];
 		snprintf(hello, sizeof(hello), "%sOK subscribed after 9\n", key);
 		deliver_data(FED, 4, hello);
 		steps(2);
@@ -373,8 +373,8 @@ int main(void) {
 
 	// -- 10. a forum given a topic later: its history, once --
 	{
-		char key[200], hello[260], p[160], topics[400];
-		snprintf(key, sizeof(key), "OK %s 0123456789abcdef alpha\n", self);
+		char key[400], hello[600], p[160], topics[400];
+		snprintf(key, sizeof(key), "OK %s 0123456789abcdef alpha zfed2:%s:%s ed25519,ml-dsa-65,ml-kem-1024\n", self, self, self);
 		snprintf(hello, sizeof(hello), "%sOK subscribed after 20\n", key);
 		deliver_data(FED, 5, hello);
 		steps(2);
@@ -405,11 +405,11 @@ int main(void) {
 		char payload[300], obj[1200], line[40];
 		int pl = snprintf(payload, sizeof(payload), "{\"from\":\"dave\",\"subject\":\"Old news\",\"date\":%u,\"body\":\"from before\"}",
 			(unsigned)plat_now());
-		int ol = snprintf(obj, sizeof(obj), "ZFED1\ntopic: t/forum/news\ntype: bbs.post\nformat: json\nkind: log\n"
-			"origin: %s\ntime: %u\nseq: 2\nlen: %d\n\n%s\nsig: %0128d\n", other, (unsigned)plat_now(), pl, payload, 0);
+		int ol = snprintf(obj, sizeof(obj), "ZFED2\ntopic: t/forum/news\ntype: bbs.post\nformat: json\nkind: log\n"
+			"origin: %s\ntime: %u\nseq: 2\nlen: %d\n\n%s", other, (unsigned)plat_now(), pl, payload);
 		deliver_data(FED, 6, hello);
 		steps(1);
-		int ln = snprintf(line, sizeof(line), "OBJ 3 %d\n", ol);
+		int ln = snprintf(line, sizeof(line), "OBJ 3 %d ml-dsa-65\n", ol);
 		static char whole[1400];
 		memcpy(whole, line, (size_t)ln);
 		memcpy(whole + ln, obj, (size_t)ol);
@@ -451,7 +451,7 @@ int main(void) {
 		deliver(FED, Z_PORT_CONNECTED, 0, z_obj_uint32(8));
 		steps(2);
 		mark = nout;
-		char refused[260];
+		char refused[600];
 		snprintf(refused, sizeof(refused), "%sERR ?\n", key);
 		deliver_data(FED, 8, refused);
 		steps(2);

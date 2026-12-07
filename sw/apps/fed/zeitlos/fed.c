@@ -20,9 +20,10 @@
  * are 0x40000000 + a slot, well away from the small numbers net gives
  * its sockets, and a message is matched by sender AND tag.
  *
- * The node key is the flash key/value store's apps.fed.nodekey, made
+ * The node's seed is the flash key/value store's apps.fed.nodekey, made
  * from the TRNG on first start; without a seeded TRNG, fed does not
- * start (docs/fed.md, "Identity").
+ * start (docs/fed.md, "Node keys"). Its SLH-DSA key is offered only
+ * with the SHA-256 block: signing without it takes half an hour.
  *
  * The radio: with radio: in fed.cfg, fed is a client of mesh0 -- the
  * mesh app, which alone speaks Meshtastic (docs/mesh_app.md, "mesh0") --
@@ -44,10 +45,11 @@
 #include "../core/fnode.h"
 #include "../core/fobj.h"
 #include "../core/fadmin.h"
+#include "../core/fkeys.h"
+#include "../../../common/zsoc.h"
 #include "../../../common/zwin.h"			// z_launch_arg_take()
 #include "../../posix/posix.h"				// PX_STDOUT_TAG
 #include "../../../ext/monocypher/monocypher.h"
-#include "../../../ext/monocypher/monocypher-ed25519.h"
 
 #define NODEKEY_KEY  "apps.fed.nodekey"
 #define SEND_CHUNK   512				// eight in flight: 4 KB of heap a connection at most
@@ -504,14 +506,24 @@ static bool node_seed(uint8_t seed[32]) {
 	return true;
 }
 
+// SLH-DSA signing in reasonable time: the SHA-256 block (docs/sha256_hw.md).
+// (On the host, where tests/test_zfed.c runs this file, there is none.)
+static bool fast_sha256(void) {
+#ifdef __riscv
+	return z_soc_has_feature2(Z_FEATURE2_SHA256);
+#else
+	return false;
+#endif
+}
+
 // Starts the node: the key, the core, the name. False, having said why.
 static bool fed_start(const char *dir) {
 	uint8_t seed[32];
-	char err[160], h[65], name[24];
+	char err[160], h[FKEYS_LINE + 1], name[24];
 	if (!node_seed(seed)) return false;
 	fnode_set_resolver(resolve_literal);
 	fnode_radio_attach(mesh_send, NULL);		// a radio: in fed.cfg uses it
-	if (fnode_start(dir, seed, err, sizeof(err))) {
+	if (fnode_start(dir, seed, fast_sha256() ? FNODE_SLH : 0, err, sizeof(err))) {
 		memset(seed, 0, sizeof(seed));
 		printf("fed: %s\n", err);
 		return false;
@@ -522,10 +534,9 @@ static bool fed_start(const char *dir) {
 		return false;
 	}
 	for (int i = 0; i < FNODE_PEERS; i++) peer_ip[i] = 0;
-	fobj_hex(fnode_public_key(), 32, h);
-	// the key on a line of its own: 64 characters copy whole from an
-	// 80-column console; `run fed key` says the same
-	printf("fed: running as %s; its public key:\n%s\n", name, h);
+	fkeys_line(h);
+	// the key line on a line of its own; `run fed key` says the same
+	printf("fed: running as %s; its key line:\n%s\n", name, h);
 	return true;
 }
 
@@ -618,17 +629,52 @@ static int zt_request(const char *req, const uint8_t *payload, int plen, char *l
 	return want > 0 && g_dlen >= want ? want : 0;
 }
 
-// The PUBLIC key -- the node's key made first if there is none yet
-// (node_seed(): only from a seeded random source), so that `run fed key`
-// is the first command of a new node.
-static bool zt_public_key(uint8_t pk[32], void *ctx) {
-	uint8_t seed[32], sk[64];
+// The seed -- made first if there is none yet (node_seed(): only from a
+// seeded random source), so that `run fed key` is the first command of a
+// new node.
+static bool zt_seed(uint8_t seed[32], void *ctx) { (void)ctx; return node_seed(seed); }
+
+static bool zt_write_cfg(const char *text, void *ctx) {
+	char p[Z_CFG_VAL_MAX + 16];
 	(void)ctx;
-	if (!node_seed(seed)) return false;
-	crypto_ed25519_key_pair(sk, pk, seed);
-	crypto_wipe(seed, sizeof(seed));
-	crypto_wipe(sk, sizeof(sk));
-	return true;
+	snprintf(p, sizeof(p), "%s/fed.cfg", g_adir);
+	int h = plat_open(p, PLAT_CREATE);
+	if (h < 0) return false;
+	int n = (int)strlen(text);
+	bool ok = plat_write(h, text, n) == n && plat_sync(h);
+	plat_close(h);
+	return ok;
+}
+
+static bool zt_write_secret(const char *name, const char *text, void *ctx) {
+	char p[Z_CFG_VAL_MAX + 40];
+	(void)ctx;
+	snprintf(p, sizeof(p), "%s/%s", g_adir, name);
+	if (plat_size(p) >= 0) return false;			// never over one there already
+	int h = plat_open(p, PLAT_CREATE);
+	if (h < 0) return false;
+	int n = (int)strlen(text);
+	bool ok = plat_write(h, text, n) == n && plat_write(h, "\n", 1) == 1 && plat_sync(h);
+	plat_close(h);
+	return ok;
+}
+
+static int zt_read_file(const char *path, uint8_t *buf, int cap, void *ctx) {
+	(void)ctx;
+	int h = plat_open(path, PLAT_READ);
+	if (h < 0) return -1;
+	int n = plat_read(h, buf, cap);
+	plat_close(h);
+	return n;
+}
+
+static bool zt_write_file(const char *path, const uint8_t *buf, int n, void *ctx) {
+	(void)ctx;
+	int h = plat_open(path, PLAT_CREATE);
+	if (h < 0) return false;
+	bool ok = plat_write(h, buf, n) == n && plat_sync(h);
+	plat_close(h);
+	return ok;
 }
 
 static bool zt_read_cfg(char *text, int cap, void *ctx) {
@@ -658,10 +704,30 @@ static int run_admin(const char *arg, const char *dir) {
 	uint32_t pid;
 	snprintf(words, sizeof(words), "%s", arg);
 	snprintf(g_adir, sizeof(g_adir), "%s", dir);
+	// a launch argument holds Z_WM_ARG_MAX - 1 characters: a key line (135)
+	// does not fit beside a command. Said, rather than acted on cut short.
+	if (strlen(arg) >= Z_WM_ARG_MAX - 1) {
+		printf("fed: that command is longer than `run` takes here (%d characters) and was cut short -- nothing done.\n"
+			"A list with new nodes in it: write it in a file, then `run fed list publish NETWORK FILE`;\n"
+			"or run `fed add` where the publisher key is kept, on Linux.\n", Z_WM_ARG_MAX - 1);
+		return 2;
+	}
 	for (char *w = strtok(words, " \t"); w && argc < 12; w = strtok(NULL, " \t")) argv[argc++] = w;
 	if (z_pid_lookup("posix0", &pid) && pid && z_port_connect_arg(&g_out, pid, z_obj_str(PX_STDOUT_TAG)) == Z_OK) g_out_on = true;
-	fadmin_io_t io = { zt_request, zt_public_key, zt_read_cfg, zt_out,
-		"the flash key/value store, " NODEKEY_KEY, "run fed", "stop it, and run fed", NULL };
+	fadmin_io_t io;
+	memset(&io, 0, sizeof(io));
+	io.request = zt_request;
+	io.seed = zt_seed;
+	io.slh = fast_sha256();
+	io.read_cfg = zt_read_cfg;
+	io.write_cfg = zt_write_cfg;
+	io.write_secret = zt_write_secret;
+	io.read_file = zt_read_file;
+	io.write_file = zt_write_file;
+	io.out = zt_out;
+	io.private_key_where = "the flash key/value store, " NODEKEY_KEY;
+	io.how_to_start = "run fed";
+	io.how_to_restart = "stop it, and run fed";
 	int rc = fadmin(&io, NULL, argc, argv);
 	if (g_out_on) {
 		for (int i = 0; i < 100 && g_out.pending_count; i++) { adm_pump(); z_proc_wait(1); }	// let it all arrive
@@ -681,7 +747,8 @@ int main(void) {
 		while (arg[k] && arg[k] != ' ' && k < 15) { first[k] = arg[k]; k++; }
 		first[k] = 0;
 		if (fadmin_is_command(first)) return run_admin(arg, dir);
-		printf("fed: '%s'? -- run fed [key | nodes | add NAME KEY | set NAME ... | remove NAME]\n", first);
+		printf("fed: '%s'? -- run fed [key | nodes | add NAME KEY-LINE | set NAME ... | remove NAME | publisher keygen |"
+			" trust NETWORK KEY | list save|load|publish ...]\n", first);
 		return 2;
 	}
 	if (!fed_start(dir)) return 1;

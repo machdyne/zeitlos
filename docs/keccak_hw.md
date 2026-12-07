@@ -20,10 +20,10 @@ say) and adding the line.
 
 Measured in software on the board: one permutation **169,336 cycles
 (3.5 ms)** -- 64-bit lanes on a 32-bit CPU with no data cache -- and
-51-61% of each ML-KEM-768 operation ([mlkem.md](mlkem.md)). ML-DSA and
-SLH-DSA verification, the post-quantum signatures zfed's migration plan
-points to ([fed.md](fed.md#quantum-computers)), are mostly or almost
-all Keccak, once per object checked.
+51-61% of each ML-KEM-768 operation ([mlkem.md](mlkem.md)). ML-DSA
+verification -- a signature zfed's posts may carry
+([fed.md](fed.md#quantum-computers)) -- is mostly Keccak, once per
+object checked. (SLH-DSA is SHA-256: [sha256_hw.md](sha256_hw.md).)
 
 ## Shape
 

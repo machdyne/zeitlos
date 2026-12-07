@@ -21,10 +21,10 @@ reference predates: every coefficient of an encapsulation key below q,
 and a decapsulation key's copy of H(ek) right.
 
 **Why**: a session recorded today could be decrypted by a quantum
-computer later. zfed's handshake is hybrid -- X25519 and ML-KEM-768
-together, secure while either holds ([fed.md](fed.md#quantum-computers)).
-The same code can serve TLS's X25519MLKEM768 in `web` and OpenSSH's
-`mlkem768x25519-sha256` in `net` and netserve later.
+computer later. ML-KEM-768 serves TLS's X25519MLKEM768 in `web`
+([tls.md](tls.md)) and OpenSSH's `mlkem768x25519-sha256` in `netx` and
+netserve ([ssh.md](ssh.md)), where those standards name it. zfed uses
+ML-KEM-1024 (below, and [fed.md](fed.md#quantum-computers)).
 
 ## ML-KEM-1024
 
@@ -104,9 +104,11 @@ LUTs.
 | decapsulation (with the key check) | 361 ms | ~51% |
 | one Keccak-f[1600] permutation | 3.5 ms (169,336 cycles) | |
 
-A zfed handshake adds ~0.61 s for the initiator (key generation and
-decapsulation) and ~0.28 s for the responder: once per session, so
-software is fine. The permutation is the outlier -- 64-bit lanes on a
+For ML-768, a key exchange costs the side that makes the key ~0.61 s
+(key generation and decapsulation) and the other ~0.28 s: once per
+session, so software is fine. (zfed's, with ML-KEM-1024 and a fresh key
+for forward secrecy, is about three times that: [fed.md](fed.md),
+"Sessions".) The permutation is the outlier -- 64-bit lanes on a
 32-bit CPU with no data cache -- and it is what ML-DSA and SLH-DSA
 verification are mostly made of, once per object. **The Keccak block**
 (docs/keccak_hw.md) roughly halves each operation on Sergei ML2, and

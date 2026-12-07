@@ -27,6 +27,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "fobj.h"
+#include "fsig.h"
 
 #define FRADIO_PKT        233			// a Meshtastic packet's payload
 #define FRADIO_ID         16
@@ -50,7 +51,8 @@ typedef struct {
 	// the checks a session makes (fsess.h): may be NULL
 	const char *wants;
 	bool (*origin_ok)(const uint8_t origin[32], const char *topic, void *ctx);
-	bool (*admit)(const fobj_t *o, void *ctx);
+	// its signatures checked, those that fail dropped; false refuses it
+	bool (*accept)(const fobj_t *o, fsigs_t *sigs, void *ctx);
 	void (*stored)(const fobj_t *o, void *ctx);
 	void *ctx;
 } fradio_cfg_t;
@@ -67,6 +69,7 @@ void fradio_up(bool up);				// the radio came up, or went down
 bool fradio_is_up(void);
 void fradio_packet(const uint8_t *p, uint32_t n, uint32_t now_ms);
 void fradio_poll(uint32_t now_ms);		// announce, ask again, send the next packet
+uint64_t fradio_source(void);			// the store's source tag for what came over the air
 const fradio_stats_t *fradio_stats(void);
 
 #endif

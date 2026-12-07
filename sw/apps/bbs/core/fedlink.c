@@ -307,7 +307,7 @@ static void names_from_list(const char *js, uint32_t len) {
 	fl_nnames = 0;
 	int t = arr + 1;
 	for (uint32_t i = 0; i < fl_tok[arr].size && fl_nnames < NAMES_MAX; i++, t = zjson_next(fl_tok, t)) {
-		int k = zjson_get(js, fl_tok, t, "key"), nm = zjson_get(js, fl_tok, t, "name");
+		int k = zjson_get(js, fl_tok, t, "id"), nm = zjson_get(js, fl_tok, t, "name");
 		char key[70], name[40];
 		if (k < 0 || nm < 0 || !zjson_str(js, &fl_tok[k], key, sizeof(key)) || strlen(key) != 64 ||
 				!zjson_str(js, &fl_tok[nm], name, sizeof(name))) continue;
@@ -620,15 +620,16 @@ static void reply_line(const char *l) {
 	fl_wait_since = plat_ms();					// the next one waits from now
 	bool ok = !strncmp(l, "OK", 2);
 	if (req == Q_KEY && ok && strlen(l) >= 67) {
-		// OK <key> <short id> <name>
+		// OK <id> <short id> <name> <key line> <algorithms>
 		memcpy(fl_self, l + 3, 64); fl_self[64] = 0;
 		if (strlen(l) >= 84 && l[67] == ' ') {
 			memcpy(fl_sid, l + 68, 16); fl_sid[16] = 0;
 			// this node's name: whole, or not at all -- a cut name is another
 			// name, and it decides what is a letter here (mail_to_check())
-			const char *nm = l[84] == ' ' && strcmp(l + 85, "-") ? l + 85 : "";
-			size_t nl = strlen(nm);
-			if (nl < sizeof(fl_node)) memcpy(fl_node, nm, nl + 1); else fl_node[0] = 0;
+			const char *nm = l[84] == ' ' ? l + 85 : "";
+			size_t nl = strcspn(nm, " ");
+			if (nl == 1 && nm[0] == '-') nl = 0;
+			if (nl < sizeof(fl_node)) { memcpy(fl_node, nm, nl); fl_node[nl] = 0; } else fl_node[0] = 0;
 		}
 	}
 	else if (req == Q_SUB && !ok && fl_hist[0]) {
@@ -716,7 +717,7 @@ void bbs_fed_input(const uint8_t *d, uint32_t n) {
 		uint8_t *nl = memchr(fl_in, '\n', fl_in_len);
 		if (!nl) return;
 		uint32_t ll = (uint32_t)(nl - fl_in);
-		char line[160];
+		char line[512];								// KEY's answer carries the key line: ~300
 		if (ll >= sizeof(line)) { bbs_logf("fed: a line too long -- the link is reset"); bbs_fed_up(false); return; }
 		memcpy(line, fl_in, ll);
 		line[ll] = 0;

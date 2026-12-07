@@ -20,8 +20,7 @@
 #include "../core/fradio.h"
 #include "../core/fstore.h"
 #include "../core/fobj.h"
-#include "../../../ext/monocypher/monocypher.h"
-#include "../../../ext/monocypher/monocypher-ed25519.h"
+#include "../core/fkeys.h"
 
 static int checks, fails;
 #define CK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -29,7 +28,7 @@ static int checks, fails;
 #define NODES 3
 #define PER   3				// objects each node publishes (small enough)
 
-static uint8_t sk[NODES + 1][64], pk[NODES + 1][32];	// the last: a stranger
+static uint8_t seed[NODES + 1][32], id_[NODES + 1][32], ed[NODES + 1][32];	// the last: a stranger
 
 static uint32_t now_ms(void) {
 	struct timespec t;
@@ -48,14 +47,33 @@ static bool radio_send(const uint8_t *p, uint32_t n, void *ctx) {
 static uint32_t clock_s(void *ctx) { (void)ctx; return (uint32_t)time(NULL); }
 static bool members(const uint8_t origin[32], const char *topic, void *ctx) {
 	(void)topic; (void)ctx;
-	for (int i = 0; i < NODES; i++) if (!memcmp(origin, pk[i], 32)) return true;
+	for (int i = 0; i < NODES; i++) if (!memcmp(origin, id_[i], 32)) return true;
 	return false;
 }
 
-static int make(int who, uint32_t plen, uint32_t seq, uint8_t *obj, uint8_t id[32]) {
-	static uint8_t payload[4000];
+// The node's check, cut down: Ed25519 signatures checked against the
+// origin's key, a bad one dropped; a radio post only.
+static bool check(const fobj_t *o, fsigs_t *sg, void *ctx) {
+	fsigs_t keep;
+	(void)ctx;
+	memset(&keep, 0, sizeof(keep));
+	for (int i = 0; i < sg->n; i++)
+		for (int j = 0; j < NODES; j++)
+			if (!memcmp(o->origin, id_[j], 32) && fsig_check(sg->s[i].name, ed[j], 32, o->origin, o->id, sg->s[i].sig, sg->s[i].len))
+				fsig_add(&keep, sg->s[i].name, sg->s[i].sig, sg->s[i].len);
+	*sg = keep;
+	return o->radio;
+}
+
+// A post of who's: marked for radio or not, signed with `sig` (or not).
+static int make(int who, uint32_t plen, uint32_t seq, uint8_t *obj, uint8_t id[32], bool radio, const char *sig) {
+	static uint8_t payload[4000], sb[4000];
 	fobj_t o;
+	fsigs_t sg;
 	memset(&o, 0, sizeof(o));
+	memset(&sg, 0, sizeof(sg));
+	o.radio = radio;
+	memcpy(o.origin, id_[who], 32);
 	snprintf(o.topic, sizeof(o.topic), "t/forum/general");
 	snprintf(o.type, sizeof(o.type), "bbs.post");
 	o.format = FOBJ_BYTES;
@@ -64,17 +82,21 @@ static int make(int who, uint32_t plen, uint32_t seq, uint8_t *obj, uint8_t id[3
 	o.seq = seq;
 	o.len = plen;
 	for (uint32_t i = 0; i < plen; i++) payload[i] = (uint8_t)(i * 13 + seq + who);
-	int n = fobj_make(&o, payload, sk[who], obj, FOBJ_MAX);
-	fobj_t q;
-	fobj_parse(obj, (uint32_t)n, 0, &q, NULL);
-	memcpy(id, q.id, 32);
+	int n = fobj_make(&o, payload, obj, FOBJ_MAX);
+	memcpy(id, o.id, 32);
+	if (sig) {
+		fkeys_init(seed[who], false, NULL);
+		uint32_t l = fkeys_sign(sig, o.id, sb, sizeof(sb));
+		fsig_add(&sg, sig, sb, (uint16_t)l);
+		n += fsig_write(&sg, obj + n, FSTORE_REC_MAX - (uint32_t)n);
+	}
 	return n;
 }
 
 // Runs node `me` for `secs`; then writes to `rep`: the ids it holds (32
 // bytes each), a zero id, then its stats.
 static void node(int me, int sock, int rep, const char *dir, int secs, uint32_t max_obj) {
-	static uint8_t obj[FOBJ_MAX];
+	static uint8_t obj[FSTORE_REC_MAX];
 	uint8_t id[32];
 	uint32_t pos;
 	g_sock = sock;
@@ -84,13 +106,19 @@ static void node(int me, int sock, int rep, const char *dir, int secs, uint32_t 
 	if (fstore_open(dir, (uint32_t)time(NULL), NULL, 64)) _exit(3);
 	// what it publishes -- and tells the air, so it knows whose each id is
 	static const uint32_t sizes[PER] = { 150, 700, 1500 };
-	for (int i = 0; i < PER; i++) {
-		int n = make(me, sizes[i], (uint32_t)i + 1, obj, id);
+	for (int i = 0; i < PER; i++) {						// radio posts: unsigned, or Ed25519
+		int n = make(me, sizes[i], (uint32_t)i + 1, obj, id, true, i == 1 ? NULL : "ed25519");
 		fstore_put(obj, (uint32_t)n, (uint32_t)time(NULL), &pos);
 		if (write(rep, id, 32) != 32) _exit(4);
 	}
-	if (me == 0) {											// one too big for the link
-		int n = make(me, 3000, 99, obj, id);
+	if (me == 0) {
+		int n = make(me, 3000, 99, obj, id, true, "ed25519");		// too big for the link
+		fstore_put(obj, (uint32_t)n, (uint32_t)time(NULL), &pos);
+		if (write(rep, id, 32) != 32) _exit(4);
+		n = make(me, 100, 100, obj, id, false, "ed25519");			// not marked for radio
+		fstore_put(obj, (uint32_t)n, (uint32_t)time(NULL), &pos);
+		if (write(rep, id, 32) != 32) _exit(4);
+		n = make(me, 100, 101, obj, id, true, "ml-dsa-65");			// marked, but signed too big for it
 		fstore_put(obj, (uint32_t)n, (uint32_t)time(NULL), &pos);
 		if (write(rep, id, 32) != 32) _exit(4);
 	}
@@ -107,6 +135,7 @@ static void node(int me, int sock, int rep, const char *dir, int secs, uint32_t 
 	c.send = radio_send;
 	c.clock = clock_s;
 	c.origin_ok = members;
+	c.accept = check;
 	fradio_init(&c, now_ms());
 	fradio_up(true);
 	uint32_t end = now_ms() + (uint32_t)secs * 1000;
@@ -141,7 +170,7 @@ typedef struct {
 } air_t;
 
 typedef struct {
-	uint8_t pub[PER + 1][32];			// what it published
+	uint8_t pub[PER + 3][32];			// what it published
 	int npub;
 	uint8_t has[64][32];				// what it held at the end
 	int nhas;
@@ -161,8 +190,8 @@ static bool holds(const report_t *r, const uint8_t id[32]) {
 
 // The stranger's object, announced and sent whole, fragment by fragment.
 static void inject(int *socks, uint8_t sid[32]) {
-	static uint8_t obj[FOBJ_MAX];
-	int n = make(NODES, 400, 1, obj, sid);
+	static uint8_t obj[FSTORE_REC_MAX];
+	int n = make(NODES, 400, 1, obj, sid, true, "ed25519");
 	uint8_t p[FRADIO_PKT];
 	p[0] = 'I'; p[1] = 1; memcpy(p + 2, sid, FRADIO_ID);
 	for (int k = 0; k < NODES; k++) if (send(socks[k], p, 2 + FRADIO_ID, 0) < 0) {}
@@ -221,7 +250,7 @@ static void run(const char *name, air_t air) {
 			if (p[0] == 'I') for (int k = 0; k < p[1]; k++) {
 				// the too-big one: never even announced -- asking for what cannot
 				// come would waste the air
-				if (!memcmp(R[0].pub[PER], p + 2 + k * FRADIO_ID, FRADIO_ID)) big_announced++;
+				for (int b = PER; b < PER + 3; b++) if (!memcmp(R[0].pub[b], p + 2 + k * FRADIO_ID, FRADIO_ID)) big_announced++;
 				bool own = false;
 				for (int j = 0; j < R[i].npub; j++) if (!memcmp(R[i].pub[j], p + 2 + k * FRADIO_ID, FRADIO_ID)) own = true;
 				if (!own) echoes++;
@@ -248,11 +277,12 @@ static void run(const char *name, air_t air) {
 	for (int from = 0; from < NODES; from++)
 		for (int j = 0; j < PER; j++)
 			for (int at = 0; at < NODES; at++) if (!holds(&R[at], R[from].pub[j])) missing++;
-	for (int at = 1; at < NODES; at++) if (holds(&R[at], R[0].pub[PER])) big_elsewhere++;
+	for (int at = 1; at < NODES; at++) for (int b = PER; b < PER + 3; b++) if (holds(&R[at], R[0].pub[b])) big_elsewhere++;
 	for (int i = 0; i < NODES; i++) rejected += (int)R[i].st.objects_rejected;
 	CK(missing == 0, "%s: every object of 150-1500 bytes on every node (%d missing)", name, missing);
-	CK(big_elsewhere == 0 && holds(&R[0], R[0].pub[PER]), "%s: the 3000-byte one, over the link's 2048, stays home", name);
-	CK(big_announced == 0, "%s: and is never announced -- no air spent on it (%d times)", name, big_announced);
+	CK(big_elsewhere == 0 && holds(&R[0], R[0].pub[PER]), "%s: three stay home -- 3000 bytes, over the link's 2048; "
+		"not marked for radio; signed with ML-DSA", name);
+	CK(big_announced == 0, "%s: none of them is ever announced -- no air spent on them (%d times)", name, big_announced);
 	CK(oversize == 0, "%s: no packet over %d bytes (%d)", name, FRADIO_PKT, oversize);
 	CK(echoes == 0, "%s: no node announces what it got by radio (%d echoes)", name, echoes);
 	if (air.damage_pct) CK(damaged > 0 && rejected > 0, "%s: fragments damaged (%d) -- and the damaged objects refused (%d), then fetched whole",
@@ -270,9 +300,15 @@ static void run(const char *name, air_t air) {
 int main(void) {
 	signal(SIGPIPE, SIG_IGN);
 	for (int i = 0; i <= NODES; i++) {
-		uint8_t seed[32];
-		memset(seed, 0x30 + i, 32);
-		crypto_ed25519_key_pair(sk[i], pk[i], seed);
+		fbundle_t b;
+		uint32_t bl;
+		uint16_t kl;
+		memset(seed[i], 0x30 + i, 32);
+		fkeys_init(seed[i], false, NULL);
+		memcpy(id_[i], fkeys_id(), 32);
+		const uint8_t *bb = fkeys_bundle(&bl);
+		fbundle_parse(bb, bl, &b);
+		memcpy(ed[i], fbundle_key(&b, "ed25519", &kl), 32);
 	}
 	run("a clean air", (air_t){ 0, 0, false, 3 });
 	run("30% of packets lost", (air_t){ 30, 0, false, 8 });

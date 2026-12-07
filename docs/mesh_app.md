@@ -767,7 +767,7 @@ running Meshtastic, plugged into a Zeitlos USB host port:
 ## mesh0
 
 **The radio as a service** for other programs -- zfed's radio link first
-([fed.md](fed.md), "The radio link"). mesh stays the only program that
+([fed.md](fed.md), "Radio"). mesh stays the only program that
 speaks Meshtastic; a client sends and receives payloads on an
 application's port (Meshtastic reserves 256 and up for applications)
 through the port `mesh0`, one record in each port DATA:

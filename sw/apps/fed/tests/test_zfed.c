@@ -380,19 +380,17 @@ static void client_ack_all(void) {
 }
 static bool both(void) { client_ack_all(); return zeitlos_got_linux() && linux_got_zeitlos(); }
 
-// A member heard only by radio, and a stranger.
-static uint8_t rsk[2][64], rpk[2][32];
-static const char *radio_pk_hex(void) {
-	static char h[65];
-	for (int i = 0; i < 2; i++) { uint8_t seed[32]; memset(seed, 0x60 + i, 32); crypto_ed25519_key_pair(rsk[i], rpk[i], seed); }
-	fobj_hex(rpk[0], 32, h);
-	return h;
-}
+// A member heard only by radio (on the network's list), and a stranger:
+// their ids. Their posts come unsigned, marked for radio; the network's
+// profile takes radio posts of any kind.
+static uint8_t rid[2][32];
 
 // An object from `who`, into obj: its length.
 static int radio_obj(int who, const char *text, uint8_t *obj, uint8_t id[32]) {
 	fobj_t o;
 	memset(&o, 0, sizeof(o));
+	memcpy(o.origin, rid[who], 32);
+	o.radio = true;
 	snprintf(o.topic, sizeof(o.topic), "t/forum/general");
 	snprintf(o.type, sizeof(o.type), "bbs.post");
 	o.format = FOBJ_TEXT;
@@ -403,10 +401,8 @@ static int radio_obj(int who, const char *text, uint8_t *obj, uint8_t id[32]) {
 	int n = snprintf(payload, sizeof(payload), "%s", text);
 	while (n < 500) payload[n++] = '.';
 	o.len = (uint32_t)n;
-	int r = fobj_make(&o, (const uint8_t *)payload, rsk[who], obj, FOBJ_MAX);
-	fobj_t q;
-	fobj_parse(obj, (uint32_t)r, 0, &q, NULL);
-	memcpy(id, q.id, 32);
+	int r = fobj_make(&o, (const uint8_t *)payload, obj, FOBJ_MAX);
+	memcpy(id, o.id, 32);
 	return r;
 }
 
@@ -439,7 +435,7 @@ static void hear_object(const uint8_t *obj, int n, const uint8_t id[32]) {
 
 int main(int argc, char **argv) {
 	const char *fed_linux = argc > 1 ? argv[1] : "./fed-linux";
-	char cmd[600], kb[80], kz[65];
+	char cmd[900], kb[200], kz[FKEYS_LINE + 1], kr[200], pubkey[120], dir_r[64];
 
 	if (!k_install()) { printf("zfed test: skipped (cannot map page 0)\n"); return 77; }
 	plat_quiet = getenv("FED_TEST_LOG") ? 0 : 1;
@@ -466,12 +462,25 @@ int main(int argc, char **argv) {
 	  bind(t, (struct sockaddr *)&b2, sizeof(b2)); al = sizeof(b2); getsockname(t, (struct sockaddr *)&b2, &al);
 	  bport = ntohs(b2.sin_port); close(t); }
 
-	// the Linux node's key
-	snprintf(cmd, sizeof(cmd), "%s --dir %s --print-key", fed_linux, dir_b);
-	FILE *pk = popen(cmd, "r");
-	if (!pk || !fgets(kb, sizeof(kb), pk)) { printf("FAIL: %s did not print a key\n", fed_linux); return 1; }
-	pclose(pk);
-	kb[strcspn(kb, "\n")] = 0;
+	// the Linux node's key line, and the radio member's (a node made only
+	// for its key line); the Linux node holds the network's publisher key
+	snprintf(dir_r, sizeof(dir_r), "/tmp/zfed-r-%d", (int)getpid());
+	{
+		const char *what[3] = { dir_b, dir_r, dir_b };
+		char *into[3] = { kb, kr, pubkey };
+		for (int k = 0; k < 3; k++) {
+			snprintf(cmd, sizeof(cmd), k < 2 ? "mkdir -p %s && %s --dir %s key | sed -n 2p" :
+				"%s --dir %s publisher keygen | grep '^slh-dsa-sha2-128s:'", k < 2 ? what[k] : fed_linux, k < 2 ? fed_linux : what[k], what[k]);
+			if (k == 2) snprintf(cmd, sizeof(cmd), "%s --dir %s publisher keygen | grep '^slh-dsa-sha2-128s:'", fed_linux, what[k]);
+			FILE *pk = popen(cmd, "r");
+			if (!pk || !fgets(into[k], 200, pk)) { printf("FAIL: %s did not answer: %s\n", fed_linux, cmd); return 1; }
+			pclose(pk);
+			into[k][strcspn(into[k], "\n")] = 0;
+		}
+		uint8_t pin[32];
+		fkeys_line_parse(kr, rid[0], pin);
+		memset(rid[1], 0x77, 32);					// a stranger
+	}
 
 	// -- fed on Zeitlos starts: its key made and stored --
 	{
@@ -479,19 +488,19 @@ int main(int argc, char **argv) {
 		snprintf(p, sizeof(p), "%s/fed.cfg", dir_z);
 		FILE *f = fopen(p, "w");
 		fprintf(f, "name: z\nlisten: 9070\npoll_seconds: 1\npeer: %s localhost:%d\nsubscribe: t/*\n"
-			"radio: port=300 channel=1 max=2048 pace=1\nmember: %s\n", kb, bport, radio_pk_hex());
+			"radio: port=300 channel=1 max=2048 pace=1\nnetwork: t %s\n", kb, bport, pubkey);
 		fclose(f);
 	}
 	CK(fed_start(dir_z), "fed starts on Zeitlos");
 	CK(kv_has && kv_len == 32, "its node key made and kept in the key/value store (apps.fed.nodekey)");
-	fobj_hex(fnode_public_key(), 32, kz);
+	fkeys_line(kz);
 
 	// -- the Linux node, which also dials the Zeitlos one --
 	{
 		char p[200];
 		snprintf(p, sizeof(p), "%s/fed.cfg", dir_b);
 		FILE *f = fopen(p, "w");
-		fprintf(f, "name: b\nlisten: %d\npoll_seconds: 1\npeer: %s 127.0.0.1:%d\nsubscribe: t/*\n", bport, kz, zport);
+		fprintf(f, "name: b\nlisten: %d\npoll_seconds: 1\npeer: %s 127.0.0.1:%d\nsubscribe: t/*\nnetwork: t %s\n", bport, kz, zport, pubkey);
 		fclose(f);
 	}
 	bpid = fork();
@@ -505,6 +514,19 @@ int main(int argc, char **argv) {
 	}
 	{ char p[200]; snprintf(p, sizeof(p), "%s/fed.sock", dir_b);
 	  for (int i = 0; i < 200 && access(p, F_OK); i++) usleep(20000); }
+	// the network's list, published by the Linux node: z, b, and the radio
+	// member; radio posts of any kind taken
+	{
+		char p[200];
+		snprintf(p, sizeof(p), "%s/list.json", dir_b);
+		FILE *f = fopen(p, "w");
+		fprintf(f, "{\"network\":\"t\",\"nodes\":[{\"id\":\"%.64s\",\"keys\":\"%.64s\",\"name\":\"z\"},"
+			"{\"id\":\"%.64s\",\"keys\":\"%.64s\",\"name\":\"b\"},{\"id\":\"%.64s\",\"keys\":\"%.64s\",\"name\":\"r\"}],"
+			"\"profile\":{\"radio\":\"any\"}}", kz + 6, kz + 71, kb + 6, kb + 71, kr + 6, kr + 71);
+		fclose(f);
+		snprintf(cmd, sizeof(cmd), "%s --dir %s list publish t %s > /dev/null", fed_linux, dir_b, p);
+		CK(system(cmd) == 0, "the Linux node publishes the network's list");
+	}
 
 	// -- a local client on fed0 --
 	deliver(CLIENT, Z_PORT_CONNECT, 0, z_obj_none());
@@ -534,7 +556,7 @@ int main(int argc, char **argv) {
 	{
 		// each is the other's, and checks: verified by the Linux side's core (fsess) and by ours
 		char *p = memmem(client_in, client_len, "hello from linux", 16);
-		CK(p && memmem(client_in, client_len, kb, 64) != NULL, "and it came from the Linux node's key");
+		CK(p && memmem(client_in, client_len, kb + 6, 64) != NULL, "and it came from the Linux node (its id)");
 	}
 	run(3, NULL);
 	CK(outbound_made >= 1 && inbound_accepted >= 1, "sessions both ways: Zeitlos dialled out (%d), and was dialled (%d)",
@@ -559,7 +581,7 @@ int main(int argc, char **argv) {
 		z.sin_port = htons((uint16_t)zport);
 		connect(fd, (struct sockaddr *)&z, sizeof(z));
 		uint8_t junk[69];
-		memcpy(junk, "ZFED1", 5);
+		memcpy(junk, "ZFED2", 5);
 		for (int i = 5; i < 69; i++) junk[i] = (uint8_t)(i * 37);
 		if (write(fd, junk, sizeof(junk)) < 0) { }
 		int got = -1, total = 0;
@@ -584,7 +606,7 @@ int main(int argc, char **argv) {
 		uint32_t cl0 = client_len;
 		const char *rp = "a post, to be heard by radio";
 		char req[120];
-		int rn = snprintf(req, sizeof(req), "PUB t/forum/general bbs.post text log - %d\n%s", (int)strlen(rp), rp);
+		int rn = snprintf(req, sizeof(req), "PUB t/forum/general bbs.post text log - %d radio\n%s", (int)strlen(rp), rp);
 		client_send(req, (uint32_t)rn);
 		run(2, NULL);
 		char *ok = memmem(client_in + cl0, client_len - cl0, "OK ", 3);
@@ -600,7 +622,7 @@ int main(int argc, char **argv) {
 		w[0] = 'W'; memcpy(w + 1, pid, FRADIO_ID);
 		hear(w, sizeof(w));
 		run(2, NULL);
-		static uint8_t back[FOBJ_MAX];
+		static uint8_t back[FSTORE_REC_MAX];
 		uint32_t total = 0, pieces = 0, count = 0;
 		for (int i = mark; i < nair; i++) {
 			if (air[i][0] != 'F' || memcmp(air[i] + 1, pid, FRADIO_ID)) continue;
@@ -627,7 +649,7 @@ int main(int argc, char **argv) {
 		deliver_blob(MESH, Z_PORT_DATA, 9, down, 1);
 		run(1, NULL);
 		mark = nair;
-		rn = snprintf(req, sizeof(req), "PUB t/forum/general bbs.post text log - 5\nquiet");
+		rn = snprintf(req, sizeof(req), "PUB t/forum/general bbs.post text log - 5 radio\nquiet");
 		client_send(req, (uint32_t)rn);
 		run(2, NULL);
 		CK(nair == mark, "the radio down: nothing put on the air (%d)", nair - mark);
@@ -637,7 +659,7 @@ int main(int argc, char **argv) {
 	waitpid(bpid, NULL, 0);
 	fnode_stop();
 	printf("zfed: %d checks, %d failed\n", checks, fails);
-	if (!fails) { snprintf(cmd, sizeof(cmd), "rm -rf %s %s", dir_z, dir_b); if (system(cmd)) return 1; }
+	if (!fails) { snprintf(cmd, sizeof(cmd), "rm -rf %s %s %s", dir_z, dir_b, dir_r); if (system(cmd)) return 1; }
 	else printf("logs: %s/log.txt\n", dir_b);
 	return fails != 0;
 }

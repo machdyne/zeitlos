@@ -24,11 +24,11 @@
 #define FNODE_NETWORKS  4
 
 typedef struct {
-	uint8_t key[32];
+	uint8_t id[32];					// from its key line: "zfed2:<id>:<pin>"
+	uint8_t pin[32];
 	char host[64];					// "" -- it connects to us
 	uint16_t port;
-	bool trusted;					// "trusted-relay": its objects' signatures not checked (D5)
-	uint32_t max_object;			// "max=N": this link's limit (a radio link); 0 none
+	uint32_t max_object;			// "max=N": this link's limit; 0 none
 	uint32_t due_ms;				// next poll
 	uint32_t backoff_s;
 } fpeer_t;
@@ -39,7 +39,7 @@ typedef struct {
 	uint32_t poll_s;
 	fpeer_t peers[FNODE_PEERS];
 	int npeers;
-	uint8_t members[FNODE_MEMBERS][32];
+	uint8_t members[FNODE_MEMBERS][32];		// node ids
 	int nmembers;
 	uint8_t blocked[FNODE_BLOCKED][32];
 	int nblocked;
@@ -47,9 +47,9 @@ typedef struct {
 	struct { char pat[100]; uint32_t secs; } retain[FNODE_RETAIN];
 	int nretain;
 	uint32_t retain_default;
-	// the networks this node takes part in, each with the ONE key its
-	// node list is accepted from (docs/fed.md, "Networks")
-	struct { char name[33]; uint8_t publisher[32]; } networks[FNODE_NETWORKS];
+	// the networks this node takes part in, each with the ONE publisher
+	// key its node list is accepted from (docs/fed.md, "The publisher key")
+	struct { char name[33]; char alg[32]; uint8_t publisher[32]; } networks[FNODE_NETWORKS];
 	int nnetworks;
 	// the radio link (docs/fed.md, "The radio link"; Zeitlos only, through mesh0)
 	bool radio;
@@ -62,12 +62,17 @@ typedef struct {
 // Parses fed.cfg's text. False, with a message, on a line it cannot use.
 bool fnode_config(const char *text, fcfg_t *c, char *err, int errlen);
 
+// What the platform can do: FNODE_SLH, sign with SLH-DSA in reasonable
+// time (Linux, or the SHA-256 block); FNODE_FAST, sign anything quickly
+// (Linux) -- for COST.
+enum { FNODE_SLH = 1, FNODE_FAST = 2 };
+
 // Starts the node: the configuration in `dir`/fed.cfg, the store in
-// `dir`/store, the key from `seed` (32 bytes). 0, or -1 with a message.
-int fnode_start(const char *dir, const uint8_t seed[32], char *err, int errlen);
+// `dir`/store, the keys from `seed` (32 bytes). 0, or -1 with a message.
+int fnode_start(const char *dir, const uint8_t seed[32], unsigned flags, char *err, int errlen);
 void fnode_stop(void);
 const fcfg_t *fnode_cfg(void);
-const uint8_t *fnode_public_key(void);
+const uint8_t *fnode_id(void);
 
 // -- sessions --
 
@@ -85,18 +90,24 @@ bool fnode_admit(const char *addr, uint32_t now_ms);
 // makes an initiating session.
 int fnode_due(uint32_t now_ms);
 
-// -- the local interface --
+// -- the local interface (docs/fed.md, "The local interface") --
 //
-//   PUB <topic> <type> <format> <kind> <key or -> <len>\n  then len bytes
-//       -> OK <id hex> <position>\n    or   ERR <why>\n
+//   PUB <topic> <type> <format> <kind> <key or -> <len> [sig=NAME] [radio]\n  then len bytes
+//       -> OK <id hex> <position>\n    or   ERR <why>\n    (after signing)
+//   SIGN <id> <name>\n                 a signature added to one of this node's objects
+//   COST <name>\n -> OK <seconds> sign|nosign\n
 //   LIST <network>\n
 //       -> OK <len>\n then that network's current list, as published (OK 0: none yet)
+//   RECORD <network>\n -> OK <len>\n then the list's whole record, signed
+//   LOAD <len>\n then a record      a list taken by hand (a radio-only node)
 //   KEY\n
-//       -> OK <this node's key, hex> <its name>\n
+//       -> OK <id> <short id> <name> <key line> <algorithms>\n
 //   SUB <name> <pattern>\n
-//       -> OBJ <position> <len>\n then the object's bytes, one at a time;
-//          each held until ACK <position>\n, which is also remembered as
-//          <name>'s place, so a client that returns resumes after it
+//       -> OBJ <position> <len> <signatures> [radio] [air]\n then the object's
+//          bytes, one at a time; each held until ACK <position>\n, which is
+//          also remembered as <name>'s place. <signatures>: the checked
+//          algorithms, strongest first, comma-separated, or "unsigned"
+//   MAIL <node> <type> <len> [sig=NAME]\n then the letter;  OPEN <len>\n then a sealed one
 //
 int fnode_client_open(void);				// an id, or -1
 void fnode_client_input(int id, const uint8_t *d, uint32_t n);
@@ -119,9 +130,9 @@ void fnode_set_resolver(bool (*resolve)(const char *host, char *ip, int cap));
 int fnode_reload_lists(void);
 
 // The two decisions, exposed for tests: may an object from `origin` on
-// `topic` be stored; may `key` connect from `addr`.
+// `topic` be stored; may node `id` connect from `addr`.
 bool fnode_origin_ok(const uint8_t origin[32], const char *topic);
-bool fnode_connect_ok(const uint8_t key[32], const char *addr);
+bool fnode_connect_ok(const uint8_t id[32], const char *addr);
 
 // -- the radio link: the platform brings the packets --
 // Before fnode_start(): how to put one packet on the air. A platform

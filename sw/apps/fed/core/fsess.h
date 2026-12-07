@@ -5,68 +5,70 @@
  * Copyright (c) 2026 Lone Dynamics Corporation. All rights reserved.
  *
  * A zfed session: the handshake, encrypted frames, and both sides
- * pulling from each other over one connection. docs/fed.md, "Peers and
- * sessions" and "Sessions, exactly". Portable C99, no malloc: the caller
- * owns an fsess_t (~45 KB) and moves bytes, as with the BBS core --
+ * pulling from each other over one connection. docs/fed.md, "Sessions".
+ * Portable C99, no malloc: the caller owns an fsess_t (~80 KB) and moves
+ * bytes --
  *
  *   fsess_input()     bytes that arrived
  *   fsess_output()    bytes to send (then fsess_consumed())
  *   fsess_poll()      the time: handshake and idle limits
  *
- * It works on the store (fstore.h) the process has open.
+ * It works on the store (fstore.h) the process has open, and this
+ * node's keys (fkeys.h).
  */
 #include <stdint.h>
 #include <stdbool.h>
 #include "fobj.h"
-#include "../../../common/zmlkem.h"
+#include "fsig.h"
+#include "fstore.h"
+#include "fkeys.h"
+#include "../../../common/zmlkem1024.h"
+#include "../../../common/zsha256.h"
 
-// The first two messages, in the clear (docs/fed.md, "Sessions, exactly")
-#define FSESS_M0 (5 + 32 + 32 + ZMLKEM_EK_BYTES)		// 1253
-#define FSESS_M0_WHO (5 + 32)							// enough to decide on the key
-#define FSESS_M1 (5 + 32 + ZMLKEM_CT_BYTES)				// 1125
-
-#define FSESS_FRAME_MAX   20480			// a frame's plaintext, at most
+#define FSESS_HI          (5 + 32 + 32)			// 69
+#define FSESS_KEMS        2						// KEMs combined in one session, at most
+#define FSESS_FRAME_MAX   32768					// a frame's plaintext, at most
 #define FSESS_WIRE_MAX    (2 + FSESS_FRAME_MAX + 16)
 #define FSESS_WANTS_MAX   1024
-#define FSESS_SHAKE_MS    30000			// to finish the handshake
-#define FSESS_IDLE_MS     60000			// nothing arriving, after it
+#define FSESS_SHAKE_MS    30000					// to finish the handshake
+#define FSESS_IDLE_MS     60000					// nothing arriving, after it
 
 typedef struct {
-	const uint8_t *secret_key;			// this node's Ed25519 key, Monocypher's 64-byte form
-	// Initiator: the peer's key to expect (it must be this one).
-	// Responder: NULL -- `allowed` decides.
+	// Initiator: the peer's id and the pin of the keys to expect.
+	// Responder: NULL -- `allowed` and `pin_of` decide.
 	const uint8_t *peer;
-	// Responder: may this key connect? Asked before any cryptography.
-	bool (*allowed)(const uint8_t key[32], void *ctx);
-	// May an object from this origin, on this topic, be stored? (the
-	// networks' lists: docs/fed.md, "Networks")
+	const uint8_t *peer_pin;
+	// Responder: may this id connect? Asked from the first 69 bytes,
+	// before any cryptography.
+	bool (*allowed)(const uint8_t id[32], void *ctx);
+	// Responder: the pin a list (or a peer: line) gives this id. False:
+	// none -- no session.
+	bool (*pin_of)(const uint8_t id[32], uint8_t pin[32], void *ctx);
+	// May an object from this origin, on this topic, be stored?
 	bool (*origin_ok)(const uint8_t origin[32], const char *topic, void *ctx);
+	// Asked of each object that passed every check above, with the
+	// signatures that came with it and are new here: drop those that do
+	// not check (fsig.h); false refuses the object (policy, a cancel).
+	// NULL: every object taken, its signatures unchecked.
+	bool (*accept)(const fobj_t *o, fsigs_t *sigs, void *ctx);
+	// Told of each object this session stored, new or with more
+	// signatures (a node list arriving changes who is a member). May be NULL.
+	void (*stored)(const fobj_t *o, void *ctx);
 	const char *wants;					// the patterns we want, '\n'-separated: "net/*\nfed/*"
 	uint32_t now;						// Unix time, for objects' time check; 0 if unknown
 	void *ctx;
-	// "trusted relay" (docs/fed.md, D5): this peer's objects are stored
-	// without checking their signatures -- every other check still runs.
-	// The responder may set it from `allowed`, once it knows the key.
-	bool trusted;
-	// Told of each object this session stored new (a node list arriving
-	// changes who is a member). May be NULL.
-	void (*stored)(const fobj_t *o, void *ctx);
-	// Asked of each object that passed every check, before it is stored:
-	// false refuses it (one a cancel names -- docs/fed.md, "Moderation").
-	// May be NULL.
-	bool (*admit)(const fobj_t *o, void *ctx);
-	// This link's limit (docs/fed.md, "Network profiles"): objects larger
-	// are not sent over it, and refused from it -- node lists excepted,
-	// which members need whatever their size. 0: none.
+	// This link's limit: objects larger are not sent over it, and refused
+	// from it -- node lists and bundles excepted, which members need
+	// whatever their size. 0: none.
 	uint32_t max_object;
 } fsess_cfg_t;
 
 enum { FS_RUNNING = 0, FS_DONE, FS_FAILED };
 
 typedef struct {
-	uint32_t got_new, got_have, got_rejected, sent;
-	uint32_t withheld;
-	uint32_t got_expired;				// already past retention on arrival: not stored				// not sent: larger than this link takes
+	uint32_t got_new, got_more, got_have, got_rejected, sent;
+	uint32_t withheld;					// not sent: larger than this link takes
+	uint32_t got_expired;				// already past retention on arrival: not stored
 } fsess_stats_t;
 
 typedef struct {
@@ -76,22 +78,29 @@ typedef struct {
 	int phase;							// inside the handshake / the exchange
 	char error[80];
 
-	uint8_t peer_key[32];				// who, once known
-	uint8_t eph_sk[32], eph_pk[32], peer_eph[32];
-	uint8_t th[32];						// the transcript hash
+	uint8_t peer_key[32];				// the peer's node id, once known
+	uint8_t peer_pin[32];				// the pin its keys must have
+	uint8_t th[32];
+	z_sha256_ctx thc;					// the transcript, as it goes
 	uint8_t key_out[32], key_in[32];
-	uint64_t n_out, n_in;				// nonce counters
-	uint8_t m0[FSESS_M0], m1[FSESS_M1];
-	uint8_t kem_dk[ZMLKEM_DK_BYTES];	// the initiator's, until the reply
-	uint8_t kem_ss[ZMLKEM_SS_BYTES];
+	uint64_t n_out, n_in;
+
+	// the handshake's KEMs: names, the peer's static keys, ours ephemeral
+	int nkem;
+	char kem[FSESS_KEMS][FSIG_NAME_MAX + 1];
+	uint8_t peer_ek[FSESS_KEMS][ZMLKEM1024_EK_BYTES];
+	uint8_t eph_dk[FSESS_KEMS][ZMLKEM1024_DK_BYTES];
+	uint8_t eph_ek[FSESS_KEMS][ZMLKEM1024_EK_BYTES];
+	uint8_t ss[3 * FSESS_KEMS][32];		// ssR..., ssE..., ssI...
+	uint32_t want;						// bytes of the clear message still to come
 
 	// the exchange
 	uint64_t peer_epoch;
 	uint64_t peer_src;					// what the peer delivers is marked with it (fstore_source())
 	char peer_wants[FSESS_WANTS_MAX];
-	uint32_t pull_from;					// our GET: after this, in the peer's store
+	uint32_t pull_from;
 	bool hello_sent, get_sent, got_end, bye_sent, got_bye;
-	bool serving;						// answering the peer's GET
+	bool serving;
 	uint32_t serve_pos, serve_end;
 	bool end_sent;
 
@@ -106,7 +115,7 @@ typedef struct {
 	uint32_t out_head, out_len;
 } fsess_t;
 
-// Starts a session. Initiator: cfg->peer is the key it must reach.
+// Starts a session. Initiator: cfg->peer and cfg->peer_pin say whom.
 void fsess_init(fsess_t *s, const fsess_cfg_t *cfg, bool initiator);
 
 void fsess_input(fsess_t *s, const uint8_t *d, uint32_t n);
@@ -121,5 +130,18 @@ void fsess_closed(fsess_t *s);
 // Does `topic` match one of the '\n'-separated patterns? A pattern is a
 // topic, or a path ending "/*" for everything below it.
 bool fsess_wanted(const char *patterns, const char *topic);
+
+// -- bundles: shared with the node --
+
+// The topic a node's bundle object is on: "fed/node/<short id>".
+void fsess_bundle_topic(const uint8_t id[32], char out[26]);
+
+// The bundle object this store holds for id, if its keys have `pin`:
+// the record's length into buf[cap], else 0.
+int fsess_bundle_get(const uint8_t id[32], const uint8_t pin[32], uint8_t *buf, uint32_t cap);
+
+// Is this record id's bundle object, with keys that have `pin`? Fills b
+// (pointing into rec) when it is.
+bool fsess_bundle_ok(const uint8_t *rec, uint32_t n, const uint8_t id[32], const uint8_t pin[32], fbundle_t *b);
 
 #endif
