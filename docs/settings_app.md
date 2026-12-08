@@ -13,7 +13,7 @@ chosen there is changed here.
 > run wm
 > run settings
 > run settings time          opens on a page: display, mouse, keyboard,
-                             time, security, terminal or system
+                             time, security, terminal, services or system
 ```
 
 Categories down the left, each with an icon; the chosen one's settings
@@ -30,6 +30,7 @@ on the right, as most systems lay out their preferences:
 | () Date&time | Pointer speed             [<][>]  |
 | [] Security  |   +3 faster: x1.68                |
 | [] Terminal  |   slower ############..... faster |
+| [] Services  |                                   |
 | [] System    |                                   |
 |              |                                   |
 +--------------+-----------------------------------+
@@ -49,6 +50,8 @@ on the right, as most systems lay out their preferences:
 | Security | Password: Set / Change, Remove | the flash key/value store, not the file | at once |
 | Security | Screen lock: Edit | the same | at once: `wm` is told to re-read it |
 | Terminal | New terminal windows connect to: Edit | `apps.term.auto_connect` | the next term window |
+| Services | BBS, with its zfed node: Turn on / off | cron's jobs `apps.cron.job.fed`, `apps.cron.job.bbs` (`at boot`), in the flash key/value store | at the next start (once the clock is set); Turn on also starts both now |
+| Services | Speech: Turn on / off | `system.tts.enabled` | the next start; Turn on also starts `tts` now |
 | System | Opens at start: Edit | `system.start` | the next boot: `wm` starts it when boot has finished |
 | System | Reload file; what else is in the file | -- | re-reads `/sys/zeitlos.cfg` after editing it elsewhere |
 
@@ -96,6 +99,23 @@ A `z_tz_cities[]` city list (`zrtc.h`), in a list box (`z_listbox_t`,
 - **The value is checked before anything is written.** It must start
   with `port`, `serial`, `telnet`, `ssh` or `none`; otherwise a message
   explains, and the file is untouched.
+
+## Services: what runs at start
+
+A switch a service -- **Turn on** saves it and starts it now, if it is
+not running; **Turn off** saves it and leaves it running until the next
+start (stopping a BBS with callers on it is not a settings page's call):
+
+- **BBS, with its zfed node** (`bbs`, `fed`): two of cron's jobs in the
+  flash key/value store, `apps.cron.job.fed` and `apps.cron.job.bbs`,
+  each `at boot` ([cron.md](cron.md)) -- so `init` needs nothing new: it
+  starts cron when a job exists, and cron starts them once the clock is
+  set (`wait_for_ntp`). The board's `bbs.cfg` connects the BBS to fed
+  (`fed: fed0`); joining or starting a network is then the BBS's own
+  Sysop, Network screen ([quickstart.md](quickstart.md)).
+- **Speech** (`tts`): `system.tts.enabled`, which `init` reads.
+- **SSH, telnet and HTTP** (`netserve`) is shown, not switched: `init`
+  starts it whenever a port is set, in netsettings.
 
 ## The Japanese font
 

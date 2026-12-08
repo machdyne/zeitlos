@@ -154,6 +154,29 @@ int main(void) {
 		ln[10] = 'G';
 		CK(!fkeys_line_parse(ln, id, pin), "not hex: refused");
 		CK(!fkeys_line_parse("zfed1:00", id, pin) && !fkeys_line_parse("", id, pin), "not a key line: refused");
+		// a copy a terminal or a mail client wrapped: whitespace anywhere inside
+		{
+			char w[FKEYS_LINE + 64], one[FKEYS_LINE + 1];
+			uint8_t id2[32], pin2[32];
+			fkeys_line(one);
+			fkeys_line_parse(one, id, pin);
+			int o = 0;
+			for (int i = 0; i < FKEYS_LINE; i++) {
+				if (i && i % 34 == 0) { w[o++] = '\r'; w[o++] = '\n'; }
+				if (i == 70) w[o++] = ' ';
+				w[o++] = one[i];
+			}
+			w[o] = 0;
+			CK(fkeys_line_parse(w, id2, pin2) && !memcmp(id, id2, 32) && !memcmp(pin, pin2, 32), "wrapped, with spaces: the same key");
+			strcat(w, " host:1");
+			CK(fkeys_line_scan(w, id2, pin2) == o, "fkeys_line_scan: how much it took, the rest left");
+			w[o - 3] = '\n';
+			w[o - 2] = 0;
+			CK(!fkeys_line_parse(w, id2, pin2), "a digit short: refused");
+			for (int i = 0; one[i]; i++) if (one[i] >= 'a' && one[i] <= 'f') one[i] = (char)(one[i] - 32);
+			memcpy(one, "zfed2", 5);
+			CK(fkeys_line_parse(one, id2, pin2) && !memcmp(id, id2, 32), "upper-case hex: the same key");
+		}
 	}
 	// SLH-DSA only where the node offers it
 	{

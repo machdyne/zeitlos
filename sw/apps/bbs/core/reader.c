@@ -41,8 +41,9 @@ static const char *mail_to_check(const char *v, char *norm, size_t cap) {
 		snprintf(handle, sizeof(handle), "%.*s", (int)(at - v), v);
 		if (utf8_chars(handle) > BBS_HANDLE_MAX) return "That handle is too long to be one.";
 		if (!fed_node_name()[0] || strcmp(node, fed_node_name())) {
-			if (!bbs_fed_network[0]) return "Mail to other nodes needs this BBS on a network.";
-			if (!fed_node_known(node)) return "No node by that name on the network.";
+			char nm[33], net[33];
+			const char *why = fed_node_resolve(node, nm, net);
+			if (why) return why;
 			if (norm) snprintf(norm, cap, "%s", v);
 			return NULL;
 		}
@@ -62,10 +63,12 @@ static bool full_screen(const node_t *n) {
 static void post_subject(node_t *n);
 
 static bool can_read(node_t *n, int a) {
+	if (a > 0 && bbs_area[a].gone) return false;			// deleted by the sysop
 	return a == 0 ? n->user.level >= 1 : n->user.level >= bbs_area[a].rlevel;
 }
 
 static bool can_write(node_t *n, int a) {
+	if (a > 0 && bbs_area[a].gone) return false;
 	return n->user.level >= bbs_area[a].wlevel;
 }
 

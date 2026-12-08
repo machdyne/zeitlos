@@ -210,13 +210,24 @@ static void dial(int i) {
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
-	if (getaddrinfo(p->host, port, &hints, &ai) || !ai) { conn_end(c); return; }
+	char why[64];
+	if (getaddrinfo(p->host, port, &hints, &ai) || !ai) {
+		snprintf(why, sizeof(why), "cannot resolve %s", p->host);
+		fsess_abort(s, why);
+		conn_end(c);
+		return;
+	}
 	c->fd = socket(ai->ai_family, SOCK_STREAM, 0);
-	if (c->fd < 0) { freeaddrinfo(ai); conn_end(c); return; }
+	if (c->fd < 0) { freeaddrinfo(ai); fsess_abort(s, "no socket"); conn_end(c); return; }
 	nonblock(c->fd);
 	int r = connect(c->fd, ai->ai_addr, ai->ai_addrlen);
 	freeaddrinfo(ai);
-	if (r < 0 && errno != EINPROGRESS) { conn_end(c); return; }
+	if (r < 0 && errno != EINPROGRESS) {
+		snprintf(why, sizeof(why), "cannot connect: %s", strerror(errno));
+		fsess_abort(s, why);
+		conn_end(c);
+		return;
+	}
 	c->connecting = true;
 }
 
@@ -366,7 +377,13 @@ int main(int argc, char **argv) {
 				if (!(re & (POLLOUT | POLLERR | POLLHUP))) { fsess_poll(c->s, t); if (c->s->state != FS_RUNNING) conn_end(c); continue; }
 				int e = 0; socklen_t el = sizeof(e);
 				getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &e, &el);
-				if (e) { conn_end(c); continue; }
+				if (e) {
+					char why[64];
+					snprintf(why, sizeof(why), "cannot connect: %s", strerror(e));
+					fsess_abort(c->s, why);
+					conn_end(c);
+					continue;
+				}
 				c->connecting = false;
 			}
 			if (re & POLLIN) {

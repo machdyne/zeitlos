@@ -110,6 +110,12 @@ needed for them. **Locally**, start it yourself -- `run bbs` in posix,
 (`term`'s Open bar connects; it does not start programs,
 [terminal.md](terminal.md)). A local call is like any other: it logs in.
 
+**At every start, with its zfed node:** Settings, **Services**, *BBS*,
+Turn on ([settings_app.md](settings_app.md), "Services") -- `fed` and
+`bbs` from then on, and now. The card's `bbs.cfg` connects the BBS to
+`fed0`; joining a network is then the BBS's own Sysop, Network
+([quickstart.md](quickstart.md)).
+
 The **first account made is the sysop's** (level 255, the `S` item on
 the menu): make yours before you open the listener to the world.
 
@@ -135,6 +141,9 @@ copy it between a card and a server and it works:
 | `node.id` | this BBS's id, 16 hex digits, made once (below) -- keep it with the messages |
 | `msgs/` | each area's `.log` (the messages) and `.idx` (its index) |
 | `lastread/` | `<user id>.txt`: where each user is in each forum |
+| `forums-removed`, `forums-dropped` | forums deleted (to bring back) and network forums dropped (not carried again) |
+| `net-forums`, `net-forums-<network>.json` | the networks' forums, as they last arrived; as last published (the publisher) |
+| `join-requests-<network>`, `leave-requests-<network>`, `nodes-disabled-<network>` | a publisher's queue, and the nodes it disabled |
 
 `sw/apps/bbs/data` is a starting point: a commented `bbs.cfg`, a first
 bulletin, and a note on `text/`.
@@ -293,6 +302,33 @@ it will be its name on the network (phase 6) -- so it is lower-case
 The name and description are for people and can change. `mail` is taken.
 Up to 31 forums; the order of the file is the order on screen. Read at
 start. A missing file is made with `general` and `zeitlos`.
+
+**Nobody needs to edit it by hand: Sysop, `F` Forums** -- a list of the
+forums, each with its levels and its network topic or "local":
+
+- **`A`** add one (its tag, name, description, levels); **`E`** or Enter
+  change one (everything but its tag, which names its files);
+  **`[` `]`** move it up or down.
+- **`D`** delete one: **its messages are kept** (`msgs/<tag>.*`), and
+  its line goes to `<datadir>/forums-removed`. **`R`** lists the removed
+  ones -- and messages on disk that no forum has (a `forums.cfg` edited
+  by hand) -- and Enter brings one back, as it was. A tag a removed forum
+  had is not given to a new one: its messages would become the new
+  forum's.
+- **`T`**: a federated forum made local again (its messages stay), or --
+  on the network's publisher -- a local one put on the network, as
+  `<network>/forum/<tag>`.
+- **`N`** (a BBS in a network it does not publish): the network's forums
+  ("The network's forums", below).
+
+Each change is written at once, **and only that forum's line changes**:
+comments, blank lines and the order of everything else stay as they
+were (a comment goes with the forum line after it); a deleted forum's
+line goes, new ones go at the end; the old file is replaced by renaming,
+never half-written. A deleted forum stays in memory, hidden, until the
+BBS restarts -- no forum changes its number under a caller reading one --
+and a caller in it is sent to the menu; it is not deleted while someone
+is writing in it.
 
 A caller sees the forums their level may read, numbered as they see
 them; `W` appears only where they may write.
@@ -469,9 +505,20 @@ general; General; 0; 10; Anything at all; timeless/forum/general
 local;   Local;   0; 10; This node only
 ```
 
-Every federated forum must be in one network (the topic's first
-segment). Restart the BBS after changing either file; its log then says
-`fed: connected`, or that it is trying every 5 seconds.
+**A BBS can be in up to four networks** -- a topic's first segment names
+its network. It is in the networks its forums' topics name, and in every
+network fed follows (fed's `STATUS`, asked at each connect): one joined
+while the BBS was away is carried too. With the `fed:` line, the BBS
+connects to fed whether or not a forum has a topic -- so its sysop can
+join or start a network from Sysop, Network ("The network"), and the
+forums and topics come from there: no file is edited by hand. Its log
+says `fed: connected`, or that it is trying every 5 seconds.
+
+Per network: one `SUB` takes them all (`t/*,g2/*`); `PUBLISHER` is
+asked of each; node names come from each list, and a letter's address
+is `handle@node` -- or `handle@node.network` where two lists give the
+name to different nodes (a letter from such a node shows the longer
+form, so a reply goes back the right way).
 
 ### How a post travels
 
@@ -585,7 +632,20 @@ names for lists of up to ~110 fully described nodes, keyed by the first
 
 ### Testing
 
-- `make -C sw/apps/bbs live` (`tests/live_fed.py`, 71 checks): two
+- `make -C sw/apps/bbs live`, `tests/live_join.py` (48 checks): a BBS
+  joins a network and leaves it from its sysop's screens. alpha's BBS
+  publishes t's forums; gamma -- a fed in no network, a BBS with forums
+  of its own -- joins with the code, pasted in two pieces: `fed.cfg`
+  changed, nothing else of it; t's forums carried, its own `general` kept
+  and t's carried as `general-t`, with their history. A forum dropped and
+  attached again; gamma starts a network of its own, its own forums on
+  it, and is in two -- t's posts still arriving; then leaves t -- its t
+  forums local, g2's kept, `fed.cfg`'s t lines gone, alpha's sysop
+  seeing the request and granting it. On alpha, the forum editor: a
+  forum added, a taken tag refused, put on the network (and t's forums
+  published again), renamed, moved, deleted and brought back, every
+  comment in `forums.cfg` kept.
+- `make -C sw/apps/bbs live` (`tests/live_fed.py`, 75 checks): two
   nodes, each a `fed` and `bbs-linux`, callers on telnet in zetta. Posts
   both ways, as `handle@node`; signed with the default and labelled so on
   the other node, and on screen; one sent unsigned, labelled so; a radio
@@ -596,10 +656,11 @@ names for lists of up to ~110 fully described nodes, keyed by the first
   either fed store in the clear -- and back; a letter to nobody, and to
   no such node; cancels honoured only where they should be; a forum
   carried later getting its history once. And joining: refused over
-  telnet; by SSH a malformed line and a taken name refused by fed's
-  check; two requests; the sysop told, the list and the requests shown,
-  one skipped, one declined (a letter), one approved (a letter); a third
-  `fed` set up from that letter alone, and the forum arriving there;
+  telnet; by SSH a malformed line, half of one (the rest asked for) and
+  a taken name refused by fed's check; two requests; the sysop told,
+  this node's status and the list and the requests shown, one skipped,
+  one declined (a letter), one approved (a letter, with the join code);
+  a third `fed` joined with that code alone, and the forum arriving there;
   disabled and enabled again through fed; this node not removable.
 - `tests/test_zport_fed.c` (in `make test`, 50 checks): the real `bbs.c`
   against a scripted kernel and `fed` -- the connect, an object in two
@@ -610,6 +671,67 @@ names for lists of up to ~110 fully described nodes, keyed by the first
   a signature is added, without bringing a deleted message back.
 
 ## The network
+
+**Sysop, `N` Network, on every BBS with a `fed:` line** -- this node, from
+fed's `STATUS`:
+
+```
+  This node   gamma    fingerprint 1012 37c6 882b 31d9
+  Key line -- what a publisher needs to add this node; copy it whole:
+zfed2:101237c6882b31d91c9c1c0c5883d8a74d13d056d19a222d39c0a2501594aaad:757d741a5
+19bf1a72cfc04f3aa5626faa4086c71c8a717031e03380fefc31367
+  t           on the list of 2 nodes
+  Peers
+    alpha               2 min ago, 3 new
+```
+
+-- the key line whole, at the left edge, to copy; each network, and
+whether this node is on its list yet ("NOT on the list yet: send your
+key line"); each peer and how its last session went, and when it
+failed, why, in fed's words ("cannot connect: Connection refused").
+Then:
+
+- **`J` Join a network**: the **join code** from the publisher's letter,
+  pasted; if it comes in pieces (a mail client wrapped it), each piece
+  and Enter -- the field keeps asking for "the rest" until the code is
+  whole, whitespace ignored. fed's `JOIN` adds the network to `fed.cfg`
+  and takes it at once; the network's forums arrive when this node has
+  had its first session (below).
+- **`S` Start a network**: a name, and this node's address (`host:port`,
+  where joining nodes reach it). fed's `NETWORK NEW` makes the publisher
+  key (`publisher-<name>.key`) and the first list; the screen shows the
+  publisher key -- to publish where joining sysops can check it -- and
+  says to back the file up. Then "Put all of this BBS's forums on it?".
+- **`L` Leave**: fed asks the publisher to take this node off the list
+  (`fed.leave`, signed by this node) and takes the network out of
+  `fed.cfg`; this BBS's forums of it become local, their messages kept.
+  The publisher cannot leave its own network.
+- **`F`** the forum editor; **`N`** (the publisher) the node list and
+  the requests, below.
+
+With several networks, `L` asks which to leave (not one this node
+publishes), and `N` which network's nodes to show; the main menu's `J`
+asks which network to join, where this BBS publishes more than one.
+
+### The network's forums
+
+The publisher's BBS publishes its federated forums on `<network>/forums`
+(`bbs.forums`, a state object signed by the **publisher key**, so fed
+takes it from nobody else) whenever they change:
+
+```
+{"network": "t", "forums": [{"topic": "t/forum/general", "name": "General", "desc": "Anything at all"}]}
+```
+
+**Every other BBS in the network carries them all** as they arrive --
+under a tag of its own: the topic's last part, or, if that is taken
+here, with the network's name (`general-t`), or numbered. **Nothing of
+the BBS's own is renamed, merged or deleted.** Sysop, `F`, `N` shows
+them: **`C`** carry one, **`D`** drop one (it stays here, local, with its
+messages, and is not carried again: `<datadir>/forums-dropped`), **`A`**
+attach one to a local forum (posts from then on go to the network).
+
+### The node list and the requests
 
 Where this BBS's `fed` holds its network's publisher key (it asks fed,
 `PUBLISHER`, when it connects), the BBS adds nodes to the network --
@@ -630,25 +752,30 @@ request that would work reaches the sysop. Then its fingerprint, to
 compare with what `fed key` showed, and "Send it to the sysop?". One
 request per user: asking again replaces it, and `W` withdraws it.
 
-**The sysop: Sysop, `N` Network** -- told on the arriving screen and by
-a count beside Sysop on the main menu when requests are waiting:
+**The sysop: Sysop, `N` Network, `N`** -- told on the arriving screen and
+by a count beside Sysop on the main menu when requests are waiting:
 
 - **The node list**: name, sysop, address, fingerprint; this node marked
   `*`; disabled ones last.
 - **`R`: the requests**, one at a time -- who asked (since when, how many
   calls), the node, its address and fingerprint -- and **`Y`** approve:
   fed adds it, and the requester gets a letter from `postmaster` with the
-  two lines their `fed.cfg` needs (`network:` with the publisher key,
-  `peer:` with this node's key line and address); **`N`** decline, and
-  they are told; **`S`** skip, to decide later. A screen warns when this
-  node has no address on the list, which the letter needs.
+  **join code** -- `zfed2join:<network>:<publisher key>:<this node's key
+  line>@<this node's address>` -- to paste at Sysop, Network, `J`;
+  **`N`** decline, and they are told; **`S`** skip, to decide later. A
+  screen warns when this node has no address on the list, which the
+  code needs.
+- **Leave requests** in the same queue: a node's own `fed.leave`, signed
+  by it -- **`Y`** takes it off the list, **`N`** keeps it.
 - **`D`: disable**, and `D` again to enable: off the network's list,
   remembered here with its key line, sysop and address, so putting it
   back is one key. **`X`: remove** (for a disabled node: forget it).
   This node itself is neither. Every change is logged.
 
-Kept in `<datadir>/join-requests` and `<datadir>/nodes-disabled`, text,
-a record a line. The screens wait for fed's answers without holding the
+Kept per network in `<datadir>/join-requests-<network>`,
+`leave-requests-<network>` and `nodes-disabled-<network>`, text, a
+record a line (a BBS from before several networks: its files become the
+first network it publishes, the first time it starts). The screens wait for fed's answers without holding the
 BBS up; if the link drops, they say so.
 
 ## Users

@@ -26,6 +26,7 @@ test:
 		$(C)/zwidget.c $(C)/zfont_data.c $(C)/zobj.c $(C)/zeitlos.c $(C)/zfsapp.c $(C)/zcfg.c \
 		$(C)/zrtc.c $(C)/zkbd.c $(C)/zspeak.c $(C)/zaccent.c $(C)/zaccent_names.c $(C)/zi18n.c
 	mkdir -p /tmp/settings-render
-	/tmp/settings_render /tmp/settings-render/s || [ $$? -eq 77 ]
+	@/tmp/settings_render /tmp/settings-render/s; r=$$?; if [ $$r -eq 77 ] && command -v qemu-x86_64 >/dev/null; then \
+		qemu-x86_64 -B 0x100000000 /tmp/settings_render /tmp/settings-render/s; r=$$?; fi; [ $$r -eq 0 ] || [ $$r -eq 77 ]
 
 include ../../common/app.mk

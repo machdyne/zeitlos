@@ -609,3 +609,5 @@ void fsess_poll(fsess_t *s, uint32_t now_ms) {
 void fsess_closed(fsess_t *s) {
 	if (s->state == FS_RUNNING) fail(s, "the connection closed");
 }
+
+void fsess_abort(fsess_t *s, const char *why) { fail(s, why); }

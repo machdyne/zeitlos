@@ -190,7 +190,7 @@ int main(void) {
 		int ol = snprintf(obj, sizeof(obj), "ZFED2\ntopic: t/forum/general\ntype: bbs.post\nformat: json\nkind: log\n"
 			"origin: %s\ntime: %u\nseq: 1\nlen: %d\n\n%s", other, (unsigned)plat_now(), pl, payload);
 		char hello[200];
-		snprintf(hello, sizeof(hello), "OK %s alpha\nOK no\nOK subscribed after 0\n", self);
+		snprintf(hello, sizeof(hello), "OK %s alpha\nOK no\nOK subscribed after 0\nOK 0\n", self);
 		mark = nout;
 		deliver_data(FED, 1, hello);
 		steps(1);
@@ -276,7 +276,7 @@ int main(void) {
 		deliver(FED, Z_PORT_CONNECTED, 0, z_obj_uint32(3));
 		steps(2);
 		char hello[240];
-		snprintf(hello, sizeof(hello), "OK %s 0123456789abcdef alpha\nOK no\nOK subscribed after 7\nOK %064d 9\n", self, 5);
+		snprintf(hello, sizeof(hello), "OK %s 0123456789abcdef alpha\nOK no\nOK subscribed after 7\nOK 0\nOK %064d 9\n", self, 5);
 		deliver_data(FED, 3, hello);				// KEY, SUB, and the post waiting since section 3
 		steps(2);
 		user_t u;
@@ -341,7 +341,7 @@ int main(void) {
 		deliver(FED, Z_PORT_CONNECTED, 0, z_obj_uint32(4));
 		steps(2);
 		char hello[600];
-		snprintf(hello, sizeof(hello), "%sOK no\nOK subscribed after 9\n", key);
+		snprintf(hello, sizeof(hello), "%sOK no\nOK subscribed after 9\nOK 0\n", key);
 		deliver_data(FED, 4, hello);
 		steps(2);
 		mark = nout;
@@ -376,7 +376,7 @@ int main(void) {
 	{
 		char key[400], hello[600], p[160], topics[400];
 		snprintf(key, sizeof(key), "OK %s 0123456789abcdef alpha zfed2:%s:%s ed25519,ml-dsa-65,ml-kem-1024\n", self, self, self);
-		snprintf(hello, sizeof(hello), "%sOK no\nOK subscribed after 20\n", key);
+		snprintf(hello, sizeof(hello), "%sOK no\nOK subscribed after 20\nOK 0\n", key);
 		deliver_data(FED, 5, hello);
 		steps(2);
 		// the file, since the first connection: the topics it had, and no history asked
@@ -477,7 +477,7 @@ int main(void) {
 		char hello[700];
 		snprintf(hello, sizeof(hello), "OK %s 0123456789abcdef alpha zfed2:%s:%s ed25519,ml-dsa-65,ml-kem-1024\n"
 			"OK no\n"
-			"OK 0 sign\nOK 45 sign\nOK 0 nosign\nOK subscribed after 40\n", self, self, self);
+			"OK 0 sign\nOK 45 sign\nOK 0 nosign\nOK subscribed after 40\nOK 0\n", self, self, self);
 		deliver_data(FED, 9, hello);
 		steps(2);
 		CK(fed_sign_cost(FED_ALG_NONE) == 0 && fed_sign_cost(FED_ALG_ED25519) == 0 && fed_sign_cost(FED_ALG_MLDSA) == 45 &&

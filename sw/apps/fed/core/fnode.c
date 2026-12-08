@@ -162,9 +162,14 @@ bool fnode_config(const char *text, fcfg_t *c, char *err, int errlen) {
 			if (c->npeers >= FNODE_PEERS) { snprintf(err, (size_t)errlen, "line %d: too many peers", lineno); return false; }
 			fpeer_t *p = &c->peers[c->npeers];
 			memset(p, 0, sizeof(*p));
-			if (!fkeys_line_parse(v, p->id, p->pin)) { snprintf(err, (size_t)errlen, "line %d: not a key line (zfed2:<id>:<pin>, from `fed key`)", lineno); return false; }
-			c->npeers++;
-			for (char *w = strtok(v + FKEYS_LINE, " \t"); w; w = strtok(NULL, " \t")) {
+			int kl = fkeys_line_scan(v, p->id, p->pin);
+			if (kl < 0) { snprintf(err, (size_t)errlen, "line %d: not a key line (zfed2:<id>:<pin>, from `fed key`)", lineno); return false; }
+			// the same peer twice (two networks' lines): one peer, the later
+			// line's address and limit
+			for (int j = 0; j < c->npeers; j++)
+				if (!memcmp(c->peers[j].id, p->id, 32)) { c->peers[j] = *p; p = &c->peers[j]; break; }
+			if (p == &c->peers[c->npeers]) c->npeers++;
+			for (char *w = strtok(v + kl, " \t"); w; w = strtok(NULL, " \t")) {
 				if (!strncmp(w, "max=", 4)) {
 					// this link's limit: objects larger are not sent over it
 					long m = atol(w + 4);
@@ -322,6 +327,18 @@ static int list_net(const char *topic) {
 	return strcmp(topic, t) ? -1 : n;
 }
 
+// Is this one of a network's topics its publisher key owns -- its list,
+// or its forums (<network>/forums: the forums its BBSs carry, docs/bbs.md,
+// "The network's forums")? Its network, or -1.
+static int pub_net(const char *topic) {
+	int n = network_of(topic);
+	char t[FOBJ_TOPIC_MAX + 1];
+	if (n < 0) return -1;
+	if (list_net(topic) == n) return n;
+	snprintf(t, sizeof(t), "%.32s/forums", g_cfg.networks[n].name);
+	return strcmp(topic, t) ? -1 : n;
+}
+
 static bool is_bundle_obj(const fobj_t *o) {
 	return !strncmp(o->topic, "fed/node/", 9) && o->kind == FOBJ_STATE && !strcmp(o->key, "keys");
 }
@@ -372,7 +389,7 @@ bool fnode_origin_ok(const uint8_t origin[32], const char *topic) {
 	}
 	int n = network_of(topic);
 	if (n >= 0) {
-		if (list_net(topic) == n) return !memcmp(origin, g_cfg.networks[n].publisher, 32);	// its list: under the trusted key
+		if (pub_net(topic) == n) return !memcmp(origin, g_cfg.networks[n].publisher, 32);	// its list, its forums: under the trusted key
 		// its other topics: its members (and whom the sysop configured)
 		return is_me(origin) || member_of(n, origin) || peer_of(origin) >= 0 ||
 			in_list(g_cfg.members, g_cfg.nmembers, origin);
@@ -548,7 +565,7 @@ static bool any_checked(const fsigs_t *sg) {
 }
 
 static bool accept(const fobj_t *o, fsigs_t *sg, int via) {
-	int n = network_of(o->topic), ln = list_net(o->topic);
+	int n = network_of(o->topic), ln = list_net(o->topic), pn = pub_net(o->topic);
 	uint32_t mx = net_max(o);
 	g_why[0] = 0;
 	if (mx && o->size > mx) REFUSE("%u bytes: larger than this network takes (%u)", (unsigned)o->size, (unsigned)mx);
@@ -563,6 +580,19 @@ static bool accept(const fobj_t *o, fsigs_t *sg, int via) {
 				fsig_add(&keep, sg->s[i].name, sg->s[i].sig, sg->s[i].len);
 		*sg = keep;
 		if (!keep.n) REFUSE("a list not signed by %s's publisher key", g_cfg.networks[ln].name);
+		return true;
+	}
+	// the network's forums: the same, any state object under key "list"
+	if (pn >= 0) {
+		fsigs_t keep;
+		memset(&keep, 0, sizeof(keep));
+		if (o->kind != FOBJ_STATE || strcmp(o->key, "list") || o->format != FOBJ_JSON) REFUSE("not a forums list");
+		for (int i = 0; i < sg->n; i++)
+			if (!strcmp(sg->s[i].name, g_cfg.networks[pn].alg) &&
+					fsig_check(sg->s[i].name, g_cfg.networks[pn].publisher, 32, o->origin, o->id, sg->s[i].sig, sg->s[i].len))
+				fsig_add(&keep, sg->s[i].name, sg->s[i].sig, sg->s[i].len);
+		*sg = keep;
+		if (!keep.n) REFUSE("%s's forums not signed by its publisher key", g_cfg.networks[pn].name);
 		return true;
 	}
 	// a bundle: its pin is its authentication
@@ -663,8 +693,16 @@ typedef struct {
 	char addr[64];
 	uint8_t pin[32];
 	uint32_t gen;					// g_member_gen when it began
+	uint32_t n;						// g_sess_n when it began: after a LEAVE, or before
 } slot_t;
 static slot_t g_slot[FNODE_SESSIONS];
+static fcfg_t g_ncfg;				// fed.cfg read again (TRUST, JOIN, LEAVE, NETWORK NEW)
+static uint32_t g_sess_n;
+// LEAVE: a network this node is leaving -- its fed.leave published, its
+// lines in fed.cfg until a session after it, with a member, ends well
+static char g_leaving[FNODE_NETWORKS][33];
+static uint32_t g_leave_after;
+static void leave_done(const char *net);
 
 static bool cb_allowed(const uint8_t id[32], void *ctx) {
 	slot_t *sl = ctx;
@@ -688,6 +726,7 @@ fsess_t *fnode_session(bool initiator, int peer, const char *addr, uint32_t now_
 		sl->initiator = initiator;
 		sl->peer = peer;
 		sl->gen = g_member_gen;
+		sl->n = ++g_sess_n;
 		snprintf(sl->addr, sizeof(sl->addr), "%s", addr ? addr : "");
 		fsess_cfg_t c;
 		memset(&c, 0, sizeof(c));
@@ -718,11 +757,23 @@ void fnode_session_end(fsess_t *s, uint32_t now_ms) {
 	static const uint8_t none[32];
 	bool known_peer = memcmp(s->peer_key, none, 32) != 0;
 	if (known_peer) fobj_short_id(s->peer_key, sid);
+	else if (sl->initiator && sl->peer >= 0) fobj_short_id(g_cfg.peers[sl->peer].id, sid);
 	// the membership changed while it ran: its END recorded a cursor past
 	// what it refused before -- cleared again, so the next session asks anew
 	if (sl->gen != g_member_gen && s->state == FS_DONE) fstore_set_cursor(s->peer_key, 0, 0);
 	bool ok = s->state == FS_DONE;
-	if (sl->initiator) {
+	// for STATUS: a configured peer's last session, whichever side began it
+	int pi = sl->initiator ? sl->peer : known_peer ? peer_of(s->peer_key) : -1;
+	if (pi >= 0) {
+		fpeer_t *q = &g_cfg.peers[pi];
+		q->tried = true;
+		q->last_ok = ok;
+		q->last_ms = now_ms ? now_ms : 1;
+		q->last_new = s->stats.got_new;
+		if (ok) { q->ever_ok = true; q->ok_ms = q->last_ms; }
+		else snprintf(q->why, sizeof(q->why), "%s", s->error);
+	}
+	if (sl->initiator && sl->peer >= 0) {
 		fpeer_t *p = &g_cfg.peers[sl->peer];
 		if (ok) { p->backoff_s = 0; p->due_ms = now_ms + g_cfg.poll_s * 1000; }
 		else {
@@ -732,7 +783,7 @@ void fnode_session_end(fsess_t *s, uint32_t now_ms) {
 			p->due_ms = now_ms + p->backoff_s * 1000;
 		}
 		if (!p->due_ms) p->due_ms = 1;
-	} else {
+	} else if (!sl->initiator) {
 		uint32_t a = hash(sl->addr, (uint32_t)strlen(sl->addr)), k = hash(s->peer_key, 32);
 		if (ok) { lim_clear(a); lim_clear(k); }
 		else { lim_fail(a); if (s->phase >= 1) lim_fail(k); }
@@ -745,6 +796,16 @@ void fnode_session_end(fsess_t *s, uint32_t now_ms) {
 		s->stats.got_expired ? "; some arrived already expired -- is the sending node's clock right?" : "");
 	plat_log(line);
 	sl->used = false;
+	// a LEAVE waiting for this: a member has had the fed.leave offered
+	if (ok && known_peer && sl->n > g_leave_after)
+		for (int n = 0; n < g_cfg.nnetworks; n++)
+			for (int L = 0; L < FNODE_NETWORKS; L++)
+				if (g_leaving[L][0] && !strcmp(g_leaving[L], g_cfg.networks[n].name) && member_of(n, s->peer_key)) {
+					char net[33];
+					memcpy(net, g_leaving[L], sizeof(net));
+					leave_done(net);
+					return;					// fed.cfg taken again: indexes changed
+				}
 }
 
 int fnode_due(uint32_t now_ms) {
@@ -774,22 +835,27 @@ static uint64_t next_seq(void) {
 }
 
 
-// The publisher key, from <dir>/publisher.key (its 48-byte seed, in hex):
-// for network n's list, if this node holds it.
+// The publisher key for network n's list, if this node holds it: its
+// 48-byte seed, in hex, in <dir>/publisher-<network>.key (NETWORK NEW
+// makes one per network), or <dir>/publisher.key (`fed publisher keygen`).
 static bool publisher_key(int n, uint8_t sk[64]) {
 	char p[200], hx[100];
 	uint8_t seed[48], pk[32];
-	snprintf(p, sizeof(p), "%s/publisher.key", g_dir);
-	int h = plat_open(p, PLAT_READ);
-	if (h < 0) return false;
-	int r = plat_read(h, hx, sizeof(hx) - 1);
-	plat_close(h);
-	if (r < 96 || !unhex(hx, seed, 48)) return false;
-	crypto_wipe(hx, sizeof(hx));
-	fkeys_publisher(seed, pk, sk);
-	crypto_wipe(seed, sizeof(seed));
-	if (!strcmp(g_cfg.networks[n].alg, "slh-dsa-sha2-128s") && !memcmp(pk, g_cfg.networks[n].publisher, 32)) return true;
-	crypto_wipe(sk, 64);
+	for (int f = 0; f < 2; f++) {
+		if (f == 0) snprintf(p, sizeof(p), "%s/publisher-%s.key", g_dir, g_cfg.networks[n].name);
+		else snprintf(p, sizeof(p), "%s/publisher.key", g_dir);
+		int h = plat_open(p, PLAT_READ);
+		if (h < 0) continue;
+		int r = plat_read(h, hx, sizeof(hx) - 1);
+		plat_close(h);
+		bool got = r >= 96 && unhex(hx, seed, 48);
+		crypto_wipe(hx, sizeof(hx));
+		if (!got) continue;
+		fkeys_publisher(seed, pk, sk);
+		crypto_wipe(seed, sizeof(seed));
+		if (!strcmp(g_cfg.networks[n].alg, "slh-dsa-sha2-128s") && !memcmp(pk, g_cfg.networks[n].publisher, 32)) return true;
+		crypto_wipe(sk, 64);
+	}
 	return false;
 }
 
@@ -801,7 +867,7 @@ static int publish(const char *topic, const char *type, const char *format, cons
 	fobj_t o;
 	fsigs_t sg;
 	uint32_t pos;
-	int ln = list_net(topic);
+	int ln = pub_net(topic);			// signed by the publisher key: a list, or the forums
 	memset(&o, 0, sizeof(o));
 	memset(&sg, 0, sizeof(sg));
 	// refused, never cut short: a truncated topic is a DIFFERENT topic
@@ -840,7 +906,8 @@ static int publish(const char *topic, const char *type, const char *format, cons
 	if (ln >= 0) {
 		uint8_t sk[64];
 		if (!publisher_key(ln, sk))
-			return snprintf(reply, (size_t)cap, "ERR this node does not hold %s's publisher key (publisher.key)\n", g_cfg.networks[ln].name);
+			return snprintf(reply, (size_t)cap, "ERR this node does not hold %s's publisher key (publisher-%s.key or publisher.key)\n",
+				g_cfg.networks[ln].name, g_cfg.networks[ln].name);
 		bool ok = fkeys_publisher_sign(sk, o.origin, o.id, sigbuf);
 		crypto_wipe(sk, sizeof(sk));
 		if (!ok) return snprintf(reply, (size_t)cap, "ERR the list could not be signed\n");
@@ -863,7 +930,7 @@ static int publish(const char *topic, const char *type, const char *format, cons
 			r == FSTORE_EXPIRED ? "already past retention" : "already stored");
 		fstore_sync();
 		fobj_parse(g_rec, (uint32_t)n, 0, &po, NULL);
-		if (ln >= 0) { load_list(ln); if (g_haslist[ln]) changed("a new node list, published here"); }
+		if (ln >= 0 && list_net(topic) == ln) { load_list(ln); if (g_haslist[ln]) changed("a new node list, published here"); }
 		cancel_arrived(&po);
 	}
 	char id[65];
@@ -929,7 +996,7 @@ static int cost(const char *name) {
 // and PUB. Here those are answered in-process, so the BBS and the command
 // line edit a list the same way, checked the same way.
 
-static char g_admin_out[4096];
+static char g_admin_out[6144];
 static int g_admin_len;
 
 static void admin_out(const char *line, void *ctx) {
@@ -1118,12 +1185,13 @@ static int load_record(const uint8_t *rec, uint32_t len, char *reply, int cap) {
 static int trust(const char *net, const char *key, char *reply, int cap) {
 	char line[300], kb[120];
 	snprintf(line, sizeof(line), "network: %s %s\n", net, key);
-	static fcfg_t c;
+	fcfg_t *cp = &g_ncfg;			// shared with fed.cfg taken again: never at once
+#define c (*cp)
 	if (!fnode_config(line, &c, kb, sizeof(kb))) return snprintf(reply, (size_t)cap, "ERR %s\n", kb);
 	for (int n = 0; n < g_cfg.nnetworks; n++) {
 		if (strcmp(g_cfg.networks[n].name, net)) continue;
 		memcpy(g_cfg.networks[n].publisher, c.networks[0].publisher, 32);
-		snprintf(g_cfg.networks[n].alg, sizeof(g_cfg.networks[n].alg), "%s", c.networks[0].alg);
+		memcpy(g_cfg.networks[n].alg, c.networks[0].alg, sizeof(g_cfg.networks[n].alg));
 		g_haslist[n] = false;
 		load_list(n);
 		changed("a new publisher key");
@@ -1133,6 +1201,516 @@ static int trust(const char *net, const char *key, char *reply, int cap) {
 	g_cfg.networks[g_cfg.nnetworks++] = c.networks[0];
 	changed("a new network");
 	return snprintf(reply, (size_t)cap, "OK\n");
+}
+#undef c
+
+// -- fed.cfg, changed by fed itself: JOIN, LEAVE, NETWORK NEW --
+//
+// Only the lines a change is about are touched; every other byte -- the
+// sysop's comments, order, blank lines -- stays as it was. Lines fed adds
+// for a network say so: "# networks: t mesh-de" after a peer: or a
+// subscribe: line. LEAVE takes those out, and never a line without it
+// (a peer the sysop wrote is theirs), except the network: line itself.
+// The new text is checked whole before it is written; the old one is
+// kept as fed.cfg.bak.
+
+static char g_ctext[8192], g_cnew[8192];
+static int g_cnlen;
+static void needed_wants(void);
+
+static bool cfg_read(void) { return admin_cfg(g_ctext, sizeof(g_ctext), NULL); }
+
+static void cn_put(const char *s, int n) {
+	if (n < 0) n = (int)strlen(s);
+	if (g_cnlen + n >= (int)sizeof(g_cnew)) { g_cnlen = (int)sizeof(g_cnew); return; }	// too long: refused below
+	memcpy(g_cnew + g_cnlen, s, (size_t)n);
+	g_cnlen += n;
+	g_cnew[g_cnlen] = 0;
+}
+
+// One line of fed.cfg: its key ("peer"), its value and its comment, each
+// trimmed, into the caller's buffers. False for a blank or comment line.
+static bool cfg_line(const char *l, int n, char *k, int kc, char *v, int vc, char *cm, int cc) {
+	char b[600];
+	if (n >= (int)sizeof(b)) n = (int)sizeof(b) - 1;
+	memcpy(b, l, (size_t)n);
+	b[n] = 0;
+	b[strcspn(b, "\r\n")] = 0;
+	char *h = strchr(b, '#');
+	cm[0] = 0;
+	if (h) { *h = 0; snprintf(cm, (size_t)cc, "%s", trim(h + 1)); }
+	char *s = trim(b), *colon = strchr(s, ':');
+	if (!*s || !colon) return false;
+	*colon = 0;
+	snprintf(k, (size_t)kc, "%s", trim(s));
+	snprintf(v, (size_t)vc, "%s", trim(colon + 1));
+	return true;
+}
+
+// "networks: a b" in a comment: is `net` one of them? The rest of the
+// list without it, into `rest` (may be NULL).
+static bool marked(const char *cm, const char *net, bool *has_marker, char *rest, int rc) {
+	bool in = false;
+	int o = 0;
+	if (rest) rest[0] = 0;
+	*has_marker = !strncmp(cm, "networks:", 9);
+	if (!*has_marker) return false;
+	char b[200];
+	snprintf(b, sizeof(b), "%s", cm + 9);
+	for (char *w = strtok(b, " \t,"); w; w = strtok(NULL, " \t,")) {
+		if (!strcmp(w, net)) { in = true; continue; }
+		if (rest) o += snprintf(rest + o, (size_t)(rc - o), "%s%s", o ? " " : "", w);
+		if (o >= rc) o = rc - 1;
+	}
+	return in;
+}
+
+// The new text checked whole, written (the old kept as fed.cfg.bak), and
+// taken at once. 0, or -1 with why in `err`.
+static int cfg_commit(char *err, int ecap) {
+	char p[200], q[200];
+	if (g_cnlen >= (int)sizeof(g_cnew)) { snprintf(err, (size_t)ecap, "fed.cfg would be too long"); return -1; }
+	if (!fnode_config(g_cnew, &g_ncfg, err, ecap)) return -1;
+	snprintf(p, sizeof(p), "%s/fed.cfg.new", g_dir);
+	int h = plat_open(p, PLAT_CREATE);
+	if (h < 0 || plat_write(h, g_cnew, g_cnlen) != g_cnlen || !plat_sync(h)) {
+		if (h >= 0) plat_close(h);
+		snprintf(err, (size_t)ecap, "fed.cfg could not be written (in %.60s)", g_dir);
+		return -1;
+	}
+	plat_close(h);
+	snprintf(q, sizeof(q), "%s/fed.cfg.bak", g_dir);
+	h = plat_open(q, PLAT_CREATE);
+	if (h >= 0) { plat_write(h, g_ctext, (int)strlen(g_ctext)); plat_sync(h); plat_close(h); }
+	snprintf(q, sizeof(q), "%s/fed.cfg", g_dir);
+	if (!plat_rename(p, q)) { snprintf(err, (size_t)ecap, "fed.cfg could not be replaced"); return -1; }
+	return 0;
+}
+
+static void leaving_scan(const char *text);
+
+// fed.cfg taken again while running: peers keep their timing and their
+// STATUS by id; a session under way keeps its peer; the radio keeps its
+// settings (a restart changes those); lists are loaded again, and a
+// network new here asks every peer from the start.
+static void cfg_apply(void) {
+	fcfg_t *n = &g_ncfg;
+	bool fresh = false;
+	for (int i = 0; i < n->npeers; i++) {
+		fpeer_t *np = &n->peers[i];
+		for (int j = 0; j < g_cfg.npeers; j++) {
+			fpeer_t *op = &g_cfg.peers[j];
+			if (memcmp(op->id, np->id, 32)) continue;
+			np->due_ms = op->due_ms; np->backoff_s = op->backoff_s;
+			np->last_ms = op->last_ms; np->ok_ms = op->ok_ms;
+			np->tried = op->tried; np->ever_ok = op->ever_ok; np->last_ok = op->last_ok;
+			np->last_new = op->last_new;
+			memcpy(np->why, op->why, sizeof(np->why));
+			// a new address: tried now, not after a backoff for the old one
+			if (strcmp(op->host, np->host) || op->port != np->port) { np->due_ms = 0; np->backoff_s = 0; }
+		}
+	}
+	for (int i = 0; i < n->nnetworks; i++) {
+		bool had = false;
+		for (int j = 0; j < g_cfg.nnetworks; j++)
+			if (!strcmp(g_cfg.networks[j].name, n->networks[i].name) && !memcmp(g_cfg.networks[j].publisher, n->networks[i].publisher, 32)) had = true;
+		if (!had) fresh = true;
+	}
+	for (int k = 0; k < FNODE_SESSIONS; k++) {
+		slot_t *sl = &g_slot[k];
+		if (!sl->used || !sl->initiator || sl->peer < 0) continue;
+		int to = -1;
+		for (int i = 0; i < n->npeers; i++) if (!memcmp(n->peers[i].id, g_cfg.peers[sl->peer].id, 32)) to = i;
+		sl->peer = to;
+	}
+	n->radio = g_cfg.radio; n->radio_port = g_cfg.radio_port; n->radio_channel = g_cfg.radio_channel;
+	n->radio_max = g_cfg.radio_max; n->radio_pace_ms = g_cfg.radio_pace_ms;
+	n->gen = g_cfg.gen + 1;
+	g_cfg = *n;
+	needed_wants();
+	memset(g_haslist, 0, sizeof(g_haslist));
+	fnode_reload_lists();
+	leaving_scan(g_cnew);
+	if (fresh) changed("fed.cfg taken again, with a network new here");
+	else { g_member_gen++; plat_log("fed: fed.cfg taken again"); }
+}
+
+static int net_index(const char *name) {
+	for (int i = 0; i < g_cfg.nnetworks; i++) if (!strcmp(g_cfg.networks[i].name, name)) return i;
+	return -1;
+}
+
+// -- JOIN: a join code, from the publisher's approval letter --
+//
+//   zfed2join:<network>:<algorithm>:<publisher key>:<node id>:<pin>@<host>:<port>
+//
+// whitespace anywhere in it ignored (a wrapped copy). The node is the
+// one to reach the network through: the publisher's, usually.
+
+typedef struct {
+	char net[33], alg[32], pkh[65], line[FKEYS_LINE + 1], host[64];
+	uint8_t pk[32], id[32], pin[32];
+	uint16_t port;
+} join_t;
+
+static bool join_parse(const char *in, join_t *j, char *err, int ecap) {
+	char b[400], *f[6];
+	int n = 0;
+	for (const char *s = in; *s && n < (int)sizeof(b) - 1; s++)
+		if (*s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') b[n++] = *s;
+	b[n] = 0;
+	memset(j, 0, sizeof(*j));
+	if (strncmp(b, "zfed2join:", 10)) { snprintf(err, (size_t)ecap, "not a join code (zfed2join:...)"); return false; }
+	char *at = strchr(b, '@');
+	if (!at) { snprintf(err, (size_t)ecap, "the code has no address (@host:port) to reach the network at"); return false; }
+	*at = 0;
+	n = 0;
+	for (char *s = b + 10, *c; n < 6; s = c + 1) {
+		f[n++] = s;
+		if (!(c = strchr(s, ':'))) break;
+		*c = 0;
+	}
+	if (n != 5) { snprintf(err, (size_t)ecap, "a join code is zfed2join:NETWORK:ALGORITHM:KEY:ID:PIN@HOST:PORT"); return false; }
+	if (!fnet_name_ok(f[0])) { snprintf(err, (size_t)ecap, "'%s': not a network name", f[0]); return false; }
+	snprintf(j->net, sizeof(j->net), "%s", f[0]);
+	if (strcmp(f[1], "slh-dsa-sha2-128s")) { snprintf(err, (size_t)ecap, "'%s': not a publisher key algorithm this fed knows", f[1]); return false; }
+	snprintf(j->alg, sizeof(j->alg), "%s", f[1]);
+	if (!hex32(f[2], j->pk)) { snprintf(err, (size_t)ecap, "the publisher key is not 64 hex digits -- a damaged copy?"); return false; }
+	snprintf(j->pkh, sizeof(j->pkh), "%s", f[2]);
+	snprintf(j->line, sizeof(j->line), "zfed2:%.64s:%.64s", f[3], f[4]);
+	if (strlen(f[3]) != 64 || strlen(f[4]) != 64 || !fkeys_line_parse(j->line, j->id, j->pin)) {
+		snprintf(err, (size_t)ecap, "the node's key is not 64 + 64 hex digits -- a damaged copy?");
+		return false;
+	}
+	char *pc = strrchr(at + 1, ':');
+	long port = pc ? atol(pc + 1) : 0;
+	if (!pc || pc == at + 1 || port < 1 || port > 65535 || (size_t)(pc - at - 1) >= sizeof(j->host)) {
+		snprintf(err, (size_t)ecap, "'%s': not host:port", at + 1);
+		return false;
+	}
+	*pc = 0;
+	snprintf(j->host, sizeof(j->host), "%s", at + 1);
+	j->port = (uint16_t)port;
+	return true;
+}
+
+static int join(const char *code, char *reply, int cap) {
+	join_t j;
+	char err[160], k[16], v[400], cm[200], rest[200], addr[80];
+	if (!join_parse(code, &j, err, sizeof(err))) return snprintf(reply, (size_t)cap, "ERR %s\n", err);
+	if (is_me(j.id)) return snprintf(reply, (size_t)cap, "ERR that code is this node's own: it is for the node that joins\n");
+	int nn = net_index(j.net);
+	if (nn >= 0 && (strcmp(g_cfg.networks[nn].alg, j.alg) || memcmp(g_cfg.networks[nn].publisher, j.pk, 32)))
+		return snprintf(reply, (size_t)cap, "ERR this node follows a network called %s already, under another publisher key -- "
+			"nothing changed (leave it first, if the key really changed)\n", j.net);
+	if (nn < 0 && g_cfg.nnetworks == FNODE_NETWORKS) return snprintf(reply, (size_t)cap, "ERR this node follows %d networks: no room for more\n", FNODE_NETWORKS);
+	if (!cfg_read()) return snprintf(reply, (size_t)cap, "ERR no fed.cfg to change\n");
+	snprintf(addr, sizeof(addr), "%s:%u", j.host, (unsigned)j.port);
+	bool have_net = false, have_peer = false, have_sub = false, peer_moved = false;
+	g_cnlen = 0;
+	g_cnew[0] = 0;
+	for (const char *l = g_ctext; *l; ) {
+		int ln = (int)strcspn(l, "\n");
+		int full = ln + (l[ln] == '\n');
+		bool has;
+		if (cfg_line(l, ln, k, sizeof(k), v, sizeof(v), cm, sizeof(cm))) {
+			if (!strcmp(k, "network")) {
+				char nm[40];
+				snprintf(nm, sizeof(nm), "%.*s", (int)strcspn(v, " \t"), v);
+				if (!strcmp(nm, j.net)) have_net = true;
+			} else if (!strcmp(k, "subscribe")) {
+				char pat[40];
+				snprintf(pat, sizeof(pat), "%s/*", j.net);
+				char vb[400];
+				snprintf(vb, sizeof(vb), "%s", v);
+				for (char *w = strtok(vb, ";"); w; w = strtok(NULL, ";")) if (!strcmp(trim(w), pat)) have_sub = true;
+			} else if (!strcmp(k, "peer")) {
+				uint8_t id[32], pin[32];
+				int kl = fkeys_line_scan(v, id, pin);
+				if (kl >= 0 && !memcmp(id, j.id, 32)) {
+					// the same peer: its address now the code's; this network
+					// added to the ones it is marked for, if fed added it
+					char hp[80] = "", mx[24] = "", vb[400];
+					have_peer = true;
+					snprintf(vb, sizeof(vb), "%s", v + kl);
+					for (char *w = strtok(vb, " \t"); w; w = strtok(NULL, " \t")) {
+						if (!strncmp(w, "max=", 4)) snprintf(mx, sizeof(mx), " %s", w);
+						else snprintf(hp, sizeof(hp), "%s", w);
+					}
+					bool in = marked(cm, j.net, &has, NULL, 0);
+					if (strcmp(hp, addr) || (has && !in) || memcmp(pin, j.pin, 32)) {
+						char nl[600];
+						peer_moved = strcmp(hp, addr) != 0;
+						int o = snprintf(nl, sizeof(nl), "peer: %s %s%s", j.line, addr, mx);
+						if (has) o += snprintf(nl + o, sizeof(nl) - (size_t)o, "   # %s%s%s", cm, in ? "" : " ", in ? "" : j.net);
+						else if (cm[0]) o += snprintf(nl + o, sizeof(nl) - (size_t)o, "   # %s", cm);
+						cn_put(nl, -1);
+						cn_put("\n", 1);
+						l += full;
+						continue;
+					}
+				}
+			}
+		}
+		cn_put(l, full);
+		if (full == ln && ln) cn_put("\n", 1);	// the last line had no end
+		l += full;
+	}
+	(void)rest;
+	char add[700];
+	if (!have_net) { snprintf(add, sizeof(add), "network: %s %s:%s\n", j.net, j.alg, j.pkh); cn_put(add, -1); }
+	if (!have_peer) { snprintf(add, sizeof(add), "peer: %s %s   # networks: %s\n", j.line, addr, j.net); cn_put(add, -1); }
+	if (!have_sub) { snprintf(add, sizeof(add), "subscribe: %s/*   # networks: %s\n", j.net, j.net); cn_put(add, -1); }
+	if (!strcmp(g_cnew, g_ctext)) {
+		snprintf(add, sizeof(add), "fed: JOIN %s: this node follows it already -- nothing changed", j.net);
+		plat_log(add);
+		return snprintf(reply, (size_t)cap, "OK already %s: this node follows it already, through %s -- nothing changed\n", j.net, addr);
+	}
+	if (cfg_commit(err, sizeof(err))) return snprintf(reply, (size_t)cap, "ERR %s -- nothing changed\n", err);
+	cfg_apply();
+	// the peer asked now: the list, then the network's forums
+	for (int i = 0; i < g_cfg.npeers; i++) if (!memcmp(g_cfg.peers[i].id, j.id, 32)) { g_cfg.peers[i].due_ms = 0; g_cfg.peers[i].backoff_s = 0; }
+	char sid[17];
+	fobj_short_id(j.id, sid);
+	snprintf(add, sizeof(add), "fed: JOIN %s: through %s at %s%s", j.net, sid, addr, have_net ? " (a new address)" : "");
+	plat_log(add);
+	if (have_net) return snprintf(reply, (size_t)cap, "OK updated %s: followed already; %s\n", j.net,
+		peer_moved ? "the peer's address is now the code's" : "the peer's entry brought up to date");
+	return snprintf(reply, (size_t)cap, "OK joined %s: through %s at %s -- its list arrives at the first session\n", j.net, sid, addr);
+}
+
+// -- LEAVE: a network left --
+//
+// A fed.leave, signed by this node, published on <network>/leave: the
+// publisher's BBS shows it with its join requests. fed.cfg keeps the
+// network's lines -- marked "# leaving" -- until a session after it, with
+// one of the network's nodes, ends well; then they are taken out (or at
+// once: LEAVE <network> now).
+
+static bool cfg_without(const char *net, bool mark_only) {
+	char k[16], v[400], cm[200], rest[200];
+	if (!cfg_read()) return false;
+	g_cnlen = 0;
+	g_cnew[0] = 0;
+	for (const char *l = g_ctext; *l; ) {
+		int ln = (int)strcspn(l, "\n");
+		int full = ln + (l[ln] == '\n');
+		bool has, keep = true;
+		char nl[700];
+		nl[0] = 0;
+		if (cfg_line(l, ln, k, sizeof(k), v, sizeof(v), cm, sizeof(cm))) {
+			if (!strcmp(k, "network")) {
+				char nm[40];
+				snprintf(nm, sizeof(nm), "%.*s", (int)strcspn(v, " \t"), v);
+				if (!strcmp(nm, net)) {
+					if (!mark_only) keep = false;
+					else if (!strstr(cm, "leaving")) snprintf(nl, sizeof(nl), "network: %s   # %s%sleaving\n", v, cm, cm[0] ? " " : "");
+				}
+			} else if (mark_only) {
+				// nothing else changes until it is done
+			} else if (!strcmp(k, "peer") && marked(cm, net, &has, rest, sizeof(rest))) {
+				if (!rest[0]) keep = false;
+				else snprintf(nl, sizeof(nl), "peer: %s   # networks: %s\n", v, rest);
+			} else if (!strcmp(k, "subscribe")) {
+				// its patterns for this network out; the line, if none is left
+				char vb[400], pre[40];
+				int o = 0, out = 0;
+				snprintf(pre, sizeof(pre), "%s/", net);
+				snprintf(vb, sizeof(vb), "%s", v);
+				char kept[400];
+				kept[0] = 0;
+				for (char *w = strtok(vb, ";"); w; w = strtok(NULL, ";")) {
+					char *t = trim(w);
+					if (!*t) continue;
+					if (!strncmp(t, pre, strlen(pre))) { out++; continue; }
+					o += snprintf(kept + o, sizeof(kept) - (size_t)o, "%s%s", o ? "; " : "", t);
+				}
+				if (out) {
+					if (!kept[0]) keep = false;
+					else {
+						marked(cm, net, &has, rest, sizeof(rest));
+						snprintf(nl, sizeof(nl), "subscribe: %s%s%s\n", kept, has ? (rest[0] ? "   # networks: " : "") : (cm[0] ? "   # " : ""),
+							has ? rest : cm);
+					}
+				}
+			}
+		}
+		if (nl[0]) cn_put(nl, -1);
+		else if (keep) { cn_put(l, full); if (full == ln && ln) cn_put("\n", 1); }
+		l += full;
+	}
+	return true;
+}
+
+static void leave_done(const char *net) {
+	char err[160], line[200];
+	for (int L = 0; L < FNODE_NETWORKS; L++) if (!strcmp(g_leaving[L], net)) g_leaving[L][0] = 0;
+	if (!cfg_without(net, false) || cfg_commit(err, sizeof(err))) {
+		snprintf(line, sizeof(line), "fed: leaving %s: fed.cfg could not be changed -- its lines are still there", net);
+		plat_log(line);
+		return;
+	}
+	cfg_apply();
+	snprintf(line, sizeof(line), "fed: left %s: its lines are out of fed.cfg", net);
+	plat_log(line);
+}
+
+// Networks fed.cfg marks "# leaving": still to be finished.
+static void leaving_scan(const char *text) {
+	char k[16], v[400], cm[200];
+	memset(g_leaving, 0, sizeof(g_leaving));
+	int L = 0;
+	for (const char *l = text; *l && L < FNODE_NETWORKS; ) {
+		int ln = (int)strcspn(l, "\n");
+		if (cfg_line(l, ln, k, sizeof(k), v, sizeof(v), cm, sizeof(cm)) && !strcmp(k, "network") && strstr(cm, "leaving"))
+			snprintf(g_leaving[L++], sizeof(g_leaving[0]), "%.*s", (int)strcspn(v, " \t"), v);
+		l += ln + (l[ln] == '\n');
+	}
+	g_leave_after = g_sess_n;
+}
+
+static int leave(const char *net, bool now, char *reply, int cap) {
+	char err[160], payload[400], r2[200], idh[65];
+	int nn = net_index(net);
+	if (nn < 0) return snprintf(reply, (size_t)cap, "ERR this node does not follow a network called %s\n", net);
+	uint8_t sk[64];
+	bool pub = publisher_key(nn, sk);
+	crypto_wipe(sk, sizeof(sk));
+	if (pub) return snprintf(reply, (size_t)cap, "ERR this node publishes %s's list: it cannot leave it\n", net);
+	bool on = g_haslist[nn] && fnet_has(&g_list[nn], fkeys_id(), NULL, NULL);
+	bool sent = false;
+	if (on) {
+		// signed: the publisher acts on it only if it is this node's
+		char topic[FOBJ_TOPIC_MAX + 1];
+		fobj_hex(fkeys_id(), 32, idh);
+		int pl = snprintf(payload, sizeof(payload), "{\"network\": \"%s\", \"id\": \"%s\"}", net, idh);
+		snprintf(topic, sizeof(topic), "%s/leave", net);
+		publish(topic, "fed.leave", "json", "log", "-", (const uint8_t *)payload, (uint32_t)pl, "ml-dsa-65", false, r2, sizeof(r2));
+		sent = !strncmp(r2, "OK", 2);
+		if (!sent) { r2[strcspn(r2, "\n")] = 0; snprintf(payload, sizeof(payload), "fed: LEAVE %s: the request was not published: %s", net, r2); plat_log(payload); }
+	}
+	if (now || !sent) {
+		if (!cfg_without(net, false) || cfg_commit(err, sizeof(err))) return snprintf(reply, (size_t)cap, "ERR %s -- nothing changed\n", err);
+		cfg_apply();
+		snprintf(payload, sizeof(payload), "fed: left %s%s", net, sent ? " (a request to be taken off its list sent)" : "");
+		plat_log(payload);
+		return snprintf(reply, (size_t)cap, "OK left %s: its lines are out of fed.cfg%s\n", net,
+			sent ? "; the request to be taken off the list goes no further than this node" :
+			on ? "" : " (this node was not on its list)");
+	}
+	if (!cfg_without(net, true) || cfg_commit(err, sizeof(err))) return snprintf(reply, (size_t)cap, "ERR %s\n", err);
+	cfg_apply();
+	for (int i = 0; i < g_cfg.npeers; i++) g_cfg.peers[i].due_ms = 0;		// sent on its way now
+	snprintf(payload, sizeof(payload), "fed: LEAVE %s: a request to be taken off its list published; its lines go at the next good session", net);
+	plat_log(payload);
+	return snprintf(reply, (size_t)cap, "OK leaving %s: the request goes out at the next session with one of its nodes; "
+		"then its lines are taken out of fed.cfg\n", net);
+}
+
+// -- NETWORK NEW: a network started here --
+//
+// Its publisher key made (publisher-<name>.key, beside fed.cfg: back it
+// up -- the network's list can be signed with nothing else), its
+// network: and subscribe: lines added, and its first list published:
+// this node on it, with its address.
+static int network_new(const char *net, const char *addr, char *reply, int cap) {
+	char err[160], p[200], hx[100], pkh[65], add[300];
+	uint8_t seed[48], pk[32], sk[64];
+	if (!fnet_name_ok(net)) return snprintf(reply, (size_t)cap, "ERR a network name is 1-32 of a-z 0-9 -\n");
+	if (net_index(net) >= 0) return snprintf(reply, (size_t)cap, "ERR this node follows a network called %s already\n", net);
+	if (g_cfg.nnetworks == FNODE_NETWORKS) return snprintf(reply, (size_t)cap, "ERR this node follows %d networks: no room for more\n", FNODE_NETWORKS);
+	if (addr && (strlen(addr) > FNET_ADDR_MAX || !strchr(addr, ':'))) return snprintf(reply, (size_t)cap, "ERR addr= is host:port\n");
+	if (!cfg_read()) return snprintf(reply, (size_t)cap, "ERR no fed.cfg to change\n");
+	snprintf(p, sizeof(p), "%s/publisher-%s.key", g_dir, net);
+	if (plat_size(p) >= 0) return snprintf(reply, (size_t)cap, "ERR %s is there already -- a network started here before? "
+		"Its fed.cfg line: network: %s slh-dsa-sha2-128s:<its key>\n", p, net);
+	plat_random(seed, sizeof(seed));
+	fkeys_publisher(seed, pk, sk);
+	crypto_wipe(sk, sizeof(sk));
+	fobj_hex(seed, 48, hx);
+	crypto_wipe(seed, sizeof(seed));
+	int h = plat_open(p, PLAT_SECRET);
+	bool ok = h >= 0 && plat_write(h, hx, 96) == 96 && plat_write(h, "\n", 1) == 1 && plat_sync(h);
+	if (h >= 0) plat_close(h);
+	crypto_wipe(hx, sizeof(hx));
+	if (!ok) { plat_unlink(p); return snprintf(reply, (size_t)cap, "ERR %s could not be written\n", p); }
+	fobj_hex(pk, 32, pkh);
+	g_cnlen = 0;
+	g_cnew[0] = 0;
+	cn_put(g_ctext, -1);
+	if (g_cnlen && g_cnew[g_cnlen - 1] != '\n') cn_put("\n", 1);
+	snprintf(add, sizeof(add), "network: %s slh-dsa-sha2-128s:%s   # started here: back up publisher-%s.key\n", net, pkh, net);
+	cn_put(add, -1);
+	snprintf(add, sizeof(add), "subscribe: %s/*   # networks: %s\n", net, net);
+	cn_put(add, -1);
+	if (cfg_commit(err, sizeof(err))) { plat_unlink(p); return snprintf(reply, (size_t)cap, "ERR %s -- nothing changed\n", err); }
+	cfg_apply();
+	// the first list: this node on it
+	char sid[17], idh[65], ln[FKEYS_LINE + 1], js[600], r2[200];
+	fobj_short_id(fkeys_id(), sid);
+	fobj_hex(fkeys_id(), 32, idh);
+	fkeys_line(ln);
+	const char *self = g_cfg.name[0] && fnet_name_ok(g_cfg.name) ? g_cfg.name : sid;
+	int jl = snprintf(js, sizeof(js), "{\"network\": \"%s\",\n \"nodes\": [\n  {\"id\": \"%s\", \"keys\": \"%.64s\", \"name\": \"%s\"%s%s%s}]}\n",
+		net, idh, ln + 71, self, addr ? ", \"addr\": \"" : "", addr ? addr : "", addr ? "\"" : "");
+	char topic[FOBJ_TOPIC_MAX + 1];
+	snprintf(topic, sizeof(topic), "%s/nodes", net);
+	publish(topic, "fed.nodes", "json", "state", "list", (const uint8_t *)js, (uint32_t)jl, NULL, false, r2, sizeof(r2));
+	r2[strcspn(r2, "\n")] = 0;
+	snprintf(add, sizeof(add), "fed: NETWORK NEW %s: started here; its publisher key in %s", net, p);
+	plat_log(add);
+	if (strncmp(r2, "OK", 2)) return snprintf(reply, (size_t)cap, "OK started %s slh-dsa-sha2-128s:%s -- but its first list was not published: %s\n", net, pkh, r2);
+	return snprintf(reply, (size_t)cap, "OK started %s slh-dsa-sha2-128s:%s\n", net, pkh);
+}
+
+// -- STATUS: this node, its networks, its peers --
+//
+//   OK <len>\n, then lines:
+//   node <id> <short id> <name or -> listen=<port>
+//   network <name> <alg>:<key> list=<nodes or -> member=yes|no publisher=yes|no [leaving]
+//   peer <id> <host:port or -> networks=<a,b or -> state=never|ok|failed|busy last=<s ago or -> ok=<s ago or -> next=<s or -> new=<n> why=<words>
+static int status_text(char *out, int cap) {
+	int o = 0;
+	char idh[65], sid[17];
+	uint32_t now = g_now_ms;
+#define PUT(...) do { if (o < cap) o += snprintf(out + o, (size_t)(cap - o), __VA_ARGS__); } while (0)
+	fobj_hex(fkeys_id(), 32, idh);
+	fobj_short_id(fkeys_id(), sid);
+	PUT("node %s %s %s listen=%u\n", idh, sid, g_cfg.name[0] ? g_cfg.name : "-", (unsigned)g_cfg.listen);
+	for (int n = 0; n < g_cfg.nnetworks; n++) {
+		char pkh[65], cnt[12] = "-";
+		uint8_t sk[64];
+		bool pub = publisher_key(n, sk), leaving = false;
+		crypto_wipe(sk, sizeof(sk));
+		for (int L = 0; L < FNODE_NETWORKS; L++) if (!strcmp(g_leaving[L], g_cfg.networks[n].name)) leaving = true;
+		fobj_hex(g_cfg.networks[n].publisher, 32, pkh);
+		if (g_haslist[n]) snprintf(cnt, sizeof(cnt), "%d", g_list[n].n);
+		PUT("network %s %s:%s list=%s member=%s publisher=%s%s\n", g_cfg.networks[n].name, g_cfg.networks[n].alg, pkh, cnt,
+			g_haslist[n] && fnet_has(&g_list[n], fkeys_id(), NULL, NULL) ? "yes" : "no", pub ? "yes" : "no", leaving ? " leaving" : "");
+	}
+	for (int i = 0; i < g_cfg.npeers; i++) {
+		fpeer_t *p = &g_cfg.peers[i];
+		char hp[80] = "-", nets[140] = "", last[12] = "-", okk[12] = "-", next[12] = "-";
+		int no = 0;
+		bool busy = false;
+		for (int k = 0; k < FNODE_SESSIONS; k++)
+			if (g_slot[k].used && ((g_slot[k].initiator && g_slot[k].peer == i) || !memcmp(g_slot[k].s.peer_key, p->id, 32))) busy = true;
+		if (p->host[0]) {
+			snprintf(hp, sizeof(hp), "%s:%u", p->host, (unsigned)p->port);
+			int32_t d = p->due_ms ? (int32_t)(p->due_ms - now) : 0;
+			snprintf(next, sizeof(next), "%ld", d > 0 ? (long)d / 1000 : 0L);
+		}
+		for (int n = 0; n < g_cfg.nnetworks; n++)
+			if (member_of(n, p->id)) no += snprintf(nets + no, sizeof(nets) - (size_t)no, "%s%s", no ? "," : "", g_cfg.networks[n].name);
+		if (p->tried) snprintf(last, sizeof(last), "%lu", (unsigned long)((now - p->last_ms) / 1000));
+		if (p->ever_ok) snprintf(okk, sizeof(okk), "%lu", (unsigned long)((now - p->ok_ms) / 1000));
+		fobj_hex(p->id, 32, idh);
+		PUT("peer %s %s networks=%s state=%s last=%s ok=%s next=%s new=%lu why=%s\n", idh, hp, nets[0] ? nets : "-",
+			busy ? "busy" : !p->tried ? "never" : p->last_ok ? "ok" : "failed", last, okk, next,
+			(unsigned long)p->last_new, p->tried && !p->last_ok ? p->why : "");
+	}
+#undef PUT
+	return o < cap ? o : cap;
 }
 
 // -- clients: the local interface --
@@ -1148,11 +1726,11 @@ typedef struct {
 	bool used, sub, inflight;
 	uint8_t mode;
 	bool last_cr;
-	char name[32], pattern[100];
+	char name[32], pattern[200];		// patterns, comma-separated in SUB: one per network
 	uint32_t acked, scan, inflight_pos;
 	// SUB's history (a forum newly carried): older objects on these topics,
 	// up to where the subscription had got, sent first -- then HIST END
-	char hist[100];
+	char hist[200];
 	uint32_t hist_scan, hist_until;
 	bool hist_on;
 	uint8_t in[FSTORE_REC_MAX + 512];
@@ -1331,16 +1909,24 @@ void fnode_client_input(int id, const uint8_t *d, uint32_t n) {
 		if (!nl) return;
 		uint32_t ll = (uint32_t)(nl - c->in);
 		char line[512];						// ADMIN carries a key line: ~300
+		int r;
 		if (ll >= sizeof(line)) { say(c, "ERR line too long\n", 18); c->in_len = 0; return; }
 		memcpy(line, c->in, ll);
 		line[ll] = 0;
 		uint32_t used = ll + 1;
+		if (!strncmp(line, "JOIN ", 5)) {
+			// JOIN <join code>: taken whole -- a wrapped copy may hold spaces
+			r = join(line + 5, reply, sizeof(reply));
+			say(c, reply, r);
+			memmove(c->in, c->in + used, c->in_len - used);
+			c->in_len -= used;
+			continue;
+		}
 		// Split on spaces with no length cap: a field too long for its use
 		// is refused by that use, AFTER its payload has been consumed.
 		char *a[10];
 		int k = 0;
 		for (char *t = strtok(line, " "); t && k < 10; t = strtok(NULL, " ")) a[k++] = t;
-		int r;
 		const char *sig;
 		bool radio;
 		if (k >= 7 && !strcmp(a[0], "PUB")) {
@@ -1359,6 +1945,7 @@ void fnode_client_input(int id, const uint8_t *d, uint32_t n) {
 		} else if ((k == 3 || k == 4) && !strcmp(a[0], "SUB")) {
 			snprintf(c->name, sizeof(c->name), "%s", a[1]);
 			snprintf(c->pattern, sizeof(c->pattern), "%s", a[2]);
+			for (char *q = c->pattern; *q; q++) if (*q == ',') *q = '\n';	// t/*,g2/*: either
 			c->acked = c->scan = fstore_consumer(c->name);
 			c->sub = true;
 			c->hist_on = false;
@@ -1445,6 +2032,19 @@ void fnode_client_input(int id, const uint8_t *d, uint32_t n) {
 			int hl = snprintf(head, sizeof(head), "OK %d %d\n", r, g_admin_len);
 			say(c, head, hl);
 			say_raw(c, g_admin_out, g_admin_len);
+		} else if (k == 1 && !strcmp(a[0], "STATUS")) {
+			g_admin_len = status_text(g_admin_out, sizeof(g_admin_out));
+			r = snprintf(reply, sizeof(reply), "OK %d\n", g_admin_len);
+			say(c, reply, r);
+			say_raw(c, g_admin_out, g_admin_len);
+		} else if ((k == 2 || (k == 3 && !strcmp(a[2], "now"))) && !strcmp(a[0], "LEAVE")) {
+			// LEAVE <network> [now]
+			r = leave(a[1], k == 3, reply, sizeof(reply));
+			say(c, reply, r);
+		} else if ((k == 3 || k == 4) && !strcmp(a[0], "NETWORK") && !strcmp(a[1], "NEW") && (k == 3 || !strncmp(a[3], "addr=", 5))) {
+			// NETWORK NEW <name> [addr=HOST:PORT]
+			r = network_new(a[2], k == 4 ? a[3] + 5 : NULL, reply, sizeof(reply));
+			say(c, reply, r);
 		} else if (k == 2 && !strcmp(a[0], "PUBLISHER")) {
 			// does this node hold the network's publisher key?
 			int nn = -1;
@@ -1549,6 +2149,30 @@ void fnode_radio_packet(const uint8_t *p, uint32_t n, uint32_t now_ms) {
 
 // -- start, stop, tick --
 
+// Wanted whatever subscribe: says, since nothing works without them:
+// every node's keys, and in each network this node follows, its list
+// (membership) and this node's own mail.
+static void needed_wants(void) {
+	char sid[17], need[FNODE_NETWORKS * 2 + 1][FOBJ_TOPIC_MAX + 2];
+	int nn = 0;
+	fobj_short_id(fkeys_id(), sid);
+	if (g_cfg.nnetworks) snprintf(need[nn++], sizeof(need[0]), "fed/node/*");
+	for (int i = 0; i < g_cfg.nnetworks; i++) {
+		list_topic(i, need[nn++], sizeof(need[0]));
+		snprintf(need[nn++], sizeof(need[0]), "%.32s/mail/%s", g_cfg.networks[i].name, sid);
+	}
+	for (int i = 0; i < nn; i++) {
+		char probe[sizeof(need[0])];
+		memcpy(probe, need[i], sizeof(probe));
+		size_t pl = strlen(probe);
+		if (pl && probe[pl - 1] == '*') snprintf(probe + pl - 1, sizeof(probe) - pl + 1, "0000000000000000");
+		if (fsess_wanted(g_cfg.wants, probe)) continue;
+		size_t o = strlen(g_cfg.wants);
+		if (o + strlen(need[i]) + 2 < sizeof(g_cfg.wants))
+			snprintf(g_cfg.wants + o, sizeof(g_cfg.wants) - o, "%s%s", o ? "\n" : "", need[i]);
+	}
+}
+
 int fnode_start(const char *dir, const uint8_t seed[32], unsigned flags, char *err, int errlen) {
 	char p[200], text[8192];
 	snprintf(g_dir, sizeof(g_dir), "%s", dir);
@@ -1560,6 +2184,7 @@ int fnode_start(const char *dir, const uint8_t seed[32], unsigned flags, char *e
 	plat_close(h);
 	text[n > 0 ? n : 0] = 0;
 	if (!fnode_config(text, &g_cfg, err, errlen)) return -1;
+	leaving_scan(text);
 	// the keys: the id first (no SLH-DSA yet -- its key takes long to
 	// make), then the store, then the whole bundle with the SLH-DSA key
 	// the store holds from before, if it does
@@ -1590,29 +2215,7 @@ int fnode_start(const char *dir, const uint8_t seed[32], unsigned flags, char *e
 			fkeys_init(seed, true, have ? slh : NULL);
 		}
 	}
-	// Wanted whatever subscribe: says, since nothing works without them:
-	// every node's keys, and in each network this node follows, its list
-	// (membership) and this node's own mail.
-	{
-		char sid[17], need[FNODE_NETWORKS * 2 + 1][FOBJ_TOPIC_MAX + 2];
-		int nn = 0;
-		fobj_short_id(fkeys_id(), sid);
-		if (g_cfg.nnetworks) snprintf(need[nn++], sizeof(need[0]), "fed/node/*");
-		for (int i = 0; i < g_cfg.nnetworks; i++) {
-			list_topic(i, need[nn++], sizeof(need[0]));
-			snprintf(need[nn++], sizeof(need[0]), "%.32s/mail/%s", g_cfg.networks[i].name, sid);
-		}
-		for (int i = 0; i < nn; i++) {
-			char probe[sizeof(need[0])];
-			memcpy(probe, need[i], sizeof(probe));
-			size_t pl = strlen(probe);
-			if (pl && probe[pl - 1] == '*') snprintf(probe + pl - 1, sizeof(probe) - pl + 1, "0000000000000000");
-			if (fsess_wanted(g_cfg.wants, probe)) continue;
-			size_t o = strlen(g_cfg.wants);
-			if (o + strlen(need[i]) + 2 < sizeof(g_cfg.wants))
-				snprintf(g_cfg.wants + o, sizeof(g_cfg.wants) - o, "%s%s", o ? "\n" : "", need[i]);
-		}
-	}
+	needed_wants();
 	memset(g_slot, 0, sizeof(g_slot));
 	memset(g_cl, 0, sizeof(g_cl));
 	memset(g_lim, 0, sizeof(g_lim));

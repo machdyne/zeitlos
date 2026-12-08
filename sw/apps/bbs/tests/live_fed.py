@@ -336,8 +336,12 @@ try:
     carl = SshCaller(BA); carl.join("carl")
     carl.type("j", 0.6)
     ck("fed key" in carl.now() and "Key line" in carl.now(), "join by SSH: the form, asking for the key line")
-    carl.type("zfed2:12\r")
+    carl.type("zfed2:1x\r")
     ck("That is not a key line" in carl.now(), "a malformed key line: said at once")
+    carl.type(kc[:60] + "\r", 0.4)
+    ck("the rest" in carl.now(), "half of one (a wrapped copy): the rest asked for")
+    carl.type("\r", 0.4)
+    ck("That is not a key line" in carl.now(), "Enter alone then: not one -- asked again")
     carl.type(kc + "\r"); carl.type("alpha\r"); carl.type("\r"); carl.type("\r", 1.5)
     ck("That would not work" in carl.now() and "alpha is on the list already" in carl.now(),
        "a name already on the list: refused by fed's own check, before the sysop sees it")
@@ -346,7 +350,7 @@ try:
     ck("Send it to the sysop?" in carl.now() and fp in carl.now(), "checked by fed: shown with its fingerprint, to send")
     carl.type("y", 0.6)
     ck("Your request is with the sysop" in carl.now(), "sent")
-    ck("gamma" in open(os.path.join(BA, "join-requests")).read(), "kept in join-requests")
+    ck("gamma" in open(os.path.join(BA, "join-requests-t")).read(), "kept in join-requests")
     # a second, to be declined
     dora = SshCaller(BA); dora.join("dora")
     dora.type("j", 0.6); dora.type(kd + "\r"); dora.type("delta\r"); dora.type("\r"); dora.type("\r", 1.5); dora.type("y", 0.6)
@@ -363,33 +367,39 @@ try:
         if "Main menu" in sys_.now(): break
         sys_.type("\r", 0.3)
     sys_.type("s"); sys_.type("n", 1.5)
+    home = sys_.now()
+    ck("This node" in home and "this node publishes it" in home and ka in home.replace("\r\n", "").replace("\n", ""),
+       "Sysop, Network: this node, its key line whole, publishing t")
+    sys_.type("n", 1.5)
     ck("Network: t" in sys_.now() and "alpha" in sys_.now() and "beta" in sys_.now() and "2 requests" in sys_.now(),
        "Sysop, Network: the node list, and 2 requests")
     sys_.type("r", 0.6)
-    ck("Join request 1 of 2" in sys_.now() and "carl" in sys_.now() and "gamma" in sys_.now() and fp in sys_.now(),
+    ck("Request 1 of 2: to join" in sys_.now() and "carl" in sys_.now() and "gamma" in sys_.now() and fp in sys_.now(),
        "R: the first request -- who, the node, its fingerprint")
     sys_.type("s", 0.6)
-    ck("Join request 2 of 2" in sys_.now() and "delta" in sys_.now(), "S: skipped for later, the next one")
+    ck("Request 2 of 2: to join" in sys_.now() and "delta" in sys_.now(), "S: skipped for later, the next one")
     sys_.type("n", 0.8)
-    ck("Join request 1 of 1" in sys_.now() and "gamma" in sys_.now(), "N: declined; the skipped one is still there")
+    ck("Request 1 of 1: to join" in sys_.now() and "gamma" in sys_.now(), "N: declined; the skipped one is still there")
     sys_.type("y", 4.0)
     ck(wait_for(lambda: "gamma" in subprocess.run([FED, "--dir", FA, "nodes"], capture_output=True, text=True).stdout, 10),
        "Y: gamma on the network's list, published by alpha's fed")
-    ck(not os.path.exists(os.path.join(BA, "join-requests")) or "gamma" not in open(os.path.join(BA, "join-requests")).read(),
+    ck(not os.path.exists(os.path.join(BA, "join-requests-t")) or "gamma" not in open(os.path.join(BA, "join-requests-t")).read(),
        "and the request gone")
     lm = log_of(BA, "mail")
     ck("Your request to join the network" in lm and "delta" in lm and "declined" in lm, "dora told: declined")
     ck("Your node is on the network" in lm, "carl told: approved")
-    net_line = re.search(r"^network: t \S+$", lm, re.M)
-    peer_line = re.search(r"^peer: zfed2:\S+ 127\.0\.0\.1:%d$" % pa, lm, re.M)
-    ck(net_line is not None and peer_line is not None and net_line.group(0) == "network: t " + pub,
-       "the letter: the network line with the publisher key, and the peer line with alpha's key line and address")
-    # gamma's sysop does what the letter says: those two lines, and starts fed
-    if net_line and peer_line:
-        open(os.path.join(FC, "fed.cfg"), "w").write("name: gamma\npoll_seconds: 1\nsubscribe: t/*\n%s\n%s\n" %
-                                                    (net_line.group(0), peer_line.group(0)))
+    code = re.search(r"^zfed2join:\S+$", lm, re.M)
+    ck(code is not None and code.group(0) == "zfed2join:t:%s:%s@127.0.0.1:%d" % (pub, ka[6:], pa),
+       "the letter: the join code -- t, its publisher key, alpha's key and address")
+    # gamma's fed takes the code (what its BBS's Join does): nothing else
+    if code:
+        open(os.path.join(FC, "fed.cfg"), "w").write("name: gamma\npoll_seconds: 1\n")
         start("fed-c", [FED, "--dir", FC, "--bind", "127.0.0.1"], os.path.join(FC, "fed.sock"))
-        ck(wait_for(lambda: in_fed_store(FC, b"Hello from Alpha"), 40), "gamma, set up from the letter alone: the forum arrives")
+        s = socket.socket(socket.AF_UNIX); s.connect(os.path.join(FC, "fed.sock"))
+        s.sendall(b"JOIN " + code.group(0).encode() + b"\n")
+        r = s.recv(300); s.close()
+        ck(r.startswith(b"OK joined t"), "gamma's fed: JOIN with the code (%r)" % r)
+        ck(wait_for(lambda: in_fed_store(FC, b"Hello from Alpha"), 40), "gamma, joined from the letter alone: the forum arrives")
     # disable, and enable again: one key each, through fed
     ck("gamma" in sys_.now() and "Network: t" in sys_.now(), "after the last request: the node list again, gamma on it")
     for _ in range(2): sys_.type("\x1b[B")

@@ -177,8 +177,10 @@ in. Unknown fields are ignored.
 
 ### The publisher key
 
-A network has **one publisher key**: an SLH-DSA key in a file of its own,
-`publisher.key`, made with `fed publisher keygen`. It is not made from any
+A network has **one publisher key**: an SLH-DSA key in a file of its own --
+`publisher-<network>.key`, made when a network is started from a BBS
+(`NETWORK NEW`), or `publisher.key`, made with `fed publisher keygen`;
+fed uses whichever holds the key `fed.cfg` names. It is not made from any
 node's seed, so replacing it never changes a node's identity. It lives
 wherever the publisher keeps it -- on the publisher's server, so that
 `fed add` signs at once, or on a PC.
@@ -215,7 +217,7 @@ them; then stop publishing under the old one.
 
 | objects on | from |
 |---|---|
-| `<network>/nodes` | the trusted publisher key, signed by it |
+| `<network>/nodes`, `<network>/forums` | the trusted publisher key, signed by it |
 | `fed/node/<short id>` | that node, its keys matching a pin a list gives it |
 | `<network>/...` | that network's members (and this node, and peers and members configured by hand) |
 | `fed/...`, anything else | a member of any network this node is in |
@@ -230,20 +232,44 @@ An id proves nothing by itself; who a node is has to come from somewhere
 the publisher already trusts. So joining is not a protocol message:
 
 1. On the new node, `fed key` prints its key line and fingerprint, without
-   starting it.
+   starting it -- and its BBS shows them, Sysop, Network.
 2. Its sysop sends the line to the publisher over a channel the publisher
    trusts. **Through the publisher's BBS**, that is a form: `J` on its
    main menu, by SSH, checked by fed before the publisher sees it; the
    publisher approves with one key, and the new node's sysop gets a
-   letter with the two lines below ([bbs.md](bbs.md), "The network").
+   letter with the **join code** ([bbs.md](bbs.md), "The network").
 3. The publisher runs `fed add NAME LINE [sysop=S] [addr=H:P]` -- or its
    BBS does, on approval. Every member takes the new list at its next
    session.
-4. On the new node: `fed.cfg` (`network:` with the publisher key, `peer:`
-   with the publisher's key line and address), then start `fed`.
+4. On the new node: the join code, through its BBS (Sysop, Network, J) or
+   fed's `JOIN` -- fed adds the network's lines to `fed.cfg` and takes
+   them at once. No editor, no restart.
+
+**Key lines and join codes are read with whitespace anywhere in them
+ignored**, so a copy a terminal or a mail client wrapped still works. A
+damaged copy is still caught: not 64 + 64 hex digits is refused; a wrong
+digit in the id changes the fingerprint both sides compare; a wrong
+digit in the pin means the node's keys never match, and it is refused at
+its first session. A join code is
+
+```
+zfed2join:<network>:slh-dsa-sha2-128s:<publisher key>:<node id>:<pin>@<host>:<port>
+```
+
+-- the network, the publisher key to trust, and the node (usually the
+publisher's) to reach it through.
 
 A node that tries before it is listed is refused, and waits before trying
 again -- doubling from 30 seconds to at most ten minutes.
+
+**Leaving** is asked by the node itself: `LEAVE` publishes a `fed.leave`
+on `<network>/leave` -- `{"network": ..., "id": ...}`, signed with
+ML-DSA-65 by the leaving node -- which the publisher's BBS shows beside
+its join requests. The network's lines stay in `fed.cfg`, marked
+`# leaving`, until a session with one of the network's nodes has carried
+it; then they are taken out (or at once: `LEAVE <network> now`). The
+publisher decides; until it does, the node is still on the list -- but
+no longer follows the network.
 
 ## 6. Objects
 
@@ -355,6 +381,8 @@ changes from unsigned to signed as it spreads.
 | topic | kind | |
 |---|---|---|
 | `<network>/nodes` | state | the network's node list, under its publisher key |
+| `<network>/forums` | state | the forums its BBSs carry (`bbs.forums`, key `list`), under its publisher key |
+| `<network>/leave` | log | a node's request to be taken off the list (`fed.leave`) |
 | `<network>/forum/<tag>` | log | a forum |
 | `<network>/mail/<short id>` | log | letters for one node, sealed to it |
 | `<network>/cancel` | log | cancels |
@@ -629,7 +657,7 @@ SIGN <id> <name>\n          one more signature on one of this node's objects
     -> OK\n | ERR <why>\n
 COST <name>\n               what signing costs here, in seconds, for an application to show
     -> OK <seconds> sign | OK 0 nosign\n
-SUB <name> <pattern>[ <topic>,<topic>...]\n
+SUB <name> <pattern>[,<pattern>...][ <topic>,<topic>...]\n    (t/*,g2/*: a BBS in two networks)
     -> OK subscribed after <position>\n
     -> OBJ <position> <len> <signatures> [radio] [air]\n then the object -- one at a time
        <signatures>: the checked algorithms, strongest first, comma-separated
@@ -653,7 +681,40 @@ ADMIN <network> <command> <words>\n
        by the running fed -- add, set, remove, nodes, and check-add (all
        that add checks, the new list checked as members will, nothing
        published). code: 0 done, 1 refused, 2 used wrongly
+STATUS\n                     -> OK <len>\n then lines:
+    node <id> <short id> <name or -> listen=<port>
+    network <name> <alg>:<key> list=<nodes or -> member=yes|no publisher=yes|no [leaving]
+    peer <id> <host:port or -> networks=<a,b or -> state=never|ok|failed|busy
+         last=<s ago or -> ok=<s ago or -> next=<s or -> new=<n> why=<the last failure, in words>
+JOIN <join code>\n           -> OK joined|updated|already <network>: <words>\n | ERR <why>\n
+LEAVE <network> [now]\n      -> OK leaving|left <network>: <words>\n | ERR <why>\n
+NETWORK NEW <name> [addr=HOST:PORT]\n
+    -> OK started <name> slh-dsa-sha2-128s:<publisher key>\n | ERR <why>\n
 ```
+
+**STATUS** is what a sysop screen needs to say what is wrong: per
+network, on its list or not; per peer, its last session either way, and
+when one failed, why -- "cannot connect: Connection refused", "cannot
+resolve bbs.example.com", "not a node we talk to".
+
+**JOIN, LEAVE and NETWORK NEW change `fed.cfg`**, and the running fed
+takes it at once: peers keep their timing and their status, a session
+under way keeps its peer, a network new here asks every peer from the
+start; a radio's settings wait for a restart. Only their own lines change
+-- every other byte, the sysop's comments included, stays; the lines fed
+adds say so (`# networks: t`), and LEAVE takes out only those, and the
+network's `network:` line. The old text is kept as `fed.cfg.bak`; the
+new one is checked whole before it is written. In detail:
+
+- **JOIN** adds `network:`, `peer:` and `subscribe: <network>/*` for that
+  network only. The same network and key again: nothing changes but a
+  peer's address. The same name under another publisher key: refused --
+  never a silent switch of trust (`fed trust` is for that). A peer
+  listed for another network already is not listed twice.
+- **LEAVE**: above, "Joining". The network's publisher cannot leave it.
+- **NETWORK NEW** makes `publisher-<name>.key` (only its owner may read
+  it: back it up), adds `network:` and `subscribe:`, and publishes the
+  first list -- this node on it, with its address.
 
 **Delivery is at least once**: an object counts as delivered when its
 ACK is read; one delivered before a crash may come again, and one that
@@ -672,7 +733,8 @@ name: machdyne                                  # this node's name
 listen: 9070                                    # takes connections; omit for outbound only
 poll_seconds: 900
 network: timeless slh-dsa-sha2-128s:3b7c...     # a network, and the publisher key it trusts
-peer: zfed2:6a1f...:91d2... bbs.machdyne.com:9070    # connect to it (its key line)
+peer: zfed2:6a1f...:91d2... bbs.machdyne.com:9070    # connect to it (its key line); the
+                                                # same peer twice: one, the later line's address
 peer: zfed2:5c0b...:44aa... max=700             # it connects to us, over a small link
 member: 5e2a...                                 # take its objects, list or not (an id)
 subscribe: timeless/*                           # plus, always: every network's list,
@@ -712,7 +774,8 @@ kept, on Linux.
 | **key line** | `zfed2:<id>:<pin>`: how other nodes know this one | `fed key` | **yes** |
 | **fingerprint** | the short id, grouped | `fed key` | yes |
 | **seed** | everything this node is | `node.key` on Linux; `apps.fed.nodekey` on Zeitlos | **never** -- back it up |
-| **publisher key** | who decides a network's members | `publisher.key`, on the publisher's machine | its public half: **yes**, on a channel members trust; the file: **never** |
+| **publisher key** | who decides a network's members | `publisher-<network>.key` or `publisher.key`, on the publisher's machine | its public half: **yes**, on a channel members trust; the file: **never** |
+| **join code** | `zfed2join:...`: a network, its publisher key, a node to reach it | the approval letter | with the node joining |
 
 ---
 

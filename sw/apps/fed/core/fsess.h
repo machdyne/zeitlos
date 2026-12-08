@@ -126,6 +126,8 @@ void fsess_poll(fsess_t *s, uint32_t now_ms);
 // The connection closed (by the peer, or broke). A session not yet
 // finished has failed.
 void fsess_closed(fsess_t *s);
+// It never got going: the connection could not be made. Why, in words.
+void fsess_abort(fsess_t *s, const char *why);
 
 // Does `topic` match one of the '\n'-separated patterns? A pattern is a
 // topic, or a path ending "/*" for everything below it.

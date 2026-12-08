@@ -171,7 +171,7 @@ static int adm(const char *words, const char *dir) {
 int main(int argc, char **argv) {
 	const char *fed = argc > 1 ? argv[1] : "./fed-linux";
 	char dir[] = "/tmp/fed-zadmin-XXXXXX", cmd[900], kb[200], pubkey[120];
-	if (!k_install()) { printf("zadmin: skipped (cannot map page 0 -- vm.mmap_min_addr)\n"); return 0; }
+	if (!k_install()) { printf("zadmin: skipped (cannot map page 0 -- vm.mmap_min_addr)\n"); return 77; }
 	signal(SIGPIPE, SIG_IGN);
 	if (!mkdtemp(dir)) return 1;
 	char bdir[340];

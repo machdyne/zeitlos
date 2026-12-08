@@ -38,6 +38,7 @@ void plat_log(const char *line) {
 int plat_open(const char *path, int mode) {
 	if (mode == PLAT_READ) return fs_open_read(path);
 	if (mode == PLAT_UPDATE) return fs_open_rw(path);
+	if (mode == PLAT_SECRET && plat_size(path) >= 0) return -1;	// one file system user: no permissions
 	return fs_open_write(path);
 }
 

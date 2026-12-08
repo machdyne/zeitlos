@@ -70,8 +70,11 @@ typedef struct {
 int fbundle_parse(const uint8_t *b, uint32_t n, fbundle_t *out);
 const uint8_t *fbundle_key(const fbundle_t *b, const char *name, uint16_t *len);
 
-// "zfed2:<id>:<pin>" -> id, pin. False if malformed.
+// "zfed2:<id>:<pin>" -> id, pin. False if malformed. Whitespace anywhere
+// inside it is ignored (a wrapped copy); after it, the end or whitespace.
 bool fkeys_line_parse(const char *s, uint8_t id[32], uint8_t pin[32]);
+// The same, and how many bytes of s it took (-1: not a key line).
+int fkeys_line_scan(const char *s, uint8_t id[32], uint8_t pin[32]);
 
 // -- a publisher key: SLH-DSA, from a 48-byte seed of its own --
 

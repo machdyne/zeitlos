@@ -894,10 +894,10 @@ void show_menu(node_t *n) {
 	ui_add(n, 'W', "Who is online", cn[3]);
 	ui_add(n, 'U', "Users", NULL);
 	ui_add(n, 'P', "Profile and terminal", NULL);
-	if (fed_publisher()) ui_add(n, 'J', "Join the network with your node", NULL);
+	if (fed_published()) ui_add(n, 'J', fed_published() == 1 ? "Join the network with your node" : "Join a network with your node", NULL);
 	if (n->user.flags & USER_F_SYSOP) {
 		int j = join_pending();
-		snprintf(cn[4], sizeof(cn[4]), "%d", j > 999 ? 999 : j);
+		snprintf(cn[4], sizeof(cn[4]), "%d", j > 999 ? 999 : j < 0 ? 0 : j);
 		ui_add(n, 'S', "Sysop", j ? cn[4] : NULL);
 	}
 	ui_add(n, 'G', "Goodbye", NULL);
@@ -914,7 +914,7 @@ static void menu_key(node_t *n, uint32_t k) {
 		replies_start(n);
 		return;
 	case 'J':
-		if (fed_publisher()) join_show(n);
+		if (fed_published()) join_show(n);
 		return;
 	case 'C':
 		callers_show(n);
@@ -1052,12 +1052,13 @@ static void sysop_show(node_t *n) {
 	ui_begin(n, UI_SYSOP);
 	ui_add(n, 'U', "A user: level, password, disable", NULL);
 	ui_add(n, 'K', "Disconnect a node", NULL);
-	if (fed_publisher()) {
-		// the network's list is this BBS's to keep: its nodes, and who asks to join
+	ui_add(n, 'F', "Forums: add, change, delete", NULL);
+	if (bbs_cfg.fed[0]) {
+		// this node's networks; the list too, where this BBS keeps it
 		static char cnt[8];
 		int j = join_pending();
 		snprintf(cnt, sizeof(cnt), "%d", j);
-		ui_add(n, 'N', "Network: nodes, join requests", j ? cnt : NULL);
+		ui_add(n, 'N', fed_published() ? "Network: this node, nodes, requests" : "Network: this node, join, leave", j ? cnt : NULL);
 	}
 	ui_add(n, 'Q', "Back to the menu", NULL);
 	ui_draw(n, 5, NULL);
@@ -1088,7 +1089,10 @@ static void sysop_key(node_t *n, uint32_t k) {
 	if (!(k = ui_key(n, k))) return;
 	switch (upper(k)) {
 	case 'N':
-		if (fed_publisher()) network_show(n);
+		if (bbs_cfg.fed[0]) network_show(n);
+		return;
+	case 'F':
+		forums_edit_show(n);
 		return;
 	case 'U': out_nl(n); field(n, N_SYS_PICK, "|15Handle|07: ", BBS_HANDLE_MAX, false, NULL); return;
 	case 'K': out_nl(n); field(n, N_SYS_KICK, "|15Node|07: ", 2, false, NULL); return;
@@ -1230,7 +1234,12 @@ static void on_field(node_t *n) {
 		oneliners_field(n);
 		return;
 	case N_JOIN_LINE: case N_JOIN_NAME: case N_JOIN_ADDR: case N_JOIN_SYSOP:
+	case N_NET_CODE: case N_NET_NEWNAME: case N_NET_NEWADDR:
+	case N_JOIN_NET: case N_NET_LEAVENAME: case N_NET_PUBNAME:
 		network_field(n);
+		return;
+	case N_FE_TAG: case N_FE_NAME: case N_FE_DESC: case N_FE_READ: case N_FE_WRITE: case N_NF_ATTACH: case N_FE_NET:
+		forumed_field(n);
 		return;
 	default:
 		reader_field(n);
@@ -1246,13 +1255,16 @@ static void on_key(node_t *n, uint32_t k) {
 	case N_ANYKEY:
 		if (n->after_key == N_PROFILE) profile_show(n);
 		else if (n->after_key == N_SYSOP) sysop_show(n);
+		else if (n->after_key == N_NET_HOME) network_show(n);
 		else if (n->after_key == N_READ) reader_after_body(n);
 		else if (n->after_key == N_AREA_MENU) area_menu(n, n->area);
 		else show_menu(n);
 		return;
 	case N_NEW_CONFIRM: new_confirm(n, k); return;
 	case N_ARRIVE: arrive_key(n, k); return;
-	case N_JOIN: case N_JOIN_CONFIRM: case N_NET: case N_NET_CONFIRM: case N_NET_REVIEW: network_key(n, k); return;
+	case N_JOIN: case N_JOIN_CONFIRM: case N_NET: case N_NET_CONFIRM: case N_NET_REVIEW:
+	case N_NET_HOME: case N_NET_LEAVE: case N_NET_SHARE: network_key(n, k); return;
+	case N_FORUMS: case N_FORUM_CONFIRM: case N_FORUMS_GONE: case N_NETFORUMS: case N_NETF_CONFIRM: forumed_key(n, k); return;
 	case N_JOIN_WAIT: case N_NET_WAIT: return;			// waiting for fed
 	case N_ONELINERS: oneliners_key(n, k); return;
 	case N_PROFILE: profile_key(n, k); return;

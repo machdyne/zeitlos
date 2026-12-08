@@ -70,6 +70,7 @@ void plat_log(const char *line) {
 }
 
 int plat_open(const char *path, int mode) {
+	if (mode == PLAT_SECRET) return open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 	int fl = mode == PLAT_READ ? O_RDONLY : mode == PLAT_UPDATE ? O_RDWR : (O_WRONLY | O_CREAT | O_TRUNC);
 	return open(path, fl | O_CLOEXEC, 0644);
 }

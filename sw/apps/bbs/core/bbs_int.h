@@ -111,6 +111,7 @@ bool user_unpack(user_t *u, const uint8_t rec[USER_REC_SIZE]);
 
 #define AREA_MAX      32              // the mail and 31 forums
 #define AREA_TAG_MAX  16
+#define FORUMS_CFG_MAX 8192           // forums.cfg's text, at most
 #define IDX_SIZE      32
 #define MSG_HEAD_MAX  1024            // a message's headers, at most
 // A message's body, at most: the editor's buffer, allocated only while
@@ -139,6 +140,9 @@ typedef struct {
 	bool is_mail;                     // area 0
 	uint32_t count;                   // messages in the index
 	char topic[97];                   // its zfed topic ("" : local only) -- docs/bbs.md, "Federation"
+	bool gone;                        // deleted by the sysop while running: kept in its slot,
+	                                  // shown to nobody, out of forums.cfg (forums.c)
+	bool dirty;                       // changed by the sysop: its forums.cfg line written anew
 } area_t;
 
 typedef struct {
@@ -169,6 +173,15 @@ void areas_parse(const char *text, uint32_t len);
 bool areas_load(void);
 int area_find(const char *tag);
 void area_repair(int a);
+// forums.c's: the forums in memory written to forums.cfg -- each forum's
+// line where it was (rewritten if dirty), comments kept, new ones last.
+bool forums_save(void);
+extern char g_ftext[FORUMS_CFG_MAX];       // forums.cfg's text, for a moment (msgbase.c)
+bool forum_tag_ok(const char *t);
+bool forum_topic_ok(const char *t);
+int area_append(const char *tag);          // a new forum's slot, its files repaired; -1 full
+void areas_swap(int a, int b);             // two forums' places: callers' last-read follow
+bool area_files(const char *tag);          // msgs/<tag>.idx or .log on disk
 int msg_count(int a);
 bool msg_idx(int a, int num, idx_t *e);
 int msg_idx_many(int a, int first, idx_t *e, int k);
@@ -179,7 +192,13 @@ int msg_post(int a, msg_t *m, const char *body, uint32_t blen);   // its number,
 // The number of a message among an area's last `back` with this id, or
 // this post token (either may be NULL); 0 if none.
 int msg_find(int a, const char *id, const char *post, int back);
-extern char bbs_fed_network[33];      // the network the federated forums are in; "" none
+#define BBS_NETS 4
+extern char bbs_nets[BBS_NETS][33];   // the networks this BBS is in (msgbase.c)
+extern int bbs_nnets;
+int bbs_net_find(const char *name);   // its index, or -1
+int bbs_net_add(const char *name);    // added if new: its index; -1 no room
+void bbs_net_drop(const char *name);
+int bbs_net_of(const char *topic);    // the topic's network's index, or -1
 
 // fedlink.c: the link to this node's fed (docs/bbs.md, "Federation")
 void fed_init(void);
@@ -199,14 +218,20 @@ int fed_sign_cost(int alg);
 enum { ASK_LINE, ASK_DATA, ASK_DATA2 };
 typedef void (*fed_answer_fn)(int node, uint32_t tag, const char *line, const char *data, uint32_t len);
 bool fed_ask(int node, uint32_t tag, int kind, const char *req, fed_answer_fn fn);
-// Does this BBS's fed hold the network's publisher key -- and which is it
+bool fed_ask_with(int node, uint32_t tag, int kind, const char *req, const void *data, uint32_t len, fed_answer_fn fn);
+// Does this BBS's fed hold a network's publisher key -- and which is it
 // ("slh-dsa-sha2-128s:<hex>"); NULL if not, or not known yet.
-const char *fed_publisher(void);
+const char *fed_publisher_of(const char *net);
+// The networks whose publisher key it holds: how many; the i-th's name.
+int fed_published(void);
+const char *fed_published_net(int i);
 const char *fed_key_line(void);              // this node's key line; "" not yet known
 bool fed_up(void);
 // An OBJ line's labels ("ml-dsa-65,ed25519 radio air", "unsigned") as IDX_* bits.
 uint32_t fed_labels(const char *s);
-bool fed_node_known(const char *name);		// a node in the network's list, by name
+// A letter's node, "name" or "name.network": NULL, and its name and
+// network (for fed's MAIL name@network), or why not.
+const char *fed_node_resolve(const char *node, char name[33], char net[33]);
 // A cancel for a message in federated forum a (its object id): as fed_post().
 int fed_cancel(int a, const char *id);
 const char *fed_node_name(void);				// this node's name; "" not yet known
@@ -257,6 +282,12 @@ typedef enum {
 	// network.c: joining the network, and the sysop's network screens
 	N_JOIN, N_JOIN_LINE, N_JOIN_NAME, N_JOIN_ADDR, N_JOIN_SYSOP, N_JOIN_WAIT, N_JOIN_CONFIRM,
 	N_NET_WAIT, N_NET, N_NET_CONFIRM, N_NET_REVIEW,
+	N_NET_HOME,        // Sysop, Network: this node's status, join, start, leave
+	N_NET_CODE, N_NET_NEWNAME, N_NET_NEWADDR, N_NET_LEAVE, N_NET_SHARE,
+	N_JOIN_NET, N_NET_LEAVENAME, N_NET_PUBNAME,
+	// forums.c: the sysop's forum editor, and the network's forums
+	N_FORUMS, N_FORUM_CONFIRM, N_FORUMS_GONE, N_NETFORUMS, N_NETF_CONFIRM,
+	N_FE_TAG, N_FE_NAME, N_FE_DESC, N_FE_READ, N_FE_WRITE, N_NF_ATTACH, N_FE_NET,
 	N_BYE,             // closing once the output has gone
 } nstate_t;
 
@@ -350,6 +381,14 @@ typedef struct {
 	uint32_t net_tag;                  // the question to fed this node waits on
 	int net_req;                       // the join request on the screen
 	char net_confirm;                  // N_NET_CONFIRM: 'D' disable, 'E' enable, 'X' remove, 'Y' approve
+	char net_code[FIELD_MAX];          // a join code or key line pasted in pieces, so far
+	char net_new[34];                  // the network being started, or left
+	char net_pub[33];                  // the network a node list or a join request is for
+
+	// forums.c: the forum being added or changed (-1 new), and its fields so far
+	int fe_area;
+	struct { char tag[AREA_TAG_MAX + 1], name[48], desc[96], topic[97]; uint8_t r, w; } fe;
+	char fe_confirm;
 
 	// sysop: the user being edited
 	user_t edit;
@@ -377,7 +416,25 @@ void sysop_menu(node_t *n);                  // session.c: the sysop's menu agai
 void network_show(node_t *n);
 void network_key(node_t *n, uint32_t k);
 void network_field(node_t *n);
-int join_pending(void);                      // join requests waiting for the sysop
+int join_pending(void);                      // join and leave requests waiting for the sysop
+// fedlink.c: a node asked to leave the network (fed.leave, signed by it)
+void leave_arrived(const char *net, const char *origin, uint32_t when);
+void network_files_for(const char *net);   // join-requests etc. of before: net's now
+
+// forums.c: the sysop's forum editor; the network's forums
+void forums_edit_show(node_t *n);
+void forumed_key(node_t *n, uint32_t k);
+void forumed_field(node_t *n);
+void forums_publish(void);                   // the publisher's BBS: <network>/forums, if changed
+void netforums_arrived(const char *net, const char *js, uint32_t len);
+void forums_left(const char *net);           // left it: its forums local, messages kept
+int forums_share_all(const char *net);       // started one: every local forum put on it
+// fedlink.c, for those
+void fed_areas_changed(void);                // the forums changed: subscribed anew (and published)
+void fed_network_add(const char *net);       // joined, or started: carried here too
+void fed_network_drop(const char *net);      // left
+bool fed_publish_forums(const char *net, const char *json, uint32_t len);
+const char *fed_name_of(const char *id);     // a node's name in the list, by id; ""
 
 // social.c: small text files, a record a line, fields separated by tabs.
 // tab_load(): the last `max` lines (pointers into one shared buffer, good
@@ -414,7 +471,7 @@ void ui_begin(node_t *n, int id);
 void ui_add(node_t *n, char key, const char *label, const char *right);
 void ui_draw(node_t *n, int row, const char *status);
 uint32_t ui_key(node_t *n, uint32_t k);
-enum { UI_MAIN = 1, UI_PROFILE, UI_SYSOP, UI_FORUMS, UI_NETWORK };
+enum { UI_MAIN = 1, UI_PROFILE, UI_SYSOP, UI_FORUMS, UI_NETWORK, UI_NETHOME, UI_FORUMED = 100 };
 
 // msglist.c: the message list of forum a (0: the mail), the bar on `num`
 // (0: the first new one, else the last)

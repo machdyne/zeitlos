@@ -83,7 +83,9 @@ static const char *default_forums =
 	"general; General; 0; 10; Anything at all\n"
 	"zeitlos; Zeitlos; 0; 10; The computer, the OS, the apps\n";
 
-static bool tag_ok(const char *t) {
+bool forum_tag_ok(const char *t);
+static bool tag_ok(const char *t) { return forum_tag_ok(t); }
+bool forum_tag_ok(const char *t) {
 	size_t l = strlen(t);
 	if (l < 1 || l > AREA_TAG_MAX) return false;
 	for (size_t i = 0; i < l; i++)
@@ -108,10 +110,48 @@ static int split(char *line, char **f) {
 	return k;
 }
 
-char bbs_fed_network[33];
+// The networks this BBS is in: those its forums' topics name, and those
+// fed follows (fedlink.c adds them at connect). In the order they came.
+char bbs_nets[BBS_NETS][33];
+int bbs_nnets;
 
+int bbs_net_find(const char *name) {
+	for (int i = 0; i < bbs_nnets; i++) if (!strcmp(bbs_nets[i], name)) return i;
+	return -1;
+}
+
+int bbs_net_add(const char *name) {
+	int i = bbs_net_find(name);
+	if (i >= 0) return i;
+	if (bbs_nnets >= BBS_NETS || !name[0] || strlen(name) >= sizeof(bbs_nets[0])) return -1;
+	snprintf(bbs_nets[bbs_nnets], sizeof(bbs_nets[0]), "%s", name);
+	return bbs_nnets++;
+}
+
+void bbs_net_drop(const char *name) {
+	int i = bbs_net_find(name);
+	if (i < 0) return;
+	memmove(bbs_nets + i, bbs_nets + i + 1, sizeof(bbs_nets[0]) * (size_t)(bbs_nnets - i - 1));
+	bbs_nnets--;
+}
+
+// A topic's network (its first segment): its index here, or -1.
+int bbs_net_of(const char *topic) {
+	const char *s = strchr(topic, '/');
+	if (!s) return -1;
+	for (int i = 0; i < bbs_nnets; i++)
+		if (strlen(bbs_nets[i]) == (size_t)(s - topic) && !memcmp(bbs_nets[i], topic, (size_t)(s - topic))) return i;
+	return -1;
+}
+
+// forums.cfg's text: read at start, and again when it is written back --
+// never both at once. Also a directory's names, for a moment (forums.c).
+char g_ftext[FORUMS_CFG_MAX];
+
+bool forum_topic_ok(const char *t);
+static bool topic_ok(const char *t) { return forum_topic_ok(t); }
 // A zfed topic (docs/fed.md): 1-96 bytes of a-z 0-9 / . _ -, no empty segment.
-static bool topic_ok(const char *t) {
+bool forum_topic_ok(const char *t) {
 	size_t n = strlen(t);
 	if (n < 1 || n > 96 || t[0] == '/' || t[n - 1] == '/') return false;
 	for (size_t i = 0; i < n; i++) {
@@ -126,7 +166,7 @@ void areas_parse(const char *text, uint32_t len) {
 	char line[256];
 	const char *p = text, *end = text + len;
 	memset(bbs_area, 0, sizeof(bbs_area));
-	bbs_fed_network[0] = 0;
+	bbs_nnets = 0;
 	// area 0 is always the mail
 	strcpy(bbs_area[0].tag, "mail");
 	strcpy(bbs_area[0].name, "Private mail");
@@ -159,7 +199,7 @@ void areas_parse(const char *text, uint32_t len) {
 		a->wlevel = (uint8_t)(w < 0 ? 0 : w > 255 ? 255 : w);
 		if (k > 4) utf8_copy(a->desc, sizeof(a->desc), f[4]);
 		if (k > 5 && f[5][0]) {
-			// federated: its zfed topic, in the same network as the others
+			// federated: its zfed topic, in one of up to BBS_NETS networks
 			char net[33];
 			const char *slash = strchr(f[5], '/');
 			if (!topic_ok(f[5]) || !slash || (size_t)(slash - f[5]) >= sizeof(net)) {
@@ -171,13 +211,10 @@ void areas_parse(const char *text, uint32_t len) {
 					// a topic, but nothing to carry it: said, not queued in silence
 					// for a fed that is never coming (docs/bbs.md, "Federation")
 					bbs_logf("forums.cfg: '%s' has a topic, but bbs.cfg has no fed: line -- the forum stays local", a->tag);
-				} else if (bbs_fed_network[0] && strcmp(net, bbs_fed_network)) {
-					bbs_logf("forums.cfg: '%s': network %s, but the others are in %s -- the forum stays local",
-						a->tag, net, bbs_fed_network);
-				} else {
-					snprintf(bbs_fed_network, sizeof(bbs_fed_network), "%s", net);
-					snprintf(a->topic, sizeof(a->topic), "%s", f[5]);
-				}
+				} else if (bbs_net_add(net) < 0) {
+					bbs_logf("forums.cfg: '%s': network %s, but this BBS is in %d networks already -- the forum stays local",
+						a->tag, net, BBS_NETS);
+				} else snprintf(a->topic, sizeof(a->topic), "%s", f[5]);
 			}
 		}
 	}
@@ -196,7 +233,7 @@ static bool area_path(char *out, int a, const char *ext) {
 
 bool areas_load(void) {
 	char p[BBS_PATH_MAX];
-	static char text[4096];
+	char *text = g_ftext;
 	if (bbs_path(p, "msgs")) plat_mkdir(p);
 	if (!bbs_path(p, "lastread")) return false;
 	plat_mkdir(p);
@@ -206,7 +243,7 @@ bool areas_load(void) {
 		if (h >= 0) { plat_write(h, default_forums, (int)strlen(default_forums)); plat_close(h); }
 	}
 	int n = 0, h = plat_open(p, PLAT_READ);
-	if (h >= 0) { n = plat_read(h, text, (int)sizeof(text) - 1); plat_close(h); }
+	if (h >= 0) { n = plat_read(h, text, FORUMS_CFG_MAX - 1); plat_close(h); }
 	if (n < 0) n = 0;
 	areas_parse(text, (uint32_t)n);
 	for (int a = 0; a < bbs_nareas; a++) area_repair(a);
@@ -604,4 +641,121 @@ int area_new(node_t *n, int a) {
 	}
 	int c = msg_count(a) - (int)n->lastread[a];
 	return c > 0 ? c : 0;
+}
+
+// ------------------------------------------------------------------
+// forums.cfg written back (the sysop's forum editor, forums.c)
+// ------------------------------------------------------------------
+
+// A forum's line, as forums.cfg has it.
+static int forum_line(const area_t *a, char *out, int cap) {
+	int o = snprintf(out, (size_t)cap, "%s; %s; %u; %u; %s", a->tag, a->name, a->rlevel, a->wlevel, a->desc);
+	if (a->topic[0]) o += snprintf(out + o, (size_t)(cap - o), "; %s", a->topic);
+	return o;
+}
+
+// The forums in memory into forums.cfg. Every line that is not a forum
+// in memory -- comments, blank lines, lines the parser refused -- is kept,
+// going with the forum line after it; a forum's own line is kept as it
+// was unless the sysop changed it; a deleted one's line goes; new ones go
+// at the end. Written to forums.cfg.new and renamed over: one or the
+// other, never half.
+bool forums_save(void) {
+	char *old = g_ftext;
+	char p[BBS_PATH_MAX], tmp[BBS_PATH_MAX], line[256];
+	struct { int lead, start, end; } seg[AREA_MAX];		// by area: its lead's start, its line
+	if (!bbs_path(p, "forums.cfg") || !bbs_path(tmp, "forums.cfg.new")) return false;
+	int n = 0, h = plat_open(p, PLAT_READ);
+	if (h >= 0) { n = plat_read(h, old, FORUMS_CFG_MAX - 1); plat_close(h); }
+	if (n < 0) n = 0;
+	if (n >= FORUMS_CFG_MAX - 1) { bbs_logf("forums.cfg is more than %d bytes -- not changed here", FORUMS_CFG_MAX - 1); return false; }
+	old[n] = 0;
+	for (int a = 0; a < AREA_MAX; a++) seg[a].lead = seg[a].start = seg[a].end = -1;
+	int lead = 0;
+	for (int i = 0; i < n; ) {
+		int e = i;
+		while (e < n && old[e] != '\n') e++;
+		int l = e - i < (int)sizeof(line) - 1 ? e - i : (int)sizeof(line) - 1;
+		memcpy(line, old + i, (size_t)l);
+		line[l] = 0;
+		trim(line);
+		int next = e < n ? e + 1 : e;
+		if (line[0] && line[0] != '#') {
+			char *f[6] = { 0 };
+			split(line, f);
+			int a = area_find(f[0]);
+			if (a > 0 && seg[a].start < 0) {
+				seg[a].lead = lead; seg[a].start = i; seg[a].end = next;
+				lead = next;
+			}
+		}
+		i = next;
+	}
+	int w = plat_open(tmp, PLAT_CREATE);
+	if (w < 0) return false;
+	bool ok = true;
+#define PUT(s, k) do { int _k = (k); if (_k > 0 && plat_write(w, (s), _k) != _k) ok = false; } while (0)
+	for (int a = 1; a < bbs_nareas; a++) {
+		area_t *ar = &bbs_area[a];
+		if (seg[a].start >= 0) {
+			PUT(old + seg[a].lead, seg[a].start - seg[a].lead);
+			if (ar->gone) continue;
+			if (!ar->dirty) {
+				PUT(old + seg[a].start, seg[a].end - seg[a].start);
+				if (seg[a].end == seg[a].start || old[seg[a].end - 1] != '\n') PUT("\n", 1);
+				continue;
+			}
+		} else if (ar->gone) continue;
+		int k = forum_line(ar, line, sizeof(line));
+		PUT(line, k);
+		PUT("\n", 1);
+	}
+	PUT(old + lead, n - lead);				// what follows the last forum
+#undef PUT
+	plat_close(w);
+	if (!ok || !plat_rename(tmp, p)) return false;
+	for (int a = 1; a < bbs_nareas; a++) bbs_area[a].dirty = false;
+	return true;
+}
+
+int area_append(const char *tag) {
+	if (bbs_nareas >= AREA_MAX || !tag_ok(tag)) return -1;
+	int a = bbs_nareas++;
+	memset(&bbs_area[a], 0, sizeof(bbs_area[a]));
+	snprintf(bbs_area[a].tag, sizeof(bbs_area[a].tag), "%s", tag);
+	bbs_area[a].dirty = true;
+	area_repair(a);
+	// callers online: nothing read there yet -- or, a forum restored, what
+	// their last-read file still holds for it
+	for (int i = 0; i < BBS_NODES_MAX; i++) {
+		node_t *n = bbs_node[i];
+		if (!n || !n->logged_in) continue;
+		lastread_save(n);
+		lastread_load(n);
+	}
+	return a;
+}
+
+void areas_swap(int a, int b) {
+	if (a < 1 || b < 1 || a >= bbs_nareas || b >= bbs_nareas || a == b) return;
+	area_t t = bbs_area[a];
+	bbs_area[a] = bbs_area[b];
+	bbs_area[b] = t;
+	bbs_area[a].dirty = bbs_area[b].dirty = true;
+	for (int i = 0; i < BBS_NODES_MAX; i++) {
+		node_t *n = bbs_node[i];
+		if (!n) continue;
+		uint32_t x = n->lastread[a]; n->lastread[a] = n->lastread[b]; n->lastread[b] = x;
+		x = n->repread[a]; n->repread[a] = n->repread[b]; n->repread[b] = x;
+		if (n->area == a) n->area = b; else if (n->area == b) n->area = a;
+	}
+}
+
+bool area_files(const char *tag) {
+	char rel[40], p[BBS_PATH_MAX];
+	for (int i = 0; i < 2; i++) {
+		snprintf(rel, sizeof(rel), "msgs/%s.%s", tag, i ? "log" : "idx");
+		if (bbs_path(p, rel) && plat_size(p) >= 0) return true;
+	}
+	return false;
 }

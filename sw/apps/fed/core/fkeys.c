@@ -232,10 +232,25 @@ static bool unhex(const char *s, uint8_t *out, uint32_t n) {
 	return true;
 }
 
+// Whitespace anywhere inside is skipped: a copy a terminal or a mail
+// client wrapped still reads. Exactly 6 + 64 + 1 + 64 characters that are
+// not whitespace, then the end or whitespace. How many bytes it took, or -1.
+int fkeys_line_scan(const char *s, uint8_t id[32], uint8_t pin[32]) {
+	char t[FKEYS_LINE + 1];
+	int n = 0, i = 0;
+	while (n < FKEYS_LINE && s[i]) {
+		char c = s[i++];
+		if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+		t[n++] = c >= 'A' && c <= 'F' ? (char)(c - 'A' + 'a') : c;
+	}
+	t[n] = 0;
+	if (n < FKEYS_LINE || strncmp(t, "zfed2:", 6) || t[70] != ':') return -1;
+	if (s[i] && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n') return -1;
+	return unhex(t + 6, id, 32) && unhex(t + 71, pin, 32) ? i : -1;
+}
+
 bool fkeys_line_parse(const char *s, uint8_t id[32], uint8_t pin[32]) {
-	if (strncmp(s, "zfed2:", 6) || strlen(s) < FKEYS_LINE || s[70] != ':') return false;
-	if (s[FKEYS_LINE] && s[FKEYS_LINE] != ' ' && s[FKEYS_LINE] != '\t' && s[FKEYS_LINE] != '\n') return false;
-	return unhex(s + 6, id, 32) && unhex(s + 71, pin, 32);
+	return fkeys_line_scan(s, id, pin) >= 0;
 }
 
 // -- publisher keys --

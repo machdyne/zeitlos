@@ -5,6 +5,11 @@ callers by telnet and SSH, posts and mail exchanged with the rest of
 the network. For Ubuntu 24.04; other systemd distributions differ
 mostly in package names.
 
+**The short way:** `sudo sw/apps/bbs/linux/install.sh` from a clone does
+steps 2 to 7 -- it asks two names, and never touches your own SSH --
+and, run again, updates ([quickstart.md](quickstart.md)). This page is
+the long way, and why each step.
+
 Run the commands as an ordinary user with sudo. The examples use
 `bbs.example.com`, the network `mynet` and the node `mynode` --
 substitute your own. Callers start on the **test ports 2323 (telnet)
@@ -53,10 +58,22 @@ makes the node's seed and prints its **key line** -- `zfed2:...`, public,
 safe to share -- and its fingerprint. The seed stays in
 `/var/lib/fed/node.key`; nothing prints it. **Back it up** (step 9).
 
-Then `/var/lib/fed/fed.cfg` (`sudo -u bbs nano /var/lib/fed/fed.cfg`),
-one of two ways:
+Then `/var/lib/fed/fed.cfg` (`sudo -u bbs nano /var/lib/fed/fed.cfg`) --
+**only your node's own two lines**:
 
-**Starting a network** -- your node publishes its list:
+```
+name: mynode
+listen: 9070
+```
+
+**Starting a network, or joining one, is done from the BBS** once it
+runs (step 5): call it, Sysop, `N` Network -- `S` starts one (a name,
+this node's address; it makes the publisher key, `publisher-<name>.key`:
+back it up), `J` joins one with the code from the publisher's letter.
+fed changes `fed.cfg` itself and takes it at once. The rest of this step
+is the same by hand, for those who prefer it.
+
+**Starting a network by hand** -- your node publishes its list:
 
 ```
 sudo fed publisher keygen
@@ -77,9 +94,9 @@ subscribe: mynet/*
 and, once `fed` runs (step 5), put your own node on the list:
 `sudo fed add mynode <your key line> addr=bbs.example.com:9070`.
 
-**Joining one** -- send your key line to its publisher first; they tell
-you the network's name, their key line and their address; the publisher
-key you take from where they publish it:
+**Joining one by hand** -- send your key line to its publisher first; they
+tell you the network's name, their key line and their address; the
+publisher key you take from where they publish it:
 
 ```
 name: mynode
@@ -100,12 +117,11 @@ Two files in `/var/lib/bbs`, **both** needed for federated forums:
   fed: /var/lib/fed/fed.sock
   ```
 
-- **`forums.cfg`** -- a sixth field on each forum the network carries,
-  its topic, the same on every BBS:
-
-  ```
-  general; General; 0; 10; Anything at all; mynet/forum/general
-  ```
+- **`forums.cfg`** -- nothing to do: joining carries the network's
+  forums, and starting one offers to put yours on it; Sysop, `F` changes
+  them later. (By hand: a sixth field on each forum the network carries,
+  its topic, the same on every BBS --
+  `general; General; 0; 10; Anything at all; mynet/forum/general`.)
 
 ## 5. Start it
 
@@ -151,15 +167,14 @@ sudo ufw enable
 1. **The new node's key line:** `sudo fed key` on a server, `run fed
    key` on a board.
 2. **On the publisher:** its sysop asks on your BBS (`J`, "Join the
-   network", by SSH), and you approve under Sysop, Network, `R` -- they
-   get a letter with the lines for their `fed.cfg`. Or by hand, after
-   comparing fingerprints: `sudo fed add newnode <its key line>`.
-3. **On the new node:** its `fed.cfg` as in step 3 ("Joining"), and its
-   BBS as in step 4. On a board the files ship ready in `/data/fed` and
-   `/data/bbs`: fill in the three commented lines of `/data/fed/fed.cfg`,
-   uncomment `fed: fed0` in `/data/bbs/bbs.cfg`, add the topics to
-   `/data/bbs/forums.cfg`, then `run fed` and `run bbs`. A board needs no
-   `listen:` -- it calls out.
+   network", by SSH), and you approve under Sysop, Network, `N`, `R` --
+   they get a letter with the **join code**. Or by hand, after comparing
+   fingerprints: `sudo fed add newnode <its key line>`.
+3. **On the new node:** its BBS running with its `fed:` line (step 4; on
+   a board, uncomment `fed: fed0` in `/data/bbs/bbs.cfg`, then `run fed`
+   and `run bbs` -- a board needs no `listen:`, it calls out). Call it,
+   Sysop, Network, `J`, and paste the join code: fed joins, and the
+   network's forums arrive.
 
 ## 9. Keeping it
 

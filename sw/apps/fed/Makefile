@@ -109,6 +109,7 @@ live: linux
 	python3 tests/live_cancel.py ./fed-linux
 	python3 tests/live_profile.py ./fed-linux
 	python3 tests/live_admin.py ./fed-linux
+	python3 tests/live_join.py ./fed-linux
 test: $(HOST_PQ)
 	$(TCC) -o /tmp/test_fobj tests/test_fobj.c $(HOST_SRC)
 	cd tests && /tmp/test_fobj
@@ -131,11 +132,14 @@ test: $(HOST_PQ)
 	$(MAKE) --no-print-directory linux
 	cc -std=gnu99 -g -Wall -no-pie -I core -I $(COMMON) -o /tmp/test_zfed tests/test_zfed.c \
 		core/fnode.c core/fadmin.c $(HOST_SRC) $(COMMON)/zport.c $(COMMON)/zobj.c $(COMMON)/zeitlos.c $(COMMON)/zcfg.c
-	@/tmp/test_zfed ./fed-linux; r=$$?; if [ $$r -eq 77 ]; then \
-		echo "(zeitlos/fed.c's test needs vm.mmap_min_addr=0 -- skipped)"; elif [ $$r -ne 0 ]; then exit $$r; fi
+	@/tmp/test_zfed ./fed-linux; r=$$?; if [ $$r -eq 77 ] && command -v qemu-x86_64 >/dev/null; then \
+		qemu-x86_64 -B 0x100000000 /tmp/test_zfed ./fed-linux; r=$$?; fi; if [ $$r -eq 77 ]; then \
+		echo "(zeitlos/fed.c's test needs vm.mmap_min_addr=0, or qemu-x86_64 -- skipped)"; elif [ $$r -ne 0 ]; then exit $$r; fi
 	cc -std=gnu99 -g -Wall -no-pie -I core -I $(COMMON) -o /tmp/test_zadmin tests/test_zadmin.c \
 		core/fnode.c core/fadmin.c $(HOST_SRC) $(COMMON)/zport.c $(COMMON)/zobj.c $(COMMON)/zeitlos.c $(COMMON)/zcfg.c
-	/tmp/test_zadmin ./fed-linux
+	@/tmp/test_zadmin ./fed-linux; r=$$?; if [ $$r -eq 77 ] && command -v qemu-x86_64 >/dev/null; then \
+		qemu-x86_64 -B 0x100000000 /tmp/test_zadmin ./fed-linux; r=$$?; fi; if [ $$r -eq 77 ]; then \
+		echo "(test_zadmin needs vm.mmap_min_addr=0, or qemu-x86_64 -- skipped)"; elif [ $$r -ne 0 ]; then exit $$r; fi
 	cd tests && python3 check_fobj.py
 
 CLEAN_EXTRA = fed-linux

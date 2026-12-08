@@ -10,7 +10,7 @@ APP_LISTING = 0
 
 # The core, and the platform from sw/common (zplat_zeitlos.c).
 SRC_DIRS = core
-CORE = cfg.o out.o session.o text.o users.o msgbase.o reader.o msglist.o ui.o social.o network.o fedlink.o
+CORE = cfg.o out.o session.o text.o users.o msgbase.o reader.o msglist.o ui.o social.o network.o forums.o fedlink.o
 OBJS = zeitlos.o zobj.o zport.o zcfg.o zfsapp.o zrng.o zsha256.o zjson.o zetta.o $(CORE) zplat_zeitlos.o bbs.o
 
 # 4 KB of output per caller, and 6 KB for a message being written, on
@@ -26,6 +26,7 @@ HOST_CFLAGS = -std=c99 -Wall -Wextra -I core -I ../../common
 live: linux
 	$(MAKE) -C ../fed linux
 	python3 tests/live_fed.py ./bbs-linux ../fed/fed-linux
+	python3 tests/live_join.py ./bbs-linux ../fed/fed-linux
 linux:
 	$(HOSTCC) -O2 $(HOST_CFLAGS) -DBBS_OUT_RING=16384 -o bbs-linux linux/main.c ../../common/zplat_posix.c $(HOST_SRC)
 
@@ -39,13 +40,15 @@ test:
 	$(HOSTCC) -std=gnu99 -g -Wall -no-pie -I core -I ../../common -o /tmp/test_bbs_zport \
 		tests/test_zport.c ../../common/zplat_posix.c $(HOST_SRC) ../../common/zport.c \
 		../../common/zobj.c ../../common/zeitlos.c ../../common/zcfg.c
-	@/tmp/test_bbs_zport; r=$$?; if [ $$r -eq 77 ]; then \
-		echo "(bbs.c's test needs vm.mmap_min_addr=0 -- skipped)"; elif [ $$r -ne 0 ]; then exit $$r; fi
+	@/tmp/test_bbs_zport; r=$$?; if [ $$r -eq 77 ] && command -v qemu-x86_64 >/dev/null; then \
+		qemu-x86_64 -B 0x100000000 /tmp/test_bbs_zport; r=$$?; fi; if [ $$r -eq 77 ]; then \
+		echo "(bbs.c's test needs vm.mmap_min_addr=0, or qemu-x86_64 -- skipped)"; elif [ $$r -ne 0 ]; then exit $$r; fi
 	$(HOSTCC) -std=gnu99 -g -Wall -no-pie -I core -I ../../common -o /tmp/test_bbs_zfed \
 		tests/test_zport_fed.c ../../common/zplat_posix.c $(HOST_SRC) ../../common/zport.c \
 		../../common/zobj.c ../../common/zeitlos.c ../../common/zcfg.c
-	@/tmp/test_bbs_zfed; r=$$?; if [ $$r -eq 77 ]; then \
-		echo "(bbs.c's fed-link test needs vm.mmap_min_addr=0 -- skipped)"; elif [ $$r -ne 0 ]; then exit $$r; fi
+	@/tmp/test_bbs_zfed; r=$$?; if [ $$r -eq 77 ] && command -v qemu-x86_64 >/dev/null; then \
+		qemu-x86_64 -B 0x100000000 /tmp/test_bbs_zfed; r=$$?; fi; if [ $$r -eq 77 ]; then \
+		echo "(bbs.c's fed-link test needs vm.mmap_min_addr=0, or qemu-x86_64 -- skipped)"; elif [ $$r -ne 0 ]; then exit $$r; fi
 
 CLEAN_EXTRA = bbs-linux
 

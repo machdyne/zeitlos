@@ -216,6 +216,19 @@ static int check_only(const char *net) {
 	return 0;
 }
 
+// A key line given as words: one, or (a wrapped copy pasted on a command
+// line) several, joined until a whole line is read. The index after it,
+// or -1.
+static int key_words(const char *first, int argc, char **argv, int next, uint8_t id[32], uint8_t pin[32]) {
+	char b[FKEYS_LINE + 80];
+	snprintf(b, sizeof(b), "%s", first);
+	while (!fkeys_line_parse(b, id, pin)) {
+		if (next >= argc || strchr(argv[next], '=') || strlen(b) + strlen(argv[next]) + 1 >= sizeof(b)) return -1;
+		strcat(b, argv[next++]);
+	}
+	return next;
+}
+
 // key=, sysop=, addr=, name= words: each set on the entry `who`.
 static bool fields(const char *who, int argc, char **argv, int from) {
 	char name[FNET_NAME_MAX + 2];
@@ -228,7 +241,9 @@ static bool fields(const char *who, int argc, char **argv, int from) {
 		if (!strcmp(k, "key")) {
 			uint8_t id[32], pin[32];
 			char idh[65], pinh[65], cur[70];
-			if (!fkeys_line_parse(eq + 1, id, pin)) { say("fed: '%s' is not a key line (zfed2:...)", eq + 1); return false; }
+			int nx = key_words(eq + 1, argc, argv, i + 1, id, pin);
+			if (nx < 0) { say("fed: '%s' is not a key line (zfed2:...)", eq + 1); return false; }
+			i = nx - 1;
 			fobj_hex(id, 32, idh);
 			fobj_hex(pin, 32, pinh);
 			field(find(name), "id", cur, sizeof(cur));
@@ -449,7 +464,8 @@ int fadmin(const fadmin_io_t *the_io, const char *network, int argc, char **argv
 		if (argc < 3) { say("usage: fed add NAME KEY-LINE [sysop=NAME] [addr=HOST:PORT]"); return 2; }
 		const char *name = argv[1];
 		if (!fnet_name_ok(name)) { say("fed: '%s': a name is 1-32 of a-z 0-9 -", name); return 1; }
-		if (!fkeys_line_parse(argv[2], id, pin)) { say("fed: '%s' is not a key line: zfed2:<id>:<pin>, from `fed key` on that node", argv[2]); return 1; }
+		int after = key_words(argv[2], argc, argv, 3, id, pin);
+		if (after < 0) { say("fed: '%s' is not a key line: zfed2:<id>:<pin>, from `fed key` on that node", argv[2]); return 1; }
 		fobj_hex(id, 32, idh);
 		fobj_hex(pin, 32, pinh);
 		if (find(name) >= 0) { say("fed: %s is on the list already -- `fed set %s ...` to change it", name, name); return 1; }
@@ -466,9 +482,9 @@ int fadmin(const fadmin_io_t *the_io, const char *network, int argc, char **argv
 				net, m.id, mypin, self);
 			if (!parse()) return 1;
 			if (!dry) say("%s's first list: this node on it too, as %s", net, self);
-			if (!strcmp(idh, m.id)) return fields(self, argc, argv, 3) ? (dry ? check_only(net) : publish(net)) : 2;
+			if (!strcmp(idh, m.id)) return fields(self, argc, argv, after) ? (dry ? check_only(net) : publish(net)) : 2;
 		}
-		if (!add_entry(idh, pinh, name) || !fields(name, argc, argv, 3)) return 2;
+		if (!add_entry(idh, pinh, name) || !fields(name, argc, argv, after)) return 2;
 		return dry ? check_only(net) : publish(net);
 	}
 	if (!strcmp(cmd, "set")) {

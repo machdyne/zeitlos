@@ -30,6 +30,8 @@ void plat_log(const char *line);       // one line, no newline
 #define PLAT_READ    0                 // read; fails if missing
 #define PLAT_UPDATE  1                 // read and write, no truncation; fails if missing
 #define PLAT_CREATE  2                 // write, created or truncated
+#define PLAT_SECRET  3                 // write, created; fails if it exists. Only
+                                       // its owner may read it (POSIX: 0600)
 int plat_open(const char *path, int mode);
 int plat_read(int h, void *buf, int n);          // bytes read, 0 at end, <0 error
 int plat_write(int h, const void *buf, int n);   // bytes written, <0 error

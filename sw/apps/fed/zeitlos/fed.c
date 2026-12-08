@@ -84,6 +84,7 @@ static struct {
 } dial = { -1, false, 0, 0, false, NULL };
 
 static uint32_t peer_ip[FNODE_PEERS];			// resolved, 0: not yet
+static uint32_t peer_gen;						// fnode_cfg()->gen they are for
 
 // -- the radio: a client of mesh0 --
 
@@ -262,11 +263,13 @@ static void conn_end(conn_t *c, bool peer_gone) {
 
 // -- outbound: DNS, then CONNECT --
 
-static void dial_fail(int peer) {
+static void dial_fail(int peer, const char *why) {
 	// a session that never got a connection: made and ended, so fnode
-	// backs off this peer as for any failure
+	// backs off this peer as for any failure -- and STATUS says why
+	char w[64];
 	fsess_t *s = fnode_session(true, peer, "", plat_ms());
-	if (s) fnode_session_end(s, plat_ms());
+	snprintf(w, sizeof(w), "%s %s", why, fnode_cfg()->peers[peer].host);
+	if (s) { fsess_abort(s, w); fnode_session_end(s, plat_ms()); }
 }
 
 static void dial_connect(uint32_t ip) {
@@ -359,7 +362,7 @@ static void on_msg(const z_msg_t *m) {
 				} else {
 					printf("fed: cannot resolve %s\n", fnode_cfg()->peers[p].host);
 					dial.peer = -1;
-					dial_fail(p);
+					dial_fail(p, "cannot resolve");
 				}
 			}
 			return;
@@ -381,7 +384,13 @@ static void on_msg(const z_msg_t *m) {
 		case Z_PORT_REFUSED:
 			if (!dial.connect_sent) return;
 			dial.connect_sent = false;
-			if (dial.c) { c = dial.c; dial.c = NULL; c->connecting = false; conn_end(c, true); }
+			if (dial.c) {
+				c = dial.c;
+				dial.c = NULL;
+				c->connecting = false;
+				if (c->s) fsess_abort(c->s, "cannot connect: refused");
+				conn_end(c, true);
+			}
 			return;
 		case Z_PORT_CONNECT:
 			on_net_connect(m);
@@ -451,6 +460,12 @@ static bool step(void) {
 		listen_sent = true;
 		z_msg_new_send(net_pid, Z_NET_LISTEN, fnode_cfg()->listen, z_obj_uint32(fnode_cfg()->listen));
 	}
+	if (peer_gen != fnode_cfg()->gen) {
+		// fed.cfg taken again (JOIN, LEAVE): peers may be others, or moved
+		peer_gen = fnode_cfg()->gen;
+		for (int i = 0; i < FNODE_PEERS; i++) peer_ip[i] = 0;
+		if (dial.dns) { dial.dns = false; dial.peer = -1; }
+	}
 	if (net_pid && dial.peer < 0 && !dial.dns && !dial.connect_sent) {
 		int p = fnode_due(ms);
 		if (p >= 0) dial_start(p);
@@ -460,7 +475,7 @@ static bool step(void) {
 		dial.dns = false;
 		dial.peer = -1;
 		printf("fed: no answer resolving %s\n", fnode_cfg()->peers[p].host);
-		dial_fail(p);
+		dial_fail(p, "no answer resolving");
 	}
 
 	for (int i = 0; i < CONN_MAX; i++) {

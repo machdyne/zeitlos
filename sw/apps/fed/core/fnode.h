@@ -31,6 +31,12 @@ typedef struct {
 	uint32_t max_object;			// "max=N": this link's limit; 0 none
 	uint32_t due_ms;				// next poll
 	uint32_t backoff_s;
+	// how it has gone, for STATUS -- sessions either way; kept when
+	// fed.cfg is taken again (JOIN, LEAVE)
+	uint32_t last_ms, ok_ms;		// the last session's end, the last good one's
+	bool tried, ever_ok, last_ok;
+	uint32_t last_new;				// objects new here, the last session
+	char why[80];					// the last failure, in words
 } fpeer_t;
 
 typedef struct {
@@ -57,6 +63,8 @@ typedef struct {
 	uint8_t radio_channel;
 	uint32_t radio_max;				// the largest object over it
 	uint32_t radio_pace_ms;			// at least this long between packets
+	uint32_t gen;					// one more each time fed.cfg is taken again:
+									// peer indexes may have changed
 } fcfg_t;
 
 // Parses fed.cfg's text. False, with a message, on a line it cannot use.
@@ -102,12 +110,18 @@ int fnode_due(uint32_t now_ms);
 //   LOAD <len>\n then a record      a list taken by hand (a radio-only node)
 //   KEY\n
 //       -> OK <id> <short id> <name> <key line> <algorithms>\n
-//   SUB <name> <pattern>\n
+//   SUB <name> <pattern>[,<pattern>...][ <topic>,...]\n -- patterns: one per network
 //       -> OBJ <position> <len> <signatures> [radio] [air]\n then the object's
 //          bytes, one at a time; each held until ACK <position>\n, which is
 //          also remembered as <name>'s place. <signatures>: the checked
 //          algorithms, strongest first, comma-separated, or "unsigned"
 //   MAIL <node> <type> <len> [sig=NAME]\n then the letter;  OPEN <len>\n then a sealed one
+//   STATUS\n -> OK <len>\n then lines: this node, each network, each peer
+//       and its last session (docs/fed.md, "STATUS")
+//   JOIN <join code>\n -> OK joined|updated|already <network>: <words>\n
+//   LEAVE <network> [now]\n -> OK leaving|left <network>: <words>\n
+//   NETWORK NEW <name> [addr=HOST:PORT]\n -> OK started <name> <alg>:<key>\n
+//       -- these three change fed.cfg's own lines, and take it at once
 //
 int fnode_client_open(void);				// an id, or -1
 void fnode_client_input(int id, const uint8_t *d, uint32_t n);

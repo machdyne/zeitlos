@@ -160,6 +160,45 @@ static void store_load(void) {
 	}
 }
 
+// The flash key/value store: a few keys (cron's jobs, from Services).
+static struct { char k[32]; char v[64]; bool used; } kv[8];
+
+static void k_kv(z_kv_args_t *a) {
+	int f = -1, free_ = -1;
+	for (int i = 0; i < 8; i++) {
+		if (kv[i].used && a->key && !strcmp(kv[i].k, a->key)) f = i;
+		if (!kv[i].used && free_ < 0) free_ = i;
+	}
+	switch (a->op) {
+	case Z_KV_GET:
+		if (f < 0) { a->result = Z_KV_E_NOENT; return; }
+		a->len = (uint32_t)strlen(kv[f].v);
+		memcpy(a->val, kv[f].v, a->len);
+		a->result = Z_KV_OK;
+		return;
+	case Z_KV_SET:
+		if (f < 0) f = free_;
+		if (f < 0) { a->result = Z_KV_E_NOSPC; return; }
+		kv[f].used = true;
+		snprintf(kv[f].k, sizeof(kv[f].k), "%s", a->key);
+		snprintf(kv[f].v, sizeof(kv[f].v), "%.*s", (int)a->len, (const char *)a->val);
+		a->result = Z_KV_OK;
+		return;
+	case Z_KV_DEL:
+		if (f < 0) { a->result = Z_KV_E_NOENT; return; }
+		kv[f].used = false;
+		a->result = Z_KV_OK;
+		return;
+	default:
+		a->result = Z_KV_E_NOSYS;
+	}
+}
+
+static const char *kv_val(const char *k) {
+	for (int i = 0; i < 8; i++) if (kv[i].used && !strcmp(kv[i].k, k)) return kv[i].v;
+	return NULL;
+}
+
 static uint32_t *k_syscall(uint32_t id, uint32_t *args, uint32_t b) {
 
 	(void)b;
@@ -237,6 +276,10 @@ static uint32_t *k_syscall(uint32_t id, uint32_t *args, uint32_t b) {
 
 	case Z_SYS_AUTH:
 		k_auth_script((z_auth_args_t *)args);
+		return (uint32_t *)&k_ok;
+
+	case Z_SYS_KV:
+		k_kv((z_kv_args_t *)args);
 		return (uint32_t *)&k_ok;
 
 	default:
@@ -368,7 +411,8 @@ int main(int argc, char **argv) {
 		handle_key(Z_KEY_END, 0);
 		expect(page == P_SYSTEM, "End: the last");
 		handle_key(Z_KEY_PAGEUP, Z_KBD_MOD_LCTRL);
-		expect(page == P_TERMINAL && sidebar_focus, "Ctrl+PgUp from the list: the page before, still on the list");
+		expect(page == P_SERVICES && sidebar_focus, "Ctrl+PgUp from the list: the page before, still on the list");
+		handle_key(Z_KEY_PAGEUP, Z_KBD_MOD_LCTRL);
 		handle_key('\t', 0);
 		expect(!sidebar_focus && focused() == W_EDIT_TERM, "Tab: into the page, its first control");
 		handle_key(Z_KEY_PAGEUP, Z_KBD_MOD_LCTRL);
@@ -840,6 +884,26 @@ int main(int argc, char **argv) {
 	render_pages(prefix, "9");
 
 	printf("--- final /zeitlos.cfg ---\n%.*s--- end ---\n", file_len, file);
+	// -- Services: the BBS at start, as cron's two at-boot jobs --
+	{
+		printf("services\n");
+		show_page(P_SERVICES);
+		read_values();
+		expect(!svc_on[0] && !strcmp(widgets[W_SVC0].label, "Turn on"), "Services: the BBS off, Turn on");
+		activate(W_SVC0);
+		const char *f = kv_val("apps.cron.job.fed"), *bb = kv_val("apps.cron.job.bbs");
+		expect(f && !strcmp(f, "at boot fed") && bb && !strcmp(bb, "at boot bbs"), "on: cron starts fed and the BBS at boot");
+		read_values();
+		expect(svc_on[0] && !strcmp(widgets[W_SVC0].label, "Turn off"), "read back: on, Turn off");
+		render(prefix, "services-bbs-on");
+		activate(W_SVC0);
+		expect(!kv_val("apps.cron.job.fed") && !kv_val("apps.cron.job.bbs"), "off: both jobs gone");
+		activate(W_SVC0 + 1);
+		read_values();
+		expect(svc_on[1] && strstr(file, "system.tts.enabled") && strstr(file, "yes"), "speech on: system.tts.enabled in the file");
+		activate(W_SVC0 + 1);
+	}
+
 	// -- system.start: what the machine opens with (docs/config.md) --
 	{
 		printf("system.start\n");

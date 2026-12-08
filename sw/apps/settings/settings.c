@@ -16,6 +16,9 @@
  *   Date & time  time zone (system.rtc.timezone)              clock, cal, date
  *   Security     password and screen lock                     the flash store
  *   Terminal     what new term windows connect to (apps.term.auto_connect)
+ *   Services     what runs at start: the BBS and its zfed node (cron's
+ *                at-boot jobs apps.cron.job.fed, .bbs), speech
+ *                (system.tts.enabled)        saved; Turn on starts it now
  *   System       what the machine opens with (system.start); the file
  *                itself: what else is in it, Reload
  *
@@ -75,6 +78,7 @@
 #include "../../common/zaccent.h"	// the desktop colour themes
 #include "../../common/zpointer.h"	// pointer speed
 #include "../../common/zbt.h"		// Bluetooth: bt0's requests (docs/bluetooth.md)
+#include "../../common/zkv.h"		// the BBS's at-boot jobs, for cron (Services)
 
 // Fixed size, not resizable: a preferences panel has no content to
 // reveal.
@@ -95,7 +99,7 @@ static z_dialog_ctx_t dlg;
 
 // -- the categories --
 
-enum { P_DISPLAY, P_SOUND, P_MOUSE, P_KEYBOARD, P_BT, P_LANG, P_TIME, P_SECURITY, P_TERMINAL, P_SYSTEM, P_COUNT };
+enum { P_DISPLAY, P_SOUND, P_MOUSE, P_KEYBOARD, P_BT, P_LANG, P_TIME, P_SECURITY, P_TERMINAL, P_SERVICES, P_SYSTEM, P_COUNT };
 
 #define SB_W        104		// the category list
 #define SB_ROW_H    24
@@ -154,6 +158,11 @@ static const page_t pages[P_COUNT] = {
 		"#.##...........#", "#..##..........#", "#...##.........#", "#..##..........#",
 		"#.##...######..#", "#..............#", "#..............#", "################",
 		"................", "................", "................", "................" } },
+	{ "Services", "services", "What runs at start", {
+		"................", ".######..######.", ".#....#..#....#.", ".#.##.#..#.##.#.",
+		".#....#..#....#.", ".######..######.", "................", "................",
+		".######..######.", ".#....#..#....#.", ".#.##.#..#.##.#.", ".#....#..#....#.",
+		".######..######.", "................", "................", "................" } },
 	{ "System", "system", "What it opens with, and the settings file", {
 		"................", "...##########...", "...#.......#.#..", "...#.......#..#.",
 		"...#.......####.", "...#..........#.", "...#.######...#.", "...#..........#.",
@@ -209,6 +218,9 @@ enum {
 	W_LOCK_EDIT,
 	// Terminal
 	W_EDIT_TERM,
+	// Services
+	W_SVC0,
+	W_SVC_LAST = W_SVC0 + 1,
 	// System
 	W_EDIT_START,
 	W_RELOAD,
@@ -217,7 +229,7 @@ enum {
 
 // Each page's first control; the next page's first ends it.
 static const int page_first[P_COUNT + 1] = {
-	0, W_TOGGLE_HDMI, W_SPEED_PREV, W_EDIT_KBD, W_BT_SEARCH, W_SET_LANG, W_SET_TZ, W_PW_SET, W_EDIT_TERM, W_EDIT_START, W_COUNT,
+	0, W_TOGGLE_HDMI, W_SPEED_PREV, W_EDIT_KBD, W_BT_SEARCH, W_SET_LANG, W_SET_TZ, W_PW_SET, W_EDIT_TERM, W_SVC0, W_EDIT_START, W_COUNT,
 };
 
 static z_widget_t widgets[W_COUNT];
@@ -262,6 +274,33 @@ typedef struct {
 	bool		in_file;
 } pref_t;
 
+// -- what runs at start (docs/settings_app.md, "Services") --
+//
+// A switch each, saved at once. Turning one on also starts it now, if
+// it is not running; turning one off leaves it running until the next
+// start (stopping a BBS with callers on it is not a settings app's
+// call).
+//
+// The BBS starts at boot as two of cron's jobs in the flash key/value
+// store -- apps.cron.job.fed "at boot fed", apps.cron.job.bbs "at boot
+// bbs" (docs/cron.md) -- so init needs nothing new: it starts cron when
+// a job exists. Speech is system.tts.enabled, which init reads. netserve
+// is shown, not switched: init starts it whenever a port is set
+// (netsettings).
+typedef struct {
+	const char	*title;
+	const char	*app;			// what to start
+	const char	*running;		// its registered name, when it runs
+} svc_t;
+
+#define SVC_COUNT 2
+static const svc_t svcs[SVC_COUNT] = {
+	{ "BBS, with its zfed node (bbs, fed)", "bbs", "bbs0" },
+	{ "Speech (tts)", "tts", "tts0" },
+};
+static bool svc_on[SVC_COUNT];
+static bool netserve_set;		// an SSH, telnet or HTTP port is set: netserve starts
+
 static pref_t prefs[] = {
 	{ "apps.term.auto_connect", "New terminal windows connect to", W_EDIT_TERM, "", false },
 	{ "system.keyboard.layouts", "Keyboard layouts", W_EDIT_KBD, "", false },
@@ -295,6 +334,7 @@ static const char *lang_label(void *user, int row) {
 }
 
 // The Japanese font switch -- defined with its button, further down.
+static void set_svc_labels(void);
 static bool japanese_on(void);
 static void set_japanese_label(void);
 static void set_hdmi_label(void);
@@ -729,6 +769,19 @@ static void read_values(void) {
 	widgets[W_SPEED_PREV].enabled = can_speed && speed_idx > 0;
 	widgets[W_SPEED_NEXT].enabled = can_speed && speed_idx < Z_POINTER_LEVELS - 1;
 	set_japanese_label();
+	{
+		char jb[32];
+		uint32_t jl;
+		svc_on[0] = z_kv_get("apps.cron.job.bbs", jb, sizeof(jb), &jl) == Z_KV_OK;
+	}
+	svc_on[1] = z_cfg_get_bool("system.tts.enabled", false);
+	netserve_set = false;
+	{
+		static const char *const nk[] = { "apps.netserve.ssh", "apps.netserve.telnet", "apps.netserve.http" };
+		for (int i = 0; i < 3; i++)
+			if (z_cfg_get(nk[i], v, sizeof(v)) && v[0] && strcmp(v, "off") && strcmp(v, "no")) netserve_set = true;
+	}
+	set_svc_labels();
 	hdmi_in_file = z_cfg_get("system.video.ddmi_audio", v, sizeof(v));
 	set_hdmi_label();
 	{
@@ -920,6 +973,10 @@ static void layout(void) {
 
 	// Terminal
 	place(W_EDIT_TERM, right_x(EDIT_W), y_page - 3, EDIT_W, EDIT_H);
+
+	// Services: a row each, its switch at the right
+	for (int i = 0; i < SVC_COUNT; i++)
+		place(W_SVC0 + i, right_x(EDIT_W + 12), y_page + (i + 1) * ROW_H - 3, EDIT_W + 12, EDIT_H);
 
 	// Sound: over HDMI
 	if (can_hdmi) place(W_TOGGLE_HDMI, right_x(EDIT_W + 12), y_page - 3, EDIT_W + 12, EDIT_H);
@@ -1198,6 +1255,25 @@ static void draw_page(void) {
 		draw_text(PX, y + LINE_H, "ssh USER@HOST, serial [BAUD], or none --");
 		draw_text(PX, y + 2 * LINE_H, "the start panel lets you choose each time.");
 		break;
+
+	case P_SERVICES:
+	{
+		uint32_t pid;
+		snprintf(line, sizeof(line), "%s%s", netserve_set ? "on: a port is set (netsettings)" : "off: no port is set (netsettings)",
+			z_pid_lookup("netserve0", &pid) ? " -- running" : "");
+		draw_row(y, "SSH, telnet and HTTP server (netserve)", line);
+		y += ROW_H;
+		for (int i = 0; i < SVC_COUNT; i++, y += ROW_H) {
+			bool running = z_pid_lookup(svcs[i].running, &pid);
+			if (!svc_on[i]) snprintf(line, sizeof(line), "off%s", running ? " -- running now, until the next start" : "");
+			else snprintf(line, sizeof(line), "on%s%s", i == 0 ? ", fed with it" : "", running ? " -- running" : "");
+			draw_row(y, svcs[i].title, line);
+		}
+		draw_text(PX, y, "The BBS starts once the clock is set (cron).");
+		draw_text(PX, y + LINE_H, "It joins a network from its own Sysop,");
+		draw_text(PX, y + 2 * LINE_H, "Network screen: call it, ssh or port bbs0.");
+		break;
+	}
 
 	case P_SYSTEM:
 		describe(&prefs[3], line, sizeof(line));
@@ -1566,6 +1642,39 @@ static void toggle_japanese(void) {
 
 }
 
+static void set_svc_labels(void) {
+	for (int i = 0; i < SVC_COUNT; i++) widgets[W_SVC0 + i].label = svc_on[i] ? "Turn off" : "Turn on";
+}
+
+// A service on or off at start: saved; on, and not running, also started
+// now -- the BBS with its fed first.
+static void toggle_service(int i) {
+	bool on = !svc_on[i];
+	uint32_t pid;
+	if (i == 0) {
+		// cron's at-boot jobs, in the flash store: fed, then the BBS
+		int r = on ? z_kv_set("apps.cron.job.fed", "at boot fed", 11) : z_kv_del("apps.cron.job.fed");
+		if (r == Z_KV_OK || (!on && r == Z_KV_E_NOENT))
+			r = on ? z_kv_set("apps.cron.job.bbs", "at boot bbs", 11) : z_kv_del("apps.cron.job.bbs");
+		if (r != Z_KV_OK && !(!on && r == Z_KV_E_NOENT)) {
+			set_status(r == Z_KV_E_READONLY ? "This bitstream cannot write the flash." : "The flash store would not take it.");
+			repaint();
+			return;
+		}
+	} else if (!save("system.tts.enabled", on ? "yes" : "no")) { repaint(); return; }
+	svc_on[i] = on;
+	if (on && !z_pid_lookup(svcs[i].running, &pid)) {
+		bool ok = true;
+		if (i == 0 && !z_pid_lookup("fed0", &pid)) ok = z_proc_run("fed");
+		ok = z_proc_run(svcs[i].app) && ok;
+		set_status(ok ? "Saved, and started." : "Saved; it could not be started now -- is it on the card?");
+	} else if (!on && z_pid_lookup(svcs[i].running, &pid))
+		set_status("Saved: it stops at the next start.");
+	else set_status("Saved.");
+	set_svc_labels();
+	repaint();
+}
+
 static void edit_layouts(const pref_t *p) {
 
 	// The names, wrapped for the dialog, from zkbd's own table -- so a
@@ -1839,6 +1948,7 @@ static void activate(int idx) {
 	if (idx == W_EDIT_TERM) { edit(&prefs[0]); return; }
 	if (idx == W_EDIT_KBD) { edit(&prefs[1]); return; }
 	if (idx == W_TOGGLE_JA) { toggle_japanese(); return; }
+	if (idx >= W_SVC0 && idx <= W_SVC_LAST) { toggle_service(idx - W_SVC0); return; }
 	if (idx == W_SET_TZ) { choose_zone_and_return(); return; }
 	if (idx == W_RELOAD) { reload(); return; }
 	if (idx == W_EDIT_START) { edit(&prefs[3]); return; }
@@ -2243,6 +2353,12 @@ static void widgets_init(void) {
 	widgets[W_TOGGLE_JA].type = Z_WIDGET_BUTTON;
 	widgets[W_TOGGLE_JA].label = "Turn on";	// set_japanese_label() after reading
 	widgets[W_TOGGLE_JA].enabled = true;
+
+	for (int i = 0; i < SVC_COUNT; i++) {
+		widgets[W_SVC0 + i].type = Z_WIDGET_BUTTON;
+		widgets[W_SVC0 + i].label = "Turn on";	// set_svc_labels() after reading
+		widgets[W_SVC0 + i].enabled = true;
+	}
 
 
 	widgets[W_BT_SEARCH].type = Z_WIDGET_BUTTON;

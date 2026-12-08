@@ -54,7 +54,10 @@ static uint32_t fl_out_head, fl_out_len;
 static char fl_self[65];					// this node's key, from KEY
 static char fl_sid[17], fl_node[33];		// ... its short id (its mail topic) and name
 static char fl_line[160];					// ... its key line
-static char fl_pubkey[100];					// the publisher key, if this node holds it ("" not)
+// per network (bbs_nets[]): its publisher key, if this node holds it ("" not)
+static char fl_pub[BBS_NETS][100];
+static char fl_pubq[16][33];				// PUBLISHER asked, for these networks, in order
+static int fl_pubqn;
 // questions whose answers go back to a node's screen (fed_ask), in order
 #define ASKS 8
 static struct { fed_answer_fn fn; int node; uint32_t tag; int kind; } fl_ask[ASKS];
@@ -87,7 +90,9 @@ static uint32_t fl_heard;				// plat_ms() fed last said anything
 static int fl_sent;							// outbox records sent since connecting
 // A node's name, by the first 16 hex digits of its key: a clash could
 // only show a wrong NAME -- who is accepted is fed's business, in full.
-static struct { char key[17]; char name[33]; } fl_names[NAMES_MAX];
+// Each with its network's name: one node may be in several lists, and two
+// lists may give one name to different nodes.
+static struct { char key[17]; char name[33]; char net[33]; } fl_names[NAMES_MAX];
 static int fl_nnames;
 // 1,024 tokens: a post, or a list of ~110 fully described nodes (beyond
 // that, names come from part of it; the rest show short ids). 24 KB.
@@ -98,6 +103,9 @@ static zjson_tok_t fl_tok[FL_TOKENS];
 static char fl_rec[FL_OUT_MAX];
 
 static void bounce_remote(const char *origin, const char *to, const char *subject, const char *why);
+static void fl_ask_publisher(const char *net);
+static void fl_sub(void);
+static void status_at_connect(int node, uint32_t tag, const char *line, const char *data, uint32_t len);
 
 // -- bytes out --
 
@@ -206,7 +214,8 @@ static void outbox_send(void) {
 // the topics it has are recorded, and nothing asked -- it has them.
 
 static char fl_topics[1024];			// the file's text
-static char fl_hist[100];				// asked for now, comma-separated; "" none
+static char fl_hist[190];				// asked for now, comma-separated; "" none
+static bool fl_nohist;					// this fed gives no history (an older one)
 
 static bool topics_load(void) {
 	char p[BBS_PATH_MAX];
@@ -251,14 +260,15 @@ static void topic_add(const char *t) {
 // The SUB's history: topics in forums.cfg never carried, as many as fit.
 static void topics_plan(void) {
 	fl_hist[0] = 0;
+	if (fl_nohist) return;
 	if (!topics_load()) {
-		for (int a = 1; a < bbs_nareas; a++) if (bbs_area[a].topic[0]) topic_add(bbs_area[a].topic);
+		for (int a = 1; a < bbs_nareas; a++) if (bbs_area[a].topic[0] && !bbs_area[a].gone) topic_add(bbs_area[a].topic);
 		topics_save();
 		return;
 	}
 	for (int a = 1; a < bbs_nareas; a++) {
 		const char *t = bbs_area[a].topic;
-		if (!t[0] || topic_known(t)) continue;
+		if (!t[0] || bbs_area[a].gone || topic_known(t)) continue;
 		size_t o = strlen(fl_hist);
 		if (o + strlen(t) + 2 > sizeof(fl_hist)) break;			// the rest next time
 		snprintf(fl_hist + o, sizeof(fl_hist) - o, "%s%s", o ? "," : "", t);
@@ -267,7 +277,7 @@ static void topics_plan(void) {
 
 // fed has sent it all: recorded, never asked again.
 static void topics_taken(void) {
-	char t[100];
+	char t[sizeof(fl_hist)];
 	int n = 0;
 	snprintf(t, sizeof(t), "%s", fl_hist);
 	for (char *s = strtok(t, ","); s; s = strtok(NULL, ",")) { topic_add(s); n++; }
@@ -276,7 +286,8 @@ static void topics_taken(void) {
 	fl_hist[0] = 0;
 }
 
-// -- node names: from the network's list, kept in <datadir>/fed-names --
+// -- node names: from the networks' lists, kept in <datadir>/fed-names --
+// "<first 16 hex of its id> <name> <network>" a line
 
 static void names_save(void) {
 	char p[BBS_PATH_MAX], tmp[BBS_PATH_MAX], line[120];
@@ -284,7 +295,7 @@ static void names_save(void) {
 	int h = plat_open(tmp, PLAT_CREATE);
 	if (h < 0) return;
 	for (int i = 0; i < fl_nnames; i++) {
-		int n = snprintf(line, sizeof(line), "%s %s\n", fl_names[i].key, fl_names[i].name);	// short: fits fl_rec
+		int n = snprintf(line, sizeof(line), "%s %s %s\n", fl_names[i].key, fl_names[i].name, fl_names[i].net);
 		plat_write(h, line, n);
 	}
 	plat_close(h);
@@ -306,9 +317,13 @@ static void names_load(void) {
 		char *e = strchr(s, '\n');
 		if (e) *e = 0;
 		if (strlen(s) > 18 && s[16] == ' ') {
+			// an older file has no network: its names are the first network's
+			char *sp = strchr(s + 17, ' ');
+			if (sp) *sp = 0;
 			memcpy(fl_names[fl_nnames].key, s, 16);
 			fl_names[fl_nnames].key[16] = 0;
 			utf8_copy(fl_names[fl_nnames].name, sizeof(fl_names[0].name), s + 17);
+			snprintf(fl_names[fl_nnames].net, sizeof(fl_names[0].net), "%.32s", sp ? sp + 1 : bbs_nnets ? bbs_nets[0] : "");
 			fl_nnames++;
 		}
 		if (!e) break;
@@ -316,19 +331,34 @@ static void names_load(void) {
 	}
 }
 
+// A node's name, for an address (handle@name): its name in a list -- and,
+// if another list gives that name to another node, name.network. NULL if
+// no list has it.
 static const char *name_of(const char *key) {
-	for (int i = 0; i < fl_nnames; i++) if (!strncmp(fl_names[i].key, key, 16)) return fl_names[i].name;
+	static char both[80];
+	for (int i = 0; i < fl_nnames; i++) {
+		if (strncmp(fl_names[i].key, key, 16)) continue;
+		for (int j = 0; j < fl_nnames; j++)
+			if (!strcmp(fl_names[j].name, fl_names[i].name) && strcmp(fl_names[j].key, fl_names[i].key)) {
+				snprintf(both, sizeof(both), "%s.%s", fl_names[i].name, fl_names[i].net);
+				return both;
+			}
+		return fl_names[i].name;
+	}
 	return NULL;
 }
 
-static void names_from_list(const char *js, uint32_t len) {
+static void names_from_list(const char *net, const char *js, uint32_t len) {
 	int nt = zjson_parse(js, len, fl_tok, FL_TOKENS, NULL);
 	if (nt == -ZJ_E_TOKENS) { bbs_logf("fed: a node list longer than names are kept for -- short ids shown"); return; }
 	if (nt < 1 || fl_tok[0].type != ZJ_OBJECT) return;
 	int arr = zjson_get(js, fl_tok, 0, "nodes");
 	if (arr < 0 || fl_tok[arr].type != ZJ_ARRAY) return;
-	fl_nnames = 0;
-	int t = arr + 1;
+	// this network's names replaced; the others' kept
+	int keep = 0;
+	for (int j = 0; j < fl_nnames; j++) if (strcmp(fl_names[j].net, net)) fl_names[keep++] = fl_names[j];
+	fl_nnames = keep;
+	int t = arr + 1, got = 0;
 	for (uint32_t i = 0; i < fl_tok[arr].size && fl_nnames < NAMES_MAX; i++, t = zjson_next(fl_tok, t)) {
 		int k = zjson_get(js, fl_tok, t, "id"), nm = zjson_get(js, fl_tok, t, "name");
 		char key[70], name[40];
@@ -337,10 +367,12 @@ static void names_from_list(const char *js, uint32_t len) {
 		memcpy(fl_names[fl_nnames].key, key, 16);
 		fl_names[fl_nnames].key[16] = 0;
 		utf8_copy(fl_names[fl_nnames].name, sizeof(fl_names[0].name), name);
+		snprintf(fl_names[fl_nnames].net, sizeof(fl_names[0].net), "%s", net);
 		fl_nnames++;
+		got++;
 	}
 	names_save();
-	bbs_logf("fed: %d node names from the %s list", fl_nnames, bbs_fed_network);
+	bbs_logf("fed: %d node names from the %s list", got, net);
 }
 
 // -- text from elsewhere --
@@ -570,12 +602,13 @@ static int got_obj(uint32_t pos, const uint8_t *b, uint32_t n, uint32_t flags) {
 	for (int i = 0; i < 32; i++) snprintf(id + 2 * i, 3, "%02x", idb[i]);
 	const char *payload = h + hdr_end;
 
-	char nodes[40], mail[64];
-	snprintf(nodes, sizeof(nodes), "%s/nodes", bbs_fed_network);
-	if (!strcmp(topic, nodes) && !strcmp(type, "fed.nodes")) { names_from_list(payload, plen); return 1; }
+	// which network: the topic's first part; then what in it
+	int ni = bbs_net_of(topic);
+	if (ni < 0) return 1;
+	const char *net = bbs_nets[ni], *rest = topic + strlen(net) + 1;
+	if (!strcmp(rest, "nodes") && !strcmp(type, "fed.nodes")) { names_from_list(net, payload, plen); return 1; }
 	// a letter to this node: fed opens it; acknowledged once it is stored
-	snprintf(mail, sizeof(mail), "%s/mail/%s", bbs_fed_network, fl_sid);
-	if (fl_sid[0] && !strcmp(topic, mail)) {
+	if (fl_sid[0] && !strncmp(rest, "mail/", 5) && !strcmp(rest + 5, fl_sid)) {
 		if (strcmp(type, "bbs.mail") || strcmp(format, "bytes")) return 1;
 		int have = msg_find(0, id, NULL, BACK);
 		if (have) { relabel(0, have, flags); return 1; }			// had it already: a new label at most
@@ -593,9 +626,7 @@ static int got_obj(uint32_t pos, const uint8_t *b, uint32_t n, uint32_t flags) {
 		return 0;
 	}
 	// a cancel: for a message here, fed says whether it honoured it
-	char cancels[48];
-	snprintf(cancels, sizeof(cancels), "%s/cancel", bbs_fed_network);
-	if (!strcmp(topic, cancels) && !strcmp(type, "fed.cancel") && !strcmp(format, "json")) {
+	if (!strcmp(rest, "cancel") && !strcmp(type, "fed.cancel") && !strcmp(format, "json")) {
 		char cid[70], ctopic[100];
 		int t, k;
 		if (zjson_parse(payload, plen, fl_tok, FL_TOKENS, NULL) < 1 || fl_tok[0].type != ZJ_OBJECT ||
@@ -603,7 +634,7 @@ static int got_obj(uint32_t pos, const uint8_t *b, uint32_t n, uint32_t flags) {
 				(t = zjson_get(payload, fl_tok, 0, "topic")) < 0 || !zjson_str(payload, &fl_tok[t], ctopic, sizeof(ctopic)))
 			return 1;
 		for (int a = 1; a < bbs_nareas; a++) {
-			if (!bbs_area[a].topic[0] || strcmp(bbs_area[a].topic, ctopic)) continue;
+			if (!bbs_area[a].topic[0] || bbs_area[a].gone || strcmp(bbs_area[a].topic, ctopic)) continue;
 			int num = msg_find(a, cid, NULL, BACK);
 			if (!num) return 1;								// not here: nothing to do
 			char l[90];
@@ -615,8 +646,19 @@ static int got_obj(uint32_t pos, const uint8_t *b, uint32_t n, uint32_t flags) {
 		}
 		return 1;
 	}
+	// the network's forums (its publisher's BBS keeps them; fed checked
+	// the publisher key's signature), and a node asking to leave
+	if (!strcmp(rest, "forums")) {
+		if (!strcmp(type, "bbs.forums") && !strcmp(format, "json")) netforums_arrived(net, payload, plen);
+		return 1;
+	}
+	if (!strcmp(rest, "leave")) {
+		if (!strcmp(type, "fed.leave") && fl_pub[ni][0] && (flags & IDX_SIG_MASK) >= ((uint32_t)SIG_ED25519 << IDX_SIG_SHIFT))
+			leave_arrived(net, origin, (uint32_t)strtoul(tm, NULL, 10));
+		return 1;
+	}
 	for (int a = 1; a < bbs_nareas; a++) {
-		if (!bbs_area[a].topic[0] || strcmp(bbs_area[a].topic, topic)) continue;
+		if (!bbs_area[a].topic[0] || bbs_area[a].gone || strcmp(bbs_area[a].topic, topic)) continue;
 		if (strcmp(type, "bbs.post") || strcmp(format, "json")) return 1;
 		got_post(a, id, origin, (uint32_t)strtoul(tm, NULL, 10), payload, plen, flags);
 		return 1;
@@ -703,9 +745,17 @@ static void reply_line(const char *l) {
 		}
 	}
 	else if (req == Q_PUBLISHER) {
-		// "OK yes <alg>:<key>" -- this node can add nodes to the list
-		if (!strncmp(l, "OK yes ", 7)) snprintf(fl_pubkey, sizeof(fl_pubkey), "%.99s", l + 7);
-		else fl_pubkey[0] = 0;
+		// "OK yes <alg>:<key>" -- this node can add nodes to that network's list
+		char net[33] = "";
+		if (fl_pubqn) { memcpy(net, fl_pubq[0], sizeof(net)); memmove(fl_pubq, fl_pubq + 1, sizeof(fl_pubq[0]) * (size_t)--fl_pubqn); }
+		int i = bbs_net_find(net);
+		if (i >= 0) {
+			if (!strncmp(l, "OK yes ", 7)) {
+				snprintf(fl_pub[i], sizeof(fl_pub[0]), "%.99s", l + 7);
+				network_files_for(net);		// an older BBS's request files: this network's
+				forums_publish();			// the network's forums, if they changed
+			} else fl_pub[i][0] = 0;
+		}
 	}
 	else if (req == Q_ASK) {
 		// a one-line answer (the data-carrying ones are taken in bbs_fed_input)
@@ -733,9 +783,8 @@ static void reply_line(const char *l) {
 		// forum gets what arrives from now on
 		bbs_logf("fed: this fed gives no history (an older one) -- subscribing without it");
 		fl_hist[0] = 0;
-		char sub[80];
-		int n = snprintf(sub, sizeof(sub), "SUB bbs %s/*\n", bbs_fed_network);
-		fl_put(sub, (uint32_t)n, Q_SUB);
+		fl_nohist = true;
+		fl_sub();
 	}
 	else if (req == Q_SUB && !ok) bbs_logf("fed: the subscription was refused: %s", l);
 	else if (req == Q_PUB || req == Q_MAIL) {
@@ -764,8 +813,10 @@ static void reply_line(const char *l) {
 
 // -- the interface the platform uses --
 
+// Connected whenever bbs.cfg names fed -- in a network or not yet: the
+// sysop's Network screens join or start one through it.
 const char *bbs_fed_target(void) {
-	return bbs_fed_network[0] ? bbs_cfg.fed : "";
+	return bbs_cfg.fed;
 }
 
 // Every question still waiting: answered "not connected" -- a screen
@@ -781,7 +832,14 @@ static void asks_fail(void) {
 }
 
 bool fed_ask(int node, uint32_t tag, int kind, const char *req, fed_answer_fn fn) {
-	if (!fl_up || fl_nask >= ASKS || !fl_put(req, (uint32_t)strlen(req), Q_ASK)) return false;
+	return fed_ask_with(node, tag, kind, req, NULL, 0, fn);
+}
+
+// The same, the request line followed by `len` bytes (PUB's payload).
+bool fed_ask_with(int node, uint32_t tag, int kind, const char *req, const void *data, uint32_t len, fed_answer_fn fn) {
+	uint32_t rl = (uint32_t)strlen(req);
+	if (!fl_up || fl_nask >= ASKS || !fl_room(rl + len) || !fl_put(req, rl, Q_ASK)) return false;
+	if (len) fl_put(data, len, 0);
 	fl_ask[fl_nask].fn = fn;
 	fl_ask[fl_nask].node = node;
 	fl_ask[fl_nask].tag = tag;
@@ -790,7 +848,21 @@ bool fed_ask(int node, uint32_t tag, int kind, const char *req, fed_answer_fn fn
 	return true;
 }
 
-const char *fed_publisher(void) { return fl_pubkey[0] ? fl_pubkey : NULL; }
+const char *fed_publisher_of(const char *net) {
+	int i = bbs_net_find(net);
+	return i >= 0 && fl_pub[i][0] ? fl_pub[i] : NULL;
+}
+
+int fed_published(void) {
+	int k = 0;
+	for (int i = 0; i < bbs_nnets; i++) if (fl_pub[i][0]) k++;
+	return k;
+}
+
+const char *fed_published_net(int n) {
+	for (int i = 0; i < bbs_nnets; i++) if (fl_pub[i][0] && n-- == 0) return bbs_nets[i];
+	return "";
+}
 const char *fed_key_line(void) { return fl_line; }
 const char *fed_self(void) { return fl_self; }
 zjson_tok_t *fed_tokens(int *cap) { *cap = FL_TOKENS; return fl_tok; }
@@ -807,15 +879,11 @@ void bbs_fed_up(bool up) {
 	fl_cx.on = false;
 	fl_heard = fl_wait_since = plat_ms();
 	if (!up) return;
-	char sub[200];
 	fl_put("KEY\n", 4, Q_KEY);
-	{
-		// can this node add nodes to its network's list (the sysop's screens)?
-		char l[60];
-		int ln = snprintf(l, sizeof(l), "PUBLISHER %s\n", bbs_fed_network);
-		fl_pubkey[0] = 0;
-		fl_put(l, (uint32_t)ln, Q_PUBLISHER);
-	}
+	memset(fl_pub, 0, sizeof(fl_pub));
+	fl_pubqn = 0;
+	fl_nohist = false;
+	for (int i = 0; i < bbs_nnets; i++) fl_ask_publisher(bbs_nets[i]);
 	// what each signature bbs.cfg allows costs here, or whether fed can at all
 	fl_costqn = 0;
 	for (int i = 0; i < FED_ALGS; i++) {
@@ -825,11 +893,110 @@ void bbs_fed_up(bool up) {
 		int ln = snprintf(l, sizeof(l), "COST %s\n", fed_alg_name[i]);
 		if (fl_put(l, (uint32_t)ln, Q_COST)) fl_costq[fl_costqn++] = (uint8_t)i;
 	}
-	topics_plan();
-	int n = snprintf(sub, sizeof(sub), "SUB bbs %s/*%s%s\n", bbs_fed_network, fl_hist[0] ? " " : "", fl_hist);
-	fl_put(sub, (uint32_t)n, Q_SUB);
+	// the networks' objects; then which networks fed follows (STATUS) --
+	// one joined while the BBS was away, or none in forums.cfg yet -- and
+	// those too
+	fl_sub();
+	fed_ask(-1, 0, ASK_DATA, "STATUS\n", status_at_connect);
 	outbox_send();
 	bbs_logf("fed: connected (%d posts waiting)", outbox_count());
+}
+
+// The network's objects asked for: PUBLISHER (can this BBS add nodes to
+// its list, and keep its forums?), then SUB -- with the history of
+// forums new here. Again whenever the forums change (fed_areas_changed()).
+// PUBLISHER: can this BBS add nodes to the network's list, and keep its
+// forums? Asked for each network at connect, and for one new here.
+static void fl_ask_publisher(const char *net) {
+	char l[60];
+	if (!fl_up || !net[0] || fl_pubqn >= (int)(sizeof(fl_pubq) / sizeof(fl_pubq[0]))) return;
+	int ln = snprintf(l, sizeof(l), "PUBLISHER %s\n", net);
+	if (fl_put(l, (uint32_t)ln, Q_PUBLISHER)) snprintf(fl_pubq[fl_pubqn++], sizeof(fl_pubq[0]), "%s", net);
+}
+
+// SUB: every network's objects -- "t/*", or "t/*,g2/*" -- with the
+// history of forums new here. Again whenever the forums or the networks
+// change (fed_areas_changed()). In no network: a pattern no topic has.
+static void fl_sub(void) {
+	char sub[400], pat[200];
+	int o = 0;
+	if (!fl_up) return;
+	pat[0] = 0;
+	for (int i = 0; i < bbs_nnets && o < (int)sizeof(pat); i++)
+		o += snprintf(pat + o, sizeof(pat) - (size_t)o, "%s%s/*", i ? "," : "", bbs_nets[i]);
+	if (!bbs_nnets) snprintf(pat, sizeof(pat), "-");
+	topics_plan();
+	int n = snprintf(sub, sizeof(sub), "SUB bbs %s%s%s\n", pat, fl_hist[0] ? " " : "", fl_hist);
+	fl_put(sub, (uint32_t)n, Q_SUB);
+}
+
+// STATUS: the networks fed follows -- each one this BBS is not in yet is
+// carried here too (one joined while the BBS was away), unless fed is
+// leaving it. An older fed (ERR): the forums' networks, as before.
+static void status_at_connect(int node, uint32_t tag, const char *line, const char *data, uint32_t len) {
+	(void)node; (void)tag;
+	if (!fl_up || strncmp(line, "OK", 2) || !data) return;
+	int added = 0;
+	for (uint32_t i = 0; i < len; ) {
+		uint32_t e = i;
+		while (e < len && data[e] != '\n') e++;
+		if (e - i > 8 && !memcmp(data + i, "network ", 8)) {
+			char nm[40], l[300];
+			uint32_t ll = e - i < sizeof(l) - 1 ? e - i : (uint32_t)sizeof(l) - 1;
+			memcpy(l, data + i, ll);
+			l[ll] = 0;
+			snprintf(nm, sizeof(nm), "%.*s", (int)strcspn(l + 8, " "), l + 8);
+			if (!strstr(l, " leaving") && bbs_net_find(nm) < 0 && strlen(nm) < 33) {
+				if (bbs_net_add(nm) >= 0) {
+					fl_ask_publisher(nm);
+					bbs_logf("fed: in the %s network -- no forum carries it yet", nm);
+					added++;
+				} else bbs_logf("fed: fed follows %s too, but this BBS carries %d networks at most", nm, BBS_NETS);
+			}
+		}
+		i = e + 1;
+	}
+	if (added) fl_sub();
+}
+
+void fed_areas_changed(void) {
+	fl_sub();
+	forums_publish();
+}
+
+// A network joined or started here: carried by the BBS too.
+void fed_network_add(const char *net) {
+	if (bbs_net_find(net) >= 0) return;
+	if (bbs_net_add(net) < 0) { bbs_logf("fed: %s not carried: this BBS carries %d networks at most", net, BBS_NETS); return; }
+	fl_ask_publisher(net);
+	fl_sub();
+}
+
+// A network left: its names forgotten, the subscription without it.
+void fed_network_drop(const char *net) {
+	int i = bbs_net_find(net);
+	if (i < 0) return;
+	memmove(fl_pub + i, fl_pub + i + 1, sizeof(fl_pub[0]) * (size_t)(bbs_nnets - i - 1));
+	fl_pub[bbs_nnets - 1][0] = 0;
+	bbs_net_drop(net);
+	int k = 0;
+	for (int j = 0; j < fl_nnames; j++) if (strcmp(fl_names[j].net, net)) fl_names[k++] = fl_names[j];
+	fl_nnames = k;
+	names_save();
+	fl_sub();
+}
+
+static void pub_said(int node, uint32_t tag, const char *line, const char *data, uint32_t len) {
+	(void)node; (void)tag; (void)data; (void)len;
+	if (strncmp(line, "OK", 2)) bbs_logf("fed: the network's forums were not published: %s", line);
+	else bbs_logf("fed: the network's forums published");
+}
+
+bool fed_publish_forums(const char *net, const char *json, uint32_t len) {
+	char req[100];
+	if (!fl_up || !net[0]) return false;
+	snprintf(req, sizeof(req), "PUB %s/forums bbs.forums json state list %u\n", net, (unsigned)len);
+	return fed_ask_with(-1, 0, ASK_LINE, req, json, len, pub_said);
 }
 
 // Once a pass, while connected: false when the link should be reset.
@@ -1011,10 +1178,18 @@ int fed_mail(const msg_t *m, const char *body, uint32_t blen, int sig) {
 	if (blen > MSG_BODY_MAX) blen = MSG_BODY_MAX;
 	uint32_t jl = build_json(fl_rec + HEAD, FL_OUT_MAX - HEAD - 1, m->from, handle, m->subject, m->reply_id, body, blen);
 	if (!jl) return -1;
-	// name@network: the name as THIS network's list gives it -- never a
+	// name@network: the name as that network's list gives it -- never a
 	// same name in another list fed follows (fed.md, "Names")
-	char addr[80];
-	snprintf(addr, sizeof(addr), "%s@%s", node, bbs_fed_network);
+	char addr[80], nm[33], net[33];
+	if (fed_node_resolve(node, nm, net)) {
+		// no list here names it (yet): as written -- name.network, or the
+		// first network's -- and fed says whether it knows it
+		const char *dot = strrchr(node, '.');
+		if (dot && bbs_net_find(dot + 1) >= 0) { snprintf(nm, sizeof(nm), "%.*s", (int)(dot - node), node); snprintf(net, sizeof(net), "%s", dot + 1); }
+		else if (bbs_nnets) { snprintf(nm, sizeof(nm), "%.32s", node); snprintf(net, sizeof(net), "%s", bbs_nets[0]); }
+		else return -1;
+	}
+	snprintf(addr, sizeof(addr), "%s@%s", nm, net);
 	char w[40];
 	words_for(w, sizeof(w), sig, false);
 	return queue_request("MAIL %s bbs.mail %u%s\n", addr, jl, w);
@@ -1026,7 +1201,7 @@ int fed_cancel(int a, const char *id) {
 	char topic[48];
 	if (!bbs_area[a].topic[0] || strlen(id) != 64) return -1;
 	int jl = snprintf(fl_rec + HEAD, FL_OUT_MAX - HEAD, "{\"id\":\"%s\",\"topic\":\"%s\"}", id, bbs_area[a].topic);
-	snprintf(topic, sizeof(topic), "%s/cancel", bbs_fed_network);
+	snprintf(topic, sizeof(topic), "%.*s/cancel", (int)strcspn(bbs_area[a].topic, "/"), bbs_area[a].topic);
 	return queue_request("PUB %s fed.cancel json log - %u%s\n", topic, (uint32_t)jl, "");	// fed signs it
 }
 
@@ -1039,12 +1214,38 @@ static void bounce_remote(const char *origin, const char *to, const char *subjec
 	if (jl) queue_request("MAIL %s bbs.mail %u%s\n", origin, jl, "");
 }
 
-bool fed_node_known(const char *name) {
-	for (int i = 0; i < fl_nnames; i++) if (!strcmp(fl_names[i].name, name)) return true;
-	return false;
+// "name", or "name.network" where two lists give the name to different
+// nodes: which node, in which network.
+const char *fed_node_resolve(const char *node, char name[33], char net[33]) {
+	const char *dot = strrchr(node, '.');
+	int hit = -1;
+	if (!bbs_nnets) return "Mail to other nodes needs this BBS on a network.";
+	for (int pass = 0; pass < 2 && hit < 0; pass++) {
+		// first the whole as a name; then name.network
+		for (int i = 0; i < fl_nnames; i++) {
+			bool m = pass == 0 ? !strcmp(fl_names[i].name, node) :
+				dot && strlen(fl_names[i].name) == (size_t)(dot - node) && !memcmp(fl_names[i].name, node, (size_t)(dot - node)) &&
+				!strcmp(fl_names[i].net, dot + 1);
+			if (!m) continue;
+			if (hit >= 0 && strcmp(fl_names[hit].key, fl_names[i].key))
+				return "Two networks have a node by that name: write handle@node.network.";
+			if (hit < 0) hit = i;
+		}
+	}
+	if (hit < 0) return "No node by that name on the network.";
+	snprintf(name, 33, "%s", fl_names[hit].name);
+	snprintf(net, 33, "%s", fl_names[hit].net);
+	return NULL;
 }
 
 const char *fed_node_name(void) { return fl_node; }
+
+// A node's name in the network's list, by its id (64 hex, or its first
+// 16); "" if not known.
+const char *fed_name_of(const char *id) {
+	for (int i = 0; i < fl_nnames; i++) if (!strncmp(fl_names[i].key, id, 16)) return fl_names[i].name;
+	return "";
+}
 
 void fed_init(void) {
 	names_load();
