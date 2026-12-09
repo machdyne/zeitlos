@@ -8,10 +8,13 @@ page of one bit a pixel, scaled by a whole number to the browser's
 window), so anyone can read the Ark's courses without a board or a
 Linux computer.
 
-The Ark publishes it with its courses on GitHub Pages:
+The Ark publishes it on GitHub Pages with its courses and this tree's
+(`sw/data/learn/edu-zeitlos`, "Using Zeitlos" in the catalogue), each
+pack in `/ark/NAME` as on the board in `/opt/ark/NAME`:
 
     https://machdyne.github.io/ark/edu/learn/
     https://machdyne.github.io/ark/edu/learn/?course=math-3     one course, opened at once
+    https://machdyne.github.io/ark/edu/learn/?course=zeit-start
     ...?light                                                  the light theme
     ...?quiet                                                  no speech
 
@@ -49,7 +52,8 @@ for what the browser does:
   browser its turn and comes back, so the code stays as it is; while
   learn is busy (finding courses, opening one) the main loop gives the
   browser a turn each pass (`web_yield`) so the page still draws.
-- **Courses.** The page makes the folder `/ark/edu` before learn starts:
+- **Courses.** The page makes the packs in `/ark` (`/ark/edu`,
+  `/ark/edu-zeitlos`) before learn starts, and learn is given `/ark`:
   every course's folders and files, each `course.cfg` filled in (the
   catalogue reads only those), the rest empty. When learn first lists
   or reads in a course, `web_need()` asks the page to fetch that
