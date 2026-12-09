@@ -41,6 +41,7 @@
 #include "zproc.h"           /* ps: z_proc_info_t, Z_PROC_FLAG_* */
 #include "zsoc.h"            /* ps: Z_TICK_HZ, for CPU seconds */
 #include "zgz.h"            /* zcat, gunzip */
+#include "zxz.h"            /* xzcat, unxz */
 #include "formats/zf_zip.h" /* zz_window_take(): one inflate window, shared with unzip/tar */
 #include "zco.h"            /* streaming pipes: a stage in a coroutine of its own */
 
@@ -667,6 +668,139 @@ static void bi_gunzip(px_shell_t *sh, int argc, char **argv) {
     if (gz_window) zz_window_give();
     if (!files && !px_intr(sh)) {
         px_puts(sh, "usage: gunzip [-k] [-f] <file.gz> ...\n");
+        sh->status = 1;
+    }
+}
+
+/* -- xz: xzcat and unxz (sw/common/zxz.c over sw/ext/xz, docs/posix.md)
+ *
+ * The same two commands as gzip's, for .xz. The decoder and its
+ * dictionary come from malloc() for one file at a time and are freed
+ * by z_xz_close(), which every path below reaches -- Ctrl+C included.
+ * The dictionary is whatever the file's header asks for (xz -9: 64 MB),
+ * so on a small machine a file made with a big one is refused with "not
+ * enough memory", never half decoded. Every check the file carries
+ * (CRC-32, CRC-64, SHA-256) is verified. */
+static z_xz_t xz_file;
+
+static void bi_xzcat(px_shell_t *sh, int argc, char **argv) {
+
+    if (argc < 2) {
+        px_puts(sh, "usage: xzcat <file.xz> ...\n");
+        sh->status = 1;
+        return;
+    }
+
+    for (int i = 1; i < argc && !px_intr(sh); i++) {
+        char abs[PX_PATH_MAX];
+        int32_t r;
+        if (!px_resolve(argv[i], abs, sizeof(abs))) {
+            px_printf(sh, "xzcat: %s: bad path\n", argv[i]);
+            sh->status = 1;
+            continue;
+        }
+        if ((r = z_xz_open(&xz_file, abs, Z_XZ_DICT_MAX)) != 0) {
+            px_printf(sh, "xzcat: %s: %s\n", argv[i], r == Z_XZ_E_MEM ? z_xz_strerror(r) : "cannot open");
+            sh->status = 1;
+            continue;
+        }
+        while ((r = z_xz_read(&xz_file, gz_buf, sizeof(gz_buf))) > 0 && !px_intr(sh))
+            sink(sh, gz_buf, (int)r);
+        if (r < 0) {
+            px_printf(sh, "xzcat: %s: %s\n", argv[i], z_xz_strerror(r));
+            sh->status = 1;
+        }
+        z_xz_close(&xz_file);
+    }
+}
+
+/*
+ * unxz [-k] [-f] FILE.xz ... writes FILE, as xz -d does: only a name
+ * ending .xz, no overwriting without -f, the .xz removed only once the
+ * whole file is out and its check verified (kept with -k), and a partial
+ * output removed if anything fails.
+ */
+static void bi_unxz(px_shell_t *sh, int argc, char **argv) {
+
+    int keep = 0, force = 0, files = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-k")) { keep = 1; continue; }
+        if (!strcmp(argv[i], "-f")) { force = 1; continue; }
+        if (argv[i][0] == '-') {
+            px_printf(sh, "unxz: unknown option %s\n", argv[i]);
+            sh->status = 1;
+            return;
+        }
+    }
+
+    for (int i = 1; i < argc && !px_intr(sh); i++) {
+        char abs[PX_PATH_MAX], out[PX_PATH_MAX];
+        size_t n;
+        int h, ok = 1;
+        int32_t r;
+
+        if (argv[i][0] == '-') continue;
+        files++;
+        if (!px_resolve(argv[i], abs, sizeof(abs))) {
+            px_printf(sh, "unxz: %s: bad path\n", argv[i]);
+            sh->status = 1;
+            continue;
+        }
+        n = strlen(abs);
+        if (n < 4 || abs[n - 3] != '.' || (abs[n - 2] | 0x20) != 'x' || (abs[n - 1] | 0x20) != 'z' ||
+                abs[n - 4] == '/') {
+            px_printf(sh, "unxz: %s: not a .xz name (xzcat reads any)\n", argv[i]);
+            sh->status = 1;
+            continue;
+        }
+        memcpy(out, abs, n - 3);
+        out[n - 3] = 0;
+
+        if (!force && (h = fs_open_read(out)) >= 0) {
+            fs_close_handle(h);
+            px_printf(sh, "unxz: %s exists (-f to overwrite)\n", out);
+            sh->status = 1;
+            continue;
+        }
+        if ((r = z_xz_open(&xz_file, abs, Z_XZ_DICT_MAX)) != 0) {
+            px_printf(sh, "unxz: %s: %s\n", argv[i], r == Z_XZ_E_MEM ? z_xz_strerror(r) : "cannot open");
+            sh->status = 1;
+            continue;
+        }
+        if ((h = fs_open_write(out)) < 0) {
+            z_xz_close(&xz_file);
+            px_printf(sh, "unxz: %s: cannot create\n", out);
+            sh->status = 1;
+            continue;
+        }
+        while ((r = z_xz_read(&xz_file, gz_buf, sizeof(gz_buf))) > 0) {
+            if (px_intr(sh)) { ok = 0; break; }     /* Ctrl+C: removed below */
+            if (fs_write_chunk(h, gz_buf, (int)r) != (int)r) {
+                px_printf(sh, "unxz: %s: write failed (card full?)\n", out);
+                ok = 0;
+                break;
+            }
+        }
+        if (ok && r < 0) {
+            px_printf(sh, "unxz: %s: %s\n", argv[i], z_xz_strerror(r));
+            ok = 0;
+        }
+        z_xz_close(&xz_file);
+        fs_close_handle(h);
+        if (!ok) {
+            fs_unlink(out);                 /* nothing half-written left behind */
+            sh->status = 1;
+            continue;
+        }
+        if (!keep && !fs_unlink(abs)) {
+            px_printf(sh, "unxz: %s: decompressed, but not removed\n", argv[i]);
+            sh->status = 1;
+        }
+    }
+
+    if (!files && !px_intr(sh)) {
+        px_puts(sh, "usage: unxz [-k] [-f] <file.xz> ...\n");
         sh->status = 1;
     }
 }
@@ -1609,6 +1743,8 @@ static const builtin_t builtins[] = {
     { "cat",   bi_cat,   "print files" },
     { "zcat",  bi_zcat,  "print .gz files, decompressed" },
     { "gunzip", bi_gunzip, "FILE.gz to FILE (-k keep it, -f overwrite)" },
+    { "xzcat", bi_xzcat, "print .xz files, decompressed" },
+    { "unxz",  bi_unxz,  "FILE.xz to FILE (-k keep it, -f overwrite)" },
     { "echo",  bi_echo,  "print arguments" },
     { "rm",    bi_rm,    "delete files (-r: directories and all in them)" },
     { "cp",    bi_cp,    "copy a file (-r: a directory and all in it)" },
@@ -1859,8 +1995,9 @@ static bool pipe_streams(px_shell_t *sh, char **stages, int n) {
         for (int b = 0; builtins[b].name; b++) if (!strcmp(builtins[b].name, nm)) found = true;
         if (!found || !strcmp(nm, "run") || !strcmp(nm, "exit")) return false;
         for (int j = 0; j < i; j++) if (!strcmp(names[j], nm)) return false;
-        if (!strcmp(nm, "zcat") || !strcmp(nm, "gunzip") || !strcmp(nm, "unzip") || !strcmp(nm, "tar"))
-            if (++inflaters > 1) return false;
+        if (!strcmp(nm, "zcat") || !strcmp(nm, "gunzip") || !strcmp(nm, "unzip") || !strcmp(nm, "tar") ||
+                !strcmp(nm, "xzcat") || !strcmp(nm, "unxz"))
+            if (++inflaters > 1) return false;      /* one window, or one xz dictionary, at a time */
         if (strstr(stages[i], "-exec")) return false;
         if (i > 0 && stage_has(stages[i], '<')) return false;
         if (i < n - 1 && stage_has(stages[i], '>')) return false;

@@ -210,6 +210,50 @@ cat: bad: cannot open
 ? 1
 $ rm copy
 
+# -- xzcat, unxz (sw/common/zxz.c over sw/ext/xz) --
+$ xzcat notes.xz
+hello from a file
+second line
+$ xzcat two.xz
+one
+two
+# The CRC-64 is checked: a file whose data decodes but whose check does
+# not match is reported, and xzcat's status says it failed.
+$ xzcat bad.xz
+hello from a file
+second line
+xzcat: bad.xz: corrupt: bad data or a check that does not match
+? 1
+$ xzcat cut.xz
+hello from a file
+second line
+xzcat: cut.xz: truncated
+? 1
+$ xzcat notes.txt
+xzcat: notes.txt: not a .xz file
+? 1
+$ unxz notes.txt
+unxz: notes.txt: not a .xz name (xzcat reads any)
+? 1
+$ unxz -k copy.xz
+$ cat copy
+hello from a file
+second line
+$ unxz copy.xz
+unxz: /copy exists (-f to overwrite)
+? 1
+$ unxz -f copy.xz
+$ xzcat copy.xz
+xzcat: copy.xz: cannot open
+? 1
+$ unxz bad.xz
+unxz: bad.xz: corrupt: bad data or a check that does not match
+? 1
+$ cat bad
+cat: bad: cannot open
+? 1
+$ rm copy
+
 # touch must not truncate an existing file
 $ echo keepme > t3.txt
 $ touch t3.txt

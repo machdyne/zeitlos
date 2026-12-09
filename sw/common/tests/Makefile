@@ -15,7 +15,7 @@ HOSTCC ?= cc
 CC_ = cd $(R) && $(HOSTCC) -std=gnu99
 SKIP77 = r=$$?; [ $$r -eq 0 ] || { [ $$r -eq 77 ] && echo "  (skipped)"; }
 
-TESTS = accent args bitbang dialog flist gfx_region gz inflate png scrollbar text undo vt \
+TESTS = accent args bitbang dialog flist gfx_region gz inflate png scrollbar text undo vt xz \
 	zcaption zcfg zexec zexec_inflate zexec_lz4 zfmt zinput zkbd zscreen zscreen_modes \
 	zco zsha1 zslice ztype zwalk zws wmpack zi18n listbox
 
@@ -64,6 +64,14 @@ inflate: | $(OUT)
 	cd $(R) && python3 sw/common/tests/gen_inflate_corpus.py $(OUT)/gzc > /dev/null
 	$(CC_) -I sw/common -o $(OUT)/test_inflate sw/common/tests/test_inflate.c \
 		sw/common/zinflate.c && $(OUT)/test_inflate $(OUT)/gzc
+
+# The corpus is made by Python's lzma (liblzma, as xz itself).
+xz: | $(OUT)
+	cd $(R) && python3 sw/common/tests/gen_xz_corpus.py $(OUT)/xzc
+	$(CC_) -Wall -Wextra -I sw/common -I sw/ext/xz -DXZ_USE_CRC64 -DXZ_USE_SHA256 \
+		-DXZ_DEC_CONCATENATED -o $(OUT)/test_xz sw/common/tests/test_xz.c sw/common/zxz.c \
+		sw/ext/xz/xz_crc32.c sw/ext/xz/xz_crc64.c sw/ext/xz/xz_sha256.c \
+		sw/ext/xz/xz_dec_stream.c sw/ext/xz/xz_dec_lzma2.c && $(OUT)/test_xz $(OUT)/xzc
 
 # The corpus needs Pillow; skipped without it.
 png: | $(OUT)

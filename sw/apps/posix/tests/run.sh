@@ -70,6 +70,23 @@ import sys
 d = open(sys.argv[1], 'rb').read()
 open(sys.argv[2], 'wb').write(d[:-5])
 " "$work/notes.gz" "$work/cut.gz"
+# xzcat, unxz: notes.xz as xz writes it (CRC-64); bad.xz with that
+# CRC-64 flipped, which only the check can catch; cut.xz missing its
+# last bytes; and a.txt.xz, two streams as `cat a.xz b.xz` makes.
+python3 -c "
+import lzma, sys
+w = sys.argv[1]
+t = open(w + '/notes.txt', 'rb').read()
+d = lzma.compress(t, check=lzma.CHECK_CRC64)
+open(w + '/notes.xz', 'wb').write(d)
+open(w + '/copy.xz', 'wb').write(d)
+b = bytearray(d)
+index = (int.from_bytes(d[-8:-4], 'little') + 1) * 4
+b[-12 - index - 1] ^= 1
+open(w + '/bad.xz', 'wb').write(b)
+open(w + '/cut.xz', 'wb').write(d[:-5])
+open(w + '/two.xz', 'wb').write(lzma.compress(b'one\\n') + lzma.compress(b'two\\n', check=lzma.CHECK_SHA256))
+" "$work"
 
 # The output goes OUTSIDE the tree the shell can see. With it inside,
 # `ls` listed the transcript being written, so the golden file

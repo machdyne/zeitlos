@@ -3,15 +3,20 @@ $ pwd
 $ ls
 apps/
 bad.gz
+bad.xz
 copy.gz
+copy.xz
 cut.gz
+cut.xz
 docs/
 long.txt
 notes.gz
 notes.txt
+notes.xz
 numbers.txt
 proj/
 src/
+two.xz
 words.txt
 $ cd src
 $ pwd
@@ -113,51 +118,66 @@ cp: missing.txt: cannot open
 $ ls
 apps/
 bad.gz
+bad.xz
 brandnew.txt
 copy.gz
+copy.xz
 cut.gz
+cut.xz
 docs/
 keep.txt
 long.txt
 moved.txt
 notes.gz
 notes.txt
+notes.xz
 numbers.txt
 out.txt
 proj/
 src/
+two.xz
 words.txt
 $ rm moved.txt brandnew.txt keep.txt
 $ mkdir newdir
 $ ls
 apps/
 bad.gz
+bad.xz
 copy.gz
+copy.xz
 cut.gz
+cut.xz
 docs/
 long.txt
 newdir/
 notes.gz
 notes.txt
+notes.xz
 numbers.txt
 out.txt
 proj/
 src/
+two.xz
 words.txt
 $ rm out.txt
 $ ls
 apps/
 bad.gz
+bad.xz
 copy.gz
+copy.xz
 cut.gz
+cut.xz
 docs/
 long.txt
 newdir/
 notes.gz
 notes.txt
+notes.xz
 numbers.txt
 proj/
 src/
+two.xz
 words.txt
 $ rm missing.txt
 rm: missing.txt: failed
@@ -189,6 +209,8 @@ posix -- see docs/posix.md
   cat      print files
   zcat     print .gz files, decompressed
   gunzip   FILE.gz to FILE (-k keep it, -f overwrite)
+  xzcat    print .xz files, decompressed
+  unxz     FILE.xz to FILE (-k keep it, -f overwrite)
   echo     print arguments
   rm       delete files (-r: directories and all in them)
   cp       copy a file (-r: a directory and all in it)

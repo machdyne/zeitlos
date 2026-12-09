@@ -50,7 +50,7 @@ $ zcc hello.c -o hello && run hello
 | | |
 |---|---|
 | files | `ls [-l]` `cat` `cp [-r]` `mv` `rm [-r]` `touch` `mkdir` `rmdir` `find` |
-| archives | `zcat` `gunzip` `unzip` `tar` |
+| archives | `zcat` `gunzip` `xzcat` `unxz` `unzip` `tar` |
 | text | `wc` `head` `tail` `grep` `sort` `uniq` `diff` `sed` `tr` `cut` `tee` `cmp` `xxd` `rev` `seq` |
 | places | `cd` `pwd` |
 | processes | `ps` `kill` `run` `free` |
@@ -199,6 +199,30 @@ only once the whole file is out and checked (`-k` keeps it), and
 removes a half-written output if anything fails. Decompressing runs at
 roughly 80 KB/s on the machine, the CRC included. There is no `gzip` to compress yet.
 
+### xz: `xzcat` and `unxz`
+
+```
+$ xzcat scroll.xz             <- print it, decompressed
+$ xzcat scroll.xz | head
+$ unxz scroll.xz              <- writes scroll, removes scroll.xz
+$ unxz -k -f scroll.xz        <- keep the .xz; overwrite scroll
+```
+
+The same two commands for `.xz`, through `sw/common/zxz.c` over XZ
+Embedded (`sw/ext/xz`, 0BSD). Every check a file carries -- CRC-32,
+CRC-64 or SHA-256 -- is verified, and files of several streams
+(`cat a.xz b.xz`) read through. `unxz` follows `gunzip`'s rules: only a
+name ending in `.xz`, no overwriting without `-f`, the `.xz` removed
+only once the whole file is out and checked (`-k` keeps it), and a
+half-written output removed if anything fails.
+
+The dictionary is whatever the file declares, from the heap, one file
+at a time. `xz -9` declares 64 MB, which most machines here do not
+have, so such a file is refused with "not enough memory for its
+dictionary" rather than started. Make files for Zeitlos with
+`xz --lzma2=preset=9e,dict=1MiB`. There are no BCJ filters (`xz
+--x86` and the like) and no `xz` to compress.
+
 ### Text tools: sed, tr, cut, tee, cmp, xxd, date
 
 ```
@@ -247,12 +271,13 @@ lines of up to 511 characters) leaves FILE as it was.
 
 Ctrl+C stops a builtin that is still running -- `find /`, `cat` of a
 big file, `diff`, `unzip`, `tar`, `cp -r`, `rm -r`, `zcat`, `gunzip`,
-`wc`, `grep`, `head`, `tail`, `sort`, `uniq` -- at its next entry, line
-or 4 KB, which on this machine is at once. The shell prints `^C`, the
-status is 130, and the rest of the line is abandoned: `find / && echo
-done` does not echo, and a pipeline stops where it is. A file being
-written when it happens (`unzip`, `tar`, `gunzip`, `cp -r`) is removed,
-not left half-written; what was finished before it stays.
+`xzcat`, `unxz`, `wc`, `grep`, `head`, `tail`, `sort`, `uniq` -- at its
+next entry, line or 4 KB, which on this machine is at once. The shell
+prints `^C`, the status is 130, and the rest of the line is abandoned:
+`find / && echo done` does not echo, and a pipeline stops where it is.
+A file being written when it happens (`unzip`, `tar`, `gunzip`, `unxz`,
+`cp -r`) is removed, not left half-written; what was finished before it
+stays.
 
 Ctrl+C also takes back a command that is still **waiting its turn**
 behind another session's (below): it never starts, and the prompt comes

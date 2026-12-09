@@ -496,5 +496,6 @@ The contents of this repo are released under the [Lone Dynamics Open License](LI
 - sw/ext/mlkem (the pq-crystals ML-KEM reference) is public domain (CC0 1.0) or Apache 2.0, at your choice; its Keccak code is public domain.
 - sw/ext/mldsa (the pq-crystals ML-DSA/Dilithium reference) is public domain (CC0 1.0) or Apache 2.0, at your choice; its Keccak code is public domain.
 - sw/ext/slhdsa (slhdsa-c, SLH-DSA) uses the Apache 2.0, ISC or MIT license, at your choice; see sw/ext/slhdsa/LICENSE.
+- sw/ext/xz (XZ Embedded, the .xz decompressor) uses the BSD Zero Clause License (0BSD); see sw/ext/xz/COPYING.
 - sw/apps/zfpga/ext/prjtrellis-db (the Project Trellis ECP5 database) uses the CC0 1.0 license.
 - sw/apps/zfpga/ext/nextpnr-base (baseline data extracted from nextpnr) uses the ISC license.

@@ -7,7 +7,11 @@ APP_MAIN_RULE = 0
 # reference for this shape, and far shorter than it: there is no
 # Scheme, no editor and no pager here.
 
-APP_CFLAGS = -I../../common
+APP_CFLAGS = -I../../common -I../../ext/xz $(XZ_CFLAGS)
+
+# XZ Embedded (sw/ext/xz/README.md): CRC-64 and SHA-256 checks, and
+# streams one after another as `cat a.xz b.xz` makes. No BCJ filters.
+XZ_CFLAGS = -DXZ_USE_CRC64 -DXZ_USE_SHA256 -DXZ_DEC_CONCATENATED
 
 # -Werror applies to THIS APP'S OWN sources and nothing else.
 #
@@ -40,6 +44,8 @@ OWN_CFLAGS = $(CFLAGS) -Werror
 #   of; without section GC this app is several KB larger for one call.
 # zgz.o, zinflate.o: zcat and gunzip (sw/common/zgz.c over zinflate.c)
 #
+#   zxz.o, xz_*.o: xzcat and unxz (sw/common/zxz.c over sw/ext/xz).
+#
 #   zf_*.o: unzip and tar (tools.c) -- sw/common/formats' archive
 #   extraction, the code convert uses. zf_xml.o only because zf_zip.c's
 #   entry reader refers to it; --gc-sections drops all of it but that.
@@ -55,11 +61,12 @@ OWN_CFLAGS = $(CFLAGS) -Werror
 #   command runs"), so the main loop serves every session meanwhile.
 OBJS = zeitlos.o zobj.o zport.o zline.o zfsapp.o zfsutil.o zwin.o zgfx.o zfont_data.o \
 	zconnect.o zdns.o zinflate.o zgz.o \
+	zxz.o xz_crc32.o xz_crc64.o xz_sha256.o xz_dec_stream.o xz_dec_lzma2.o \
 	zf_core.o zf_xml.o zf_zip.o zf_arch.o zwalk.o zfsc.o zco.o \
 	zrtc.o zcfg.o \
 	vfs.o sh.o tools.o text.o rx.o clock.o tree.o job.o main.o
 
-SRC_DIRS = ../../common/formats
+SRC_DIRS = ../../common/formats ../../ext/xz
 
 vfs.o: vfs.c posix.h
 	$(CC) $(OWN_CFLAGS) -c vfs.c -o vfs.o
