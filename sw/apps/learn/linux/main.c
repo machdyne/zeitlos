@@ -42,6 +42,10 @@
 #include "zkbd.h"
 #include "zpaths.h"
 
+#ifdef __EMSCRIPTEN__
+#include "../web/web.h"		// the same window in a web browser (docs/learn_web.md)
+#endif
+
 const void *ll_font(const char *file, uint32_t *len);		// fonts.c (made by mkfonts.py)
 
 #define BASE_W 640			// learn's page on the board; a scale of 1 fits it
@@ -93,6 +97,10 @@ static void layout(void) {
 	if (!s) {
 		s = ow / BASE_W < oh / BASE_H ? ow / BASE_W : oh / BASE_H;
 		if (s < 1) s = 1;
+#ifdef __EMSCRIPTEN__
+		// a phone's screen: a page pixel at least a CSS pixel, the page narrower
+		if (s < web_min_scale()) s = web_min_scale();
+#endif
 	}
 	scale = s;
 	int w = ow / s, h = oh / s;
@@ -261,7 +269,8 @@ static bool box_run(int kind, const char *title, const char *msg, char *out, int
 	while (!done && !quit_now) {
 		box_restore();
 		ld_style_t sm = ld_st(&LDF.small, 0), big = ld_st(&LDF.big, 0);
-		int bw = 440, lines = ld_wrap_lines(&sm, bw - 24, msg);
+		int bw = page_w - 16 < 440 ? page_w - 16 : 440;		// (a narrow window: a phone's)
+		int lines = ld_wrap_lines(&sm, bw - 24, msg);
 		int bh = 24 + 14 + lines * 16 + (kind == 0 ? 44 : 0) + 40;
 		int bx, by;
 		box_frame(bw, bh, title, &bx, &by);
@@ -329,7 +338,7 @@ static void help_box(void) {
 		const char *h = la_help();
 		int n = 1;
 		for (const char *c = h; *c; c++) n += *c == '\n';
-		int bw = 470, bh = 24 + 12 + n * 13 + 36 + 26;
+		int bw = page_w - 16 < 470 ? page_w - 16 : 470, bh = 24 + 12 + n * 13 + 36 + 26;
 		int bx, by;
 		box_frame(bw, bh, "learn help", &bx, &by);
 		int y = by + 24 + 18;
@@ -352,8 +361,13 @@ static void help_box(void) {
 			c = e ? e + 1 : c + len;
 		}
 		y += 8;
+#ifdef __EMSCRIPTEN__
+		ld_textz(&page, &s6, bx + 14, y, "In a browser: F10 colour, Alt+= and Alt+- the size,", LD_INK);
+		ld_textz(&page, &s6, bx + 14, y + 13, "Alt+0 as it fits, Alt+T light or dark.", LD_INK);
+#else
 		ld_textz(&page, &s6, bx + 14, y, "On Linux: F11 full screen, F10 colour, Ctrl+= and Ctrl+-", LD_INK);
 		ld_textz(&page, &s6, bx + 14, y + 13, "the size, Ctrl+0 as it fits, Ctrl+T light or dark.", LD_INK);
+#endif
 		ld_keys(&page, bx + 14, by + bh - 10, "Esc|close", LD_INK);
 		present();
 		SDL_Event ev;
@@ -378,6 +392,11 @@ static void help_box(void) {
 // -- another app: a `try` step, a link (lstep.c) --
 
 static bool spawn(const char *prog, const char *arg) {
+#ifdef __EMSCRIPTEN__
+	(void)prog;
+	web_open(arg);		// a new tab
+	return true;
+#endif
 	pid_t pid = fork();
 	if (pid < 0) return false;
 	if (pid == 0) {
@@ -397,8 +416,14 @@ static bool b_run(const char *app, const char *arg) {
 		snprintf(msg, sizeof msg, "This link opens a page of Zeitlos's documentation, %s, in read on Zeitlos. "
 			"In the Zeitlos source it is docs%s.", arg + strlen(Z_DIR_DOCS), arg + strlen(Z_DIR_DOCS));
 	else
-		snprintf(msg, sizeof msg, "This step opens %s on Zeitlos%s%s. On Linux, learn cannot open it: "
-			"do the step on a Zeitlos computer, or go on.", app, arg && arg[0] ? " with " : "", arg && arg[0] ? arg : "");
+		snprintf(msg, sizeof msg, "This step opens %s on Zeitlos%s%s. %s, learn cannot open it: "
+			"do the step on a Zeitlos computer, or go on.", app, arg && arg[0] ? " with " : "", arg && arg[0] ? arg : "",
+#ifdef __EMSCRIPTEN__
+			"In a web browser"
+#else
+			"On Linux"
+#endif
+			);
 	box_run(2, "On Zeitlos", msg, NULL, 0);
 	return true;
 }
@@ -498,7 +523,12 @@ static void usage(FILE *f) {
 		"docs/learn_linux.md in the Zeitlos source says more.\n");
 }
 
+#ifdef __EMSCRIPTEN__
+// main(void) below: the page's Module.arguments come as argc, argv
+static int learn_main(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
 	char data[PATH_MAX] = "", open_arg[PATH_MAX + 64] = "";
 	bool any_folder = false;
 	int want_scale = 0;
@@ -573,6 +603,9 @@ int main(int argc, char **argv) {
 		bool redraw = false;
 		int wait = la_busy() ? 0 : la_animating() ? 15 : la_figure_due() ? 0 : 100;
 		SDL_Event ev;
+#ifdef __EMSCRIPTEN__
+		if (!wait) web_yield();		// busy: the browser still draws and takes keys
+#endif
 		bool got = wait ? SDL_WaitEventTimeout(&ev, wait) : SDL_PollEvent(&ev);
 		while (got) {
 			switch (ev.type) {
@@ -584,7 +617,13 @@ int main(int argc, char **argv) {
 			case SDL_KEYDOWN: {
 				SDL_Keycode k = ev.key.keysym.sym;
 				Uint16 m = ev.key.keysym.mod;
+#ifdef __EMSCRIPTEN__
+				// the browser keeps Ctrl+T, Ctrl+Q and its own zoom: Alt too
+				bool ctrl = (m & (KMOD_CTRL | KMOD_ALT)) != 0;
+				if (k == SDLK_F11 || (ctrl && k == SDLK_q)) break;		// the browser's
+#else
 				bool ctrl = (m & KMOD_CTRL) != 0;
+#endif
 				if (k == SDLK_F1) { help_box(); redraw = true; break; }
 				if (k == SDLK_F10) { colour_on = !colour_on; full_after = redraw = true; break; }
 				if (k == SDLK_F11) {
@@ -672,9 +711,20 @@ int main(int argc, char **argv) {
 		}
 	}
 	if (linux_plat.speak_stop) linux_plat.speak_stop();
+#ifdef __EMSCRIPTEN__
+	web_closed();		// a web page is not closed by learn: it starts again
+#endif
 	SDL_StopTextInput();
 	SDL_DestroyRenderer(ren);
 	SDL_DestroyWindow(win);
 	SDL_Quit();
 	return 0;
 }
+
+#ifdef __EMSCRIPTEN__
+int main(void) {
+	static char *argv[32];
+	int argc = web_args(argv, 32);
+	return learn_main(argc, argv);
+}
+#endif

@@ -25,6 +25,13 @@
 #include "lplat_linux.h"
 #include "zpaths.h"
 
+#ifdef __EMSCRIPTEN__
+#include "../web/web.h"		// a course's files fetched when first needed, speech, keeping /data
+#define NEED(p) web_need(p)
+#else
+#define NEED(p) true
+#endif
+
 // -- the places --
 
 #define MAX_PACKS 32
@@ -176,7 +183,7 @@ static bool p_list(void *ctx, const char *dir, void (*fn)(void *, const char *, 
 		return true;
 	}
 	char d[PATH_MAX];
-	if (!map(dir, d, sizeof d)) return false;
+	if (!map(dir, d, sizeof d) || !NEED(d)) return false;
 	DIR *dp = opendir(d);
 	if (!dp) return false;
 	struct dirent *e;
@@ -192,7 +199,7 @@ static bool p_list(void *ctx, const char *dir, void (*fn)(void *, const char *, 
 
 static long p_read_at(const char *path, long off, char *buf, long cap) {
 	char p[PATH_MAX];
-	if (!map(path, p, sizeof p) || is_dir(p)) return -1;
+	if (!map(path, p, sizeof p) || is_dir(p) || !NEED(p)) return -1;
 	int fd = open(p, O_RDONLY);
 	if (fd < 0) return -1;
 	long got = 0;
@@ -234,6 +241,9 @@ static bool p_write_whole(const char *path, const char *data, long len) {
 	ok = fsync(fd) == 0 && ok;
 	ok = close(fd) == 0 && ok;
 	if (!ok || rename(part, p)) { unlink(part); return false; }
+#ifdef __EMSCRIPTEN__
+	web_saved();
+#endif
 	return true;
 }
 
@@ -245,6 +255,9 @@ static bool p_append(const char *path, const char *data, long len) {
 	if (fd < 0) return false;
 	bool ok = write_all(fd, data, len);
 	ok = fsync(fd) == 0 && ok;
+#ifdef __EMSCRIPTEN__
+	web_saved();
+#endif
 	return close(fd) == 0 && ok;
 }
 
@@ -291,6 +304,14 @@ static bool in_path(const char *prog) {
 
 void ll_speech(bool on) { speech_on = on; }
 
+#ifdef __EMSCRIPTEN__
+// the browser's voice (speechSynthesis)
+bool ll_speech_available(void) { return speech_on && web_speech(); }
+static void p_speak_stop(void) { web_hush(); }
+static void p_speak(const char *text) {
+	if (ll_speech_available() && text && text[0]) web_say(text);
+}
+#else
 bool ll_speech_available(void) {
 	if (speech_found < 0) speech_found = in_path("espeak-ng");
 	return speech_on && speech_found;
@@ -319,6 +340,7 @@ static void p_speak(const char *text) {
 	setpgid(pid, pid);
 	speaker = pid;
 }
+#endif
 
 // prompt, confirm and run: main.c's
 lplat_t linux_plat = {

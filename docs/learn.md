@@ -462,6 +462,10 @@ parent and teacher view.
 window: `make -C sw/apps/learn linux`, then `learn-linux ~/ark/edu`
 ([learn_linux.md](learn_linux.md)).
 
+**In a web browser** it is learn-linux built with Emscripten
+(`make -C sw/apps/learn web`); the Ark publishes it with its courses at
+https://machdyne.github.io/ark/edu/learn/ ([learn_web.md](learn_web.md)).
+
 The whole app runs on the build machine too: `make -C sw/apps/learn
 test` runs the format, check, quiz and store tests, `learncheck` over
 the shipped course, and a scripted session that writes every screen to

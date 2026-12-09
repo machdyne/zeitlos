@@ -7,6 +7,8 @@ code the board runs (`sw/apps/learn/*.c`, as `lplat.h` splits it), so a
 change to learn is a change to both, and browse mode, review and the
 figures are the same here.
 
+The same program also runs in a web browser ([learn_web.md](learn_web.md)).
+
 ## Building
 
 ```

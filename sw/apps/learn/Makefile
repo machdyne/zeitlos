@@ -142,6 +142,31 @@ clean-linux:
 
 .PHONY: linux clean-linux
 
+# learn in a web browser: learn-linux built with Emscripten (SDL2's
+# port, Asyncify for its waits), web/web.c the browser's part. It makes
+# web/out/learn.js and learn.wasm; the page around them, and the courses
+# as it fetches them, are the Ark's edu/learn/. docs/learn_web.md.
+EMCC ?= emcc
+WEB_CFLAGS = -std=gnu99 -O2 -Wall -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable -Wno-string-plus-int -I $(COMMON) -I . -sUSE_SDL=2
+WEB_LDFLAGS = -sUSE_SDL=2 -sASYNCIFY -sASYNCIFY_STACK_SIZE=65536 -sALLOW_MEMORY_GROWTH -sINITIAL_MEMORY=33554432 \
+	-sENVIRONMENT=web -sEXPORTED_FUNCTIONS=_main,_malloc -sEXPORTED_RUNTIME_METHODS=FS -lidbfs.js
+WEB_SRC = $(LINUX_SRC) web/web.c
+
+web: web/out/learn.js
+
+web/out/learn.js: $(WEB_SRC) linux/lplat_linux.h web/web.h $(wildcard *.h) linux/obj/fonts.c web/obj/ms.o
+	mkdir -p web/out
+	$(EMCC) $(WEB_CFLAGS) $(WEB_LDFLAGS) -o $@ $(WEB_SRC) linux/obj/fonts.c web/obj/ms.o -lm
+
+web/obj/ms.o: figlib.h ms_stdlib.h $(MS_DIR)/ms.c
+	mkdir -p web/obj
+	$(EMCC) -std=gnu99 -O2 -w $(MS_DEFS) -I$(COMMON)/ms_platform -I. -c $(MS_DIR)/ms.c -o $@
+
+clean-web:
+	rm -rf web/obj web/out
+
+.PHONY: web clean-web
+
 clean-host:
 	rm -f /tmp/learn_test_fig $(HOSTMS) /tmp/learn_test_math /tmp/learn_test_format /tmp/learn_test_check /tmp/learn_test_quiz /tmp/learn_test_store /tmp/learn_render
 	rm -rf tests/out
