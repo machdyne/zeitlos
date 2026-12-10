@@ -80,8 +80,7 @@ static int answered;
 
 static bool answer_all(const char *n) {
 	bool ok = true;
-	A.example_shown = 1000;		// a worked example's questions: its steps all shown
-	A.dirty = true;
+	lv_reveal_all();		// a worked example's questions: its steps all shown
 	for (int i = 0; i < A.nchecks; i++) {
 		la_check_t *k = &A.checks[i];
 		const lq_q_t *q = &k->q;

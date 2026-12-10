@@ -692,6 +692,15 @@ static bool hidden_check(int ci) {
 	return false;
 }
 
+static void give_keyboard(void);
+
+// every step of the step's worked examples shown (tools/learn/preview: it answers them all)
+void lv_reveal_all(void) {
+	A.example_shown = 1000;
+	give_keyboard();
+	A.dirty = true;
+}
+
 static void give_keyboard(void) {
 	A.typing = -1;
 	if (A.browsing && !A.review) return;		// nothing to type

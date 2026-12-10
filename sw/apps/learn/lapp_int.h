@@ -195,6 +195,7 @@ const char *la_lesson_title(int lesson);	// its # line, read once
 void lv_enter(void);
 void lv_fig_part(ld_page_t *p);
 void lv_draw(ld_page_t *p);
+void lv_reveal_all(void);
 bool lv_key(uint32_t key, uint8_t mods);
 bool lv_hot(int action, int arg);
 void lv_done_draw(ld_page_t *p);
