@@ -12,7 +12,7 @@
 #include "lformat.h"
 
 static const char *const data_blocks[] = {
-	"lesson", "check", "example", "cards", "try", "say", "note", "warn", "sources", NULL
+	"lesson", "check", "example", "cards", "try", "say", "note", "warn", "sources", "listen", NULL
 };
 
 bool lf_is_data_block(const char *name) {
@@ -147,8 +147,31 @@ static void new_step(pz_t *p, int line) {
 	l->nsteps++;
 }
 
+static bool parse(lx_arena_t *a, const char *text, long len, lf_lesson_t *out,
+	char *err, int errcap, int line0, bool lecture);
+
 bool lf_lesson_parse(lx_arena_t *a, const char *text, long len, lf_lesson_t *out,
 	char *err, int errcap) {
+	return parse(a, text, len, out, err, errcap, 0, false);
+}
+
+// "# Lecture" (any case), the lecture's own # line
+static bool lecture_title(const char *h, int hl) {
+	static const char w[] = "lecture";
+	if (hl != 7) return false;
+	for (int i = 0; i < 7; i++) if ((h[i] | 0x20) != w[i]) return false;
+	return true;
+}
+
+bool lf_lecture_parse(lx_arena_t *a, const char *text, long len, const lf_lesson_t *les,
+	lf_lesson_t *out, char *err, int errcap) {
+	if (!les->lecture_at) { memset(out, 0, sizeof *out); if (err && errcap) snprintf(err, (size_t)errcap, "no lecture"); return false; }
+	return parse(a, text + les->lecture_at, len - les->lecture_at, out, err, errcap,
+		les->lecture_line - 1, true);
+}
+
+static bool parse(lx_arena_t *a, const char *text, long len, lf_lesson_t *out,
+	char *err, int errcap, int line0, bool lecture) {
 	memset(out, 0, sizeof *out);
 	if (err && errcap) err[0] = 0;
 	if (len > LF_MAX_LESSON) {
@@ -165,7 +188,7 @@ bool lf_lesson_parse(lx_arena_t *a, const char *text, long len, lf_lesson_t *out
 	p.para = (char *)lx_alloc(a, (size_t)p.para_cap);
 	if (!p.para) { if (err) snprintf(err, (size_t)errcap, "line 1: out of memory"); return false; }
 
-	lines_t L = { text, text + len, 0 };
+	lines_t L = { text, text + len, line0 };
 	const char *s;
 	int n;
 	while (!p.failed && next_line(&L, &s, &n)) {
@@ -223,7 +246,14 @@ bool lf_lesson_parse(lx_arena_t *a, const char *text, long len, lf_lesson_t *out
 			int hl = tl - lev;
 			trim(&h, &hl);
 			if (lev == 1) {
-				if (out->title) { pfail(&p, line, "a lesson has one # title"); break; }
+				// "# Lecture" after the lesson: the lesson ends here, the
+				// lecture is read when it plays (lf_lecture_parse())
+				if (!lecture && out->title && lecture_title(h, hl)) {
+					out->lecture_at = (int)(s - text);
+					out->lecture_line = (uint16_t)line;
+					break;
+				}
+				if (out->title) { pfail(&p, line, lecture ? "a lecture has one # line" : "a lesson has one # title"); break; }
 				out->title = lx_strdup(a, h, (size_t)hl);
 				out->title_line = (uint16_t)line;
 				continue;

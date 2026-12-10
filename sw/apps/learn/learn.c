@@ -40,11 +40,14 @@
 #include "../../common/zspeak.h"
 #include "../../common/zpaths.h"
 #include "../../common/zco.h"
+#include "../../common/zaudio.h"
+#include <stdlib.h>
 
 #include "lapp.h"
 #include "lplat.h"
 #include "ldraw.h"
 #include "lfig.h"
+#include "lsound.h"
 
 #define VRAM        ((volatile uint32_t *)0x20000000)
 #define VRAM_WPL    (Z_SCREEN_W / 32)
@@ -250,11 +253,75 @@ static uint32_t p_now(void) { return z_rtc_valid() ? z_rtc_seconds() : 0; }
 static uint32_t p_ms(void) { return (uint32_t)((uint64_t)z_uptime_ticks() * 1000u / Z_TICK_HZ); }
 
 static char spoken[1024];
+static uint16_t speak_mark;			// the last utterance's mark
+static bool speak_pending;			// ... not said yet (Z_TTS_MARK_DONE not come)
 static void p_speak(const char *t) {
 	snprintf(spoken, sizeof spoken, "%s", t);
-	z_speak_static(spoken, Z_TTS_F_INTERRUPT);
+	if (++speak_mark == 0) speak_mark = 1;
+	speak_pending = z_speak_static_mark(spoken, Z_TTS_F_INTERRUPT, speak_mark);
 }
-static void p_speak_stop(void) { z_speak_stop(); }
+static void p_speak_stop(void) { z_speak_stop(); speak_pending = false; }
+// a lecture waits for this (it gives up after a while: a lost reply)
+static bool p_speaking(void) { return speak_pending; }
+
+// -- sound clips: one mixer channel, one-shot (docs/audio.md) --
+//
+// The clip is read whole, made signed 8-bit in place and handed to the
+// mixer, which plays it with no more CPU. Channel 6: 7 is speech's.
+
+#define SOUND_CH	6
+#define SOUND_MAX	(1u << 20)		// a clip: 1 MB at most (a minute at 16 kHz)
+#define SOUND_GAIN	160
+
+static int8_t *snd_buf;
+static uint32_t snd_until;			// ms: playing until then
+static int snd_audio = -1;			// the mixer is there: -1 not looked yet
+
+// app address -> the bus's: the mixer is a bus master and does not go
+// through the MTU (kgsound.c says why this matters: the machine stops)
+static uint32_t snd_phys(const void *p) {
+	uint32_t v = (uint32_t)(uintptr_t)p, base = reg_mtu_base;
+	if (base == 0 || (v & 0xF0000000u) != 0x80000000u) return v;
+	return base + (v & 0x0FFFFFFFu);
+}
+
+static void p_play_stop(void) {
+	if (snd_audio == 1) Z_AUDIO_CH_CTRL(SOUND_CH) = z_audio_ch_ctrl(0, 0, false, false, 0);
+	snd_until = 0;
+}
+
+static bool p_playing(void) { return snd_until && (int32_t)(p_ms() - snd_until) < 0; }
+
+static bool p_play(const char *path) {
+	if (snd_audio < 0) {
+		snd_audio = z_audio_present() && z_audio_mixer_present();
+		if (snd_audio) {
+			z_audio_start_hz(z_audio_preferred_hz());		// (as kgsound: harmless if it runs)
+			z_audio_mixer_enable(true);
+		}
+	}
+	if (!snd_audio) return false;
+	p_play_stop();
+	free(snd_buf);		// (the channel is off: the mixer reads it no more)
+	snd_buf = NULL;
+	uint8_t *b = malloc(SOUND_MAX);
+	if (!b) return false;
+	long n = p_read_at(path, 0, (char *)b, SOUND_MAX);
+	lsnd_wav_t w;
+	if (n <= 0 || !lsnd_wav(b, n, &w)) { free(b); return false; }
+	uint32_t samples = lsnd_to_s8(&w, (int8_t *)b);
+	snd_buf = (int8_t *)b;
+	uint32_t step = z_audio_step(w.rate, z_audio_rate_hz());
+	if (!step || !samples) return false;
+	Z_AUDIO_CH_BASE(SOUND_CH) = snd_phys(snd_buf);
+	Z_AUDIO_CH_LEN(SOUND_CH) = samples;
+	Z_AUDIO_CH_LOOPST(SOUND_CH) = 0;
+	Z_AUDIO_CH_LOOPLEN(SOUND_CH) = 0;		// one-shot: it stops by itself
+	Z_AUDIO_CH_STEP(SOUND_CH) = step;
+	Z_AUDIO_CH_CTRL(SOUND_CH) = z_audio_ch_ctrl(SOUND_GAIN, SOUND_GAIN, true, true, 0);
+	snd_until = p_ms() + (uint32_t)((uint64_t)samples * 1000u / w.rate) + 50u;
+	return true;
+}
 
 static bool p_prompt(const char *title, const char *msg, const char *initial, char *out, int cap) {
 	return z_dialog_prompt(&dlg, title, msg, initial, out, cap);
@@ -273,6 +340,7 @@ static const lplat_t board = {
 	{ p_list, p_read, NULL },
 	p_read_at, p_write_whole, p_append, p_mkdir, p_exists,
 	p_now, p_ms, p_speak, p_speak_stop, p_prompt, p_confirm, p_run,
+	p_speaking, p_play, p_play_stop, p_playing,
 };
 
 // -- the screen --
@@ -759,6 +827,10 @@ static bool handle(z_msg_t *m) {
 	la_ev_t e;
 	memset(&e, 0, sizeof e);
 	switch (m->subject) {
+	case Z_TTS_MARK_DONE:
+	case Z_TTS_MARK_CANCELLED:
+		if ((uint16_t)(m->tag & 0xffff) == speak_mark) speak_pending = false;
+		return false;
 	case Z_WM_KEY: {
 		if (m->obj.type != Z_UINT32) return false;
 		uint32_t v = m->obj.val.uint32;
@@ -868,6 +940,7 @@ int main(void) {
 			la_figure_now();
 			repaint();
 		}
+		else if (la_tick()) repaint();		// a lecture went on
 		else if (la_animating()) {
 			// a moving figure: its frame alone, about a dozen a second
 			// a dozen frames a second at most, and never more than a third

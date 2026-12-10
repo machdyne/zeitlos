@@ -23,6 +23,7 @@
 #include <sys/wait.h>
 
 #include "lplat_linux.h"
+#include <SDL.h>
 #include "zpaths.h"
 
 #ifdef __EMSCRIPTEN__
@@ -311,6 +312,7 @@ static void p_speak_stop(void) { web_hush(); }
 static void p_speak(const char *text) {
 	if (ll_speech_available() && text && text[0]) web_say(text);
 }
+static bool p_speaking(void) { return web_speaking(); }
 #else
 bool ll_speech_available(void) {
 	if (speech_found < 0) speech_found = in_path("espeak-ng");
@@ -340,11 +342,57 @@ static void p_speak(const char *text) {
 	setpgid(pid, pid);
 	speaker = pid;
 }
+
+// espeak-ng still running
+static bool p_speaking(void) {
+	if (speaker <= 0) return false;
+	pid_t r = waitpid(speaker, NULL, WNOHANG);
+	if (r == speaker || (r < 0 && kill(speaker, 0) != 0)) { speaker = 0; return false; }
+	return true;
+}
 #endif
+
+// -- sound clips: SDL's audio (on the web, the browser's), the file as it is --
+
+static SDL_AudioDeviceID snd_dev;
+static SDL_AudioSpec snd_spec;
+
+static void p_play_stop(void) {
+	if (snd_dev) SDL_ClearQueuedAudio(snd_dev);
+}
+
+static bool p_playing(void) { return snd_dev && SDL_GetQueuedAudioSize(snd_dev) > 0; }
+
+static bool p_play(const char *path) {
+	char p[PATH_MAX];
+	if (!map(path, p, sizeof p) || !NEED(p)) return false;
+	if (!SDL_WasInit(SDL_INIT_AUDIO) && SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) return false;
+	SDL_AudioSpec spec;
+	Uint8 *buf;
+	Uint32 len;
+	if (!SDL_LoadWAV(p, &spec, &buf, &len)) return false;
+	// a device for the clip's own format (the same for a course's clips: opened once)
+	if (snd_dev && (spec.freq != snd_spec.freq || spec.format != snd_spec.format || spec.channels != snd_spec.channels)) {
+		SDL_CloseAudioDevice(snd_dev);
+		snd_dev = 0;
+	}
+	if (!snd_dev) {
+		spec.samples = 1024;
+		spec.callback = NULL;
+		snd_dev = SDL_OpenAudioDevice(NULL, 0, &spec, &snd_spec, 0);
+		if (!snd_dev) { SDL_FreeWAV(buf); return false; }
+	}
+	SDL_ClearQueuedAudio(snd_dev);
+	bool ok = SDL_QueueAudio(snd_dev, buf, len) == 0;
+	SDL_FreeWAV(buf);
+	SDL_PauseAudioDevice(snd_dev, 0);
+	return ok;
+}
 
 // prompt, confirm and run: main.c's
 lplat_t linux_plat = {
 	{ p_list, p_read, NULL },
 	p_read_at, p_write_whole, p_append, p_mkdir, p_exists,
 	p_now, p_ms, p_speak, p_speak_stop, NULL, NULL, NULL,
+	p_speaking, p_play, p_play_stop, p_playing,
 };

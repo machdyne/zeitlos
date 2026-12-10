@@ -31,6 +31,7 @@ void web_open(const char *url);
 bool web_speech(void);
 void web_say(const char *text);
 void web_hush(void);
+bool web_speaking(void);		// said or still to say
 
 // CSS pixels a page pixel at least (devicePixelRatio, rounded down)
 int web_min_scale(void);

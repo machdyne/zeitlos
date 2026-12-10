@@ -37,11 +37,13 @@ typedef struct {
 
 #define LA_MAX_HOT 64
 
+enum { LA_LEC_BOTH = 0, LA_LEC_PRACTICE, LA_LEC_ONLY };	// lessons: lecture then practice; practice only; lecture only
+
 enum {	// actions
 	A_NONE = 0, A_LEARNER, A_NEW_LEARNER, A_CONTINUE, A_EXPLORE, A_COURSE_ROW,
 	A_AREA, A_CAT_ROW, A_START, A_UNIT, A_LESSON, A_NEXT, A_BACK, A_CHOICE,
 	A_CHECK, A_HINT, A_SAY, A_TRY, A_EXAMPLE, A_AGAIN, A_TO_COURSE, A_LINK,
-	A_FIELD, A_HOME, A_REPORT, A_OPEN, A_REVIEW, A_MISTAKES,
+	A_FIELD, A_HOME, A_REPORT, A_OPEN, A_REVIEW, A_MISTAKES, A_SOUND,
 };
 
 // the state of one check in the lesson being learned
@@ -59,6 +61,7 @@ typedef struct {
 	lq_result_t	last;			// the last judgement
 	bool		judged;
 	int			focus;			// the choice the keyboard is on
+	int8_t		sound;			// its clip ((sound ...): a listening question): index in A.sound, -1 none
 	int16_t		fx, fy, fw, fh;	// its answer field: x, y from the step's top (scrolled: lv_draw), size
 } la_check_t;
 
@@ -117,11 +120,29 @@ typedef struct {
 	la_check_t	checks[LA_MAX_CHECKS];
 	int			nchecks;			// in this step
 	int			example_shown;		// steps of an example revealed
+	char		sound[8][LF_NAME + 48];	// the step's sound clips ((sound "file"), course-relative)
+	int			nsound;
+	int			step_sound;			// the one F6 plays (a listening question's), -1 none
+	int8_t		ex_check[48];		// the step's example steps, in order: the check each is, plus 1 (0: text)
 	int			right, total;		// for the lesson
 	// browse mode (docs/learn.md, "Browsing"): for this session only
 	bool		browsing;			// questions shown answered; nothing scored or reviewed
 	bool		skip_practice;		// and steps that are only questions passed over
 	bool		lesson_browsed;		// the lesson open was (partly) browsed: recorded so, not done
+	// lectures (docs/learn.md, "Lectures"): the lesson's "# Lecture",
+	// played as A.les with its scenes as steps
+	int			lec_mode;			// for the session: LA_LEC_BOTH, LA_LEC_PRACTICE, LA_LEC_ONLY
+	bool		has_lecture;		// the open lesson has one (it read)
+	bool		lecture;			// it is playing: A.les is the lecture, A.step its scene
+	lf_lesson_t	*les_main, *lec;	// the lesson, the lecture
+	int			lec_para, lec_npara;	// the paragraph being said, how many the scene has
+	bool		lec_paused;
+	bool		lec_quiet;			// S: not spoken (shown at reading pace)
+	bool		lec_speaking;		// a paragraph was handed to the voice
+	uint32_t	lec_due;			// ms: go on then (no voice), or at the latest (voice)
+	uint32_t	lec_gap;			// ms: the voice finished; go on then (0: not yet)
+	uint32_t	lec_early;			// ms: a voice done before this said nothing (no voice): reading pace
+	uint32_t	lec_read;			// ms: when reading pace would go on
 	uint32_t	started_ms;
 	int			typing;				// the check whose field has the keyboard, -1 none
 	char		lesson_id[160];

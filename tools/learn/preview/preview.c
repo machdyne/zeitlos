@@ -33,6 +33,7 @@
 #include "ldraw.h"
 #include "lfig.h"
 #include "hostplat.h"
+#include "zkbd.h"
 
 #define W 640
 #define H 480
@@ -79,6 +80,8 @@ static int answered;
 
 static bool answer_all(const char *n) {
 	bool ok = true;
+	A.example_shown = 1000;		// a worked example's questions: its steps all shown
+	A.dirty = true;
 	for (int i = 0; i < A.nchecks; i++) {
 		la_check_t *k = &A.checks[i];
 		const lq_q_t *q = &k->q;
@@ -172,12 +175,32 @@ int main(int argc, char **argv) {
 	char path[4400];
 	snprintf(path, sizeof path, "/opt/ark/%s/%s", packname, name);
 	if (!la_open_course(path)) { fprintf(stderr, "preview: learn cannot open %s\n", path); return 1; }
-	int shots = 0, mistakes = 0;
+	int shots = 0, mistakes = 0, scenes = 0;
 	if (browsing_all) A.browsing = true;
 	for (int l = 0; l < A.course->nlessons; l++) {
 		la_open_lesson(l);
 		if (A.review) key(0x1b);
 		if (A.screen != SC_LESSON || !A.les) { fprintf(stderr, "preview: lesson %d does not open: %s\n", l + 1, A.status); mistakes++; continue; }
+		// its lecture first (docs/learn.md, "Lectures"): each scene as it is
+		// when its last paragraph is being said, NN-LSS.png
+		for (int s = 0; A.lecture && s < LF_MAX_STEPS; s++) {
+			A.lec_para = A.lec_npara > 0 ? A.lec_npara - 1 : 0;
+			lg_set_said(A.lec_para);
+			A.fig_need = true;
+			A.dirty = true;
+			uint32_t t0 = hp_ms_now;
+			la_draw(&page);
+			if (LG.animated) { hp_ms_now = t0 + 2500; A.fig_need = true; la_draw(&page); }
+			char n[32];
+			snprintf(n, sizeof n, "%02d-L%02d", l + 1, s + 1);
+			shot(argv[2], n);
+			if (A.fig && (LG.err[0] || LG.frame_err[0])) {
+				fprintf(stderr, "preview: %s: the figure: %s%s\n", n, LG.err, LG.frame_err);
+				mistakes++;
+			}
+			scenes++;
+			key(Z_KEY_RIGHT);		// the next scene; after the last, the practice
+		}
 		for (int s = 0; s < A.les->nsteps; s++) {
 			A.step = s;
 			lv_enter();
@@ -211,7 +234,7 @@ int main(int argc, char **argv) {
 		printf("preview: %s: %d steps drawn in browse mode in %s, %d of %d lessons browsed to the end with Space%s\n", name, shots, argv[2],
 			browsed_lessons, A.course->nlessons, mistakes ? ", with mistakes (above)" : "");
 	else
-		printf("preview: %s: %d steps drawn in %s, %d questions answered rightly by keys%s\n", name, shots, argv[2],
+		printf("preview: %s: %d steps and %d lecture scenes drawn in %s, %d questions answered rightly by keys%s\n", name, shots, scenes, argv[2],
 			answered, mistakes ? ", with mistakes (above)" : "");
 	return mistakes != 0;
 }

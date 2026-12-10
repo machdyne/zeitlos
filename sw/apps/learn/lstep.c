@@ -13,6 +13,8 @@
 #include "lapp_int.h"
 #include "lmathdraw.h"
 #include "zkbd.h"
+#include "lpic.h"
+#include <stdlib.h>
 #include "zpaths.h"
 
 #define K_ENTER 0x0d
@@ -42,6 +44,8 @@ static void rv_record(la_check_t *k);
 static bool warmed;			// the warm-up before this lesson is done (or skipped)
 static const char *fig_course;		// the course whose lesson is shown (its lib/)
 static int practice_from(int st, int dir);
+static void lec_start(int scene);
+static void lec_off(void);
 
 // -- opening a lesson --
 
@@ -57,6 +61,7 @@ void la_open_lesson(int lesson) {
 	// questions of this course that are due come first: a warm-up of three
 	if (!warmed && !A.review && !A.browsing && lr_count_due(c->m.id) > 0 && lv_review_start(c->m.id, 3, lesson)) return;
 	warmed = false;
+	lec_off();
 	A.review = false;
 	fig_course = c->m.path;
 	char path[LF_PATH + 200], err[160];
@@ -72,6 +77,10 @@ void la_open_lesson(int lesson) {
 		A.dirty = true;
 		return;
 	}
+	// its lecture (docs/learn.md, "Lectures"), read now: the same file
+	char lerr[120];
+	A.has_lecture = A.les->lecture_at && lf_lecture_parse(&A.les_arena, text, n, A.les, A.lec, lerr, sizeof lerr) &&
+		A.lec->nsteps > 0;
 	A.lesson = lesson;
 	lf_lesson_id(c, lesson, A.lesson_id, sizeof A.lesson_id);
 	const ls_rec_t *r = ls_get(A.lesson_id);
@@ -85,6 +94,8 @@ void la_open_lesson(int lesson) {
 		lesson - u->first_lesson + 1, u->nlessons);
 	la_go(SC_LESSON);
 	lv_enter();
+	// a lecture first, unless the learner chose practice only, or comes back mid-lesson
+	if (A.has_lecture && A.lec_mode != LA_LEC_PRACTICE && A.step == 0) lec_start(0);
 }
 
 static const lf_step_t *cur(void) { return &A.les->steps[A.step]; }
@@ -112,11 +123,39 @@ static int practice_from(int st, int dir) {
 	return dir > 0 ? A.les->nsteps : st;
 }
 
+// -- sound clips (docs/learn_format.md, "Sound"): (sound "file") in a
+// check (a listening question), a card or a listen block --
+
+// the form's clip added to the step's; its index, -1 if it has none
+static int sound_add(const lx_node_t *f) {
+	const char *s = lx_str_of(f, "sound");
+	if (!s || !s[0]) return -1;
+	for (int i = 0; i < A.nsound; i++) if (!strcmp(A.sound[i], s)) return i;
+	if (A.nsound >= (int)(sizeof A.sound / sizeof A.sound[0])) return -1;
+	snprintf(A.sound[A.nsound], sizeof A.sound[0], "%s", s);
+	return A.nsound++;
+}
+
+static int sound_index(const lx_node_t *f) {
+	const char *s = lx_str_of(f, "sound");
+	for (int i = 0; s && i < A.nsound; i++) if (!strcmp(A.sound[i], s)) return i;
+	return -1;
+}
+
+static bool play_sound(int i) {
+	if (i < 0 || i >= A.nsound || !LP->play || !fig_course) return false;
+	char path[LF_PATH + 120];
+	snprintf(path, sizeof path, "%s/%s", fig_course, A.sound[i]);
+	if (LP->speak_stop) LP->speak_stop();
+	return LP->play(path);
+}
+
 static void add_check(const lx_node_t *form) {
 	if (A.nchecks >= LA_MAX_CHECKS) return;
 	la_check_t *k = &A.checks[A.nchecks];
 	memset(k, 0, sizeof *k);
 	if (!lq_load(&k->q, form, hash(A.lesson_id) + (uint32_t)A.step * 977u + (uint32_t)A.nchecks)) return;
+	k->sound = (int8_t)sound_add(form);
 	A.nchecks++;
 }
 
@@ -226,6 +265,7 @@ static void fig_enter(void) {
 static void fig_start(void) {
 	A.fig_wait = false;
 	lg_load(course_lib_len ? course_lib : NULL, fig_src);
+	lg_set_said(A.lecture ? A.lec_para : 0);
 	A.fig_t0 = LP->ms();
 	A.fig_need = true;
 }
@@ -248,6 +288,7 @@ void la_figure_now(void) {
 }
 
 bool la_defer_figures;
+bool la_ink_light = true;
 
 static void fig_run(void) {
 	if (!A.fig || !A.fig_need || A.fig_wait) return;
@@ -481,8 +522,13 @@ static void fig_render(ld_page_t *p, int x, int y, int w, int h) {
 
 static int pane_extra(void) { int r = fig_rows(); return r ? r * CTL_H + 8 : 0; }
 
-bool la_animating(void) {
+static bool fig_moving(void) {
 	return A.screen == SC_LESSON && A.fig && LG.loaded && LG.animated && !A.fig_paused && A.fig_shown;
+}
+
+// a moving figure, or a lecture going on (la_tick() wants calling)
+bool la_animating(void) {
+	return fig_moving() || (A.screen == SC_LESSON && A.lecture && !A.lec_paused);
 }
 
 // The figure again and nothing else, over what is there (nothing is
@@ -514,7 +560,7 @@ void lv_fig_part(ld_page_t *p) {
 }
 
 bool la_draw_figure(ld_page_t *p, int *x, int *y, int *w, int *h) {
-	if (!la_animating()) return false;
+	if (!fig_moving()) return false;
 	A.fig_need = true;
 	// only what shows between the header and the footer
 	int y0 = A.fig_y, y1 = A.fig_y + A.fig_h;
@@ -638,11 +684,19 @@ static void lc_forget(void);
 // keys (1-6, Up/Down, Enter), if it is a choice. A typed box later in the
 // step used to take the keyboard first, and the choice above it could
 // then not be answered by keys at all.
+// a check that is a step of a worked example not revealed yet
+static bool hidden_check(int ci) {
+	if (A.review) return false;
+	for (int j = 0; j < (int)sizeof A.ex_check; j++)
+		if (A.ex_check[j] == ci + 1) return j >= A.example_shown;
+	return false;
+}
+
 static void give_keyboard(void) {
 	A.typing = -1;
 	if (A.browsing && !A.review) return;		// nothing to type
 	for (int i = 0; i < A.nchecks; i++)
-		if (!A.checks[i].answered) {
+		if (!A.checks[i].answered && !hidden_check(i)) {
 			if (A.checks[i].q.kind == LQ_NUMBER || A.checks[i].q.kind == LQ_FRACTION || A.checks[i].q.kind == LQ_TEXT)
 				A.typing = i;
 			return;
@@ -656,20 +710,45 @@ void lv_enter(void) {
 	A.example_shown = 0;
 	A.typing = -1;
 	A.said[0] = 0;
+	memset(A.ex_check, 0, sizeof A.ex_check);
+	A.nsound = 0;
+	A.step_sound = -1;
+	if (LP->play_stop) LP->play_stop();
+	int nex = 0;
 	const lf_step_t *s = cur();
 	for (int i = s->first; i < s->first + s->count; i++) {
 		const lf_block_t *b = &A.les->blocks[i];
 		if (b->kind != LB_DATA) continue;
 		for (lx_node_t *f = b->forms->head; f; f = f->next) {
 			if (!strcmp(b->name, "check")) add_check(f);
+			else if (!strcmp(b->name, "example") && lx_is_form(f, "example")) {
+				// a step of a worked example may be a question: the learner does that step
+				int n = lx_count(f, "step");
+				for (int j = 0; j < n; j++, nex++) {
+					lx_node_t *in = lx_nth(lx_find_nth(f, "step", j), 1);
+					if (in && !lx_is_str(in) && nex < (int)sizeof A.ex_check) {
+						int before = A.nchecks;
+						add_check(in);
+						if (A.nchecks > before) A.ex_check[nex] = (int8_t)(before + 1);
+					}
+				}
+			}
 			else if (!strcmp(b->name, "try")) {
 				lx_node_t *ch = lx_find(f, "check");
 				if (ch && lx_nth(ch, 1)) add_check(lx_nth(ch, 1));
-			} else if (!strcmp(b->name, "say") && lx_is_str(lx_nth(f, 1))) {
+			} else if (!strcmp(b->name, "cards") && lx_is_form(f, "card")) {
+				sound_add(f);
+			} else if (!strcmp(b->name, "listen") && lx_is_form(f, "listen")) {
+				int si = sound_add(f);
+				if (A.step_sound < 0) A.step_sound = si;
+			} else if (!strcmp(b->name, "say") && lx_is_str(lx_nth(f, 1)) && !A.lecture) {
 				LP->speak(lx_nth(f, 1)->text);
 			}
 		}
 	}
+	// a listening question's clip (or a listen block's) plays as the step opens
+	for (int i = 0; i < A.nchecks && A.step_sound < 0; i++) if (A.checks[i].sound >= 0) A.step_sound = A.checks[i].sound;
+	if (A.step_sound >= 0 && !A.lecture) play_sound(A.step_sound);
 	give_keyboard();
 	fig_enter();
 	A.dirty = true;
@@ -683,6 +762,7 @@ typedef struct {
 	int			check;		// the next check's index
 	int			view0, view1;	// the visible band, page y
 	int			ex_before;	// steps of the step's earlier worked examples
+	int			para;		// a lecture: its paragraphs so far
 } ctx_t;
 
 static bool visible(const ctx_t *c, int y, int h) { return y + h > c->view0 && y < c->view1; }
@@ -723,6 +803,7 @@ static uint32_t lc_key(void) {
 	h = mix(h, (uint32_t)A.w);
 	h = mix(h, (uint32_t)A.h);
 	h = mix(h, (uint32_t)A.example_shown);
+	h = mix(h, A.lecture ? 0x1ec0u + (uint32_t)A.lec_para : 0u);
 	h = mix(h, A.browsing ? 0x5eadu : 0u);
 	h = mix(h, A.review ? 1u + (uint32_t)A.rv_pos * 7u + (uint32_t)(A.rv_then + 1) * 131u : 0u);
 	h = mix(h, (uint32_t)A.nchecks);
@@ -778,6 +859,12 @@ static int words(ctx_t *c, int y, const char *text, const zc_font_t *f, const zc
 	return y + LT.height;
 }
 
+// a speaker to press (or F6) for clip i; its width
+static int sound_button(ctx_t *c, int x, int y, int i) {
+	if (c->p && visible(c, y, 16)) { ld_speaker(c->p, x, y + 1, LD_INK); hot(c, x - 2, y - 1, 20, 18, A_SOUND, i); }
+	return 22;
+}
+
 static int body(ctx_t *c, int y, const char *text, int indent) {
 	return words(c, y, text, &LDF.body, &LDF.body_b, 16, 3, indent);
 }
@@ -787,6 +874,7 @@ static int small(ctx_t *c, int y, const char *text, int indent) {
 }
 
 static bool saying;		// the step's words are being gathered (measuring it)
+static int lec_said_y1;		// a lecture: where the paragraph being said ends (measured, from the top)
 
 static void say_add(const char *t) {
 	if (!saying) return;
@@ -892,6 +980,12 @@ static int question(ctx_t *c, int y, int ci) {
 	ld_style_t f5 = ld_st(&LDF.f5, 0), s6 = ld_st(&LDF.f6, 0), bb = ld_st(&LDF.body_b, 0);
 	if (c->p && visible(c, y, 10)) ld_textz(c->p, &f5, c->x, y + 8, "CHECK", LD_INK);
 	y += 14;
+	if (k->sound >= 0) {
+		// a listening question: its clip, to hear again
+		int w = sound_button(c, c->x, y, k->sound);
+		if (c->p && visible(c, y, 16)) ld_textz(c->p, &s6, c->x + w, y + 12, "Listen (F6)", LD_INK);
+		y += 22;
+	}
 	// the question: its strings and formulas as one line of text
 	char ask[600];
 	int o = 0;
@@ -1159,16 +1253,33 @@ static int example(ctx_t *c, int y, const lx_node_t *f) {
 	int shown = A.example_shown - before;
 	if (shown < 0) shown = 0;
 	if (shown > nsteps) shown = nsteps;
-	for (int i = 0; i < nsteps && i < shown; i++) {
+	bool waiting = false;		// a step that is a question, not answered yet
+	for (int i = 0; i < nsteps; i++) {
 		lx_node_t *s = lx_find_nth(f, "step", i);
 		lx_node_t *in = lx_nth(s, 1);
+		int ci = before + i < (int)sizeof A.ex_check ? A.ex_check[before + i] - 1 : -1;
+		if (i >= shown) {
+			if (ci >= 0) c->check++;		// keeps the later checks' numbers
+			continue;
+		}
 		char num[16];
 		snprintf(num, sizeof num, "%d.", i + 1);
 		if (c->p && visible(c, y, 14)) { ld_style_t sb = ld_st(&LDF.body_b, 0); ld_textz(c->p, &sb, c->x, y + 12, num, LD_INK); }
 		if (in && in->kind == LX_STR) { y = body(c, y, in->text, 24) + 4; say_add(in->text); }
+		else if (ci >= 0) {
+			// the learner does this step: a question, drawn as the step's others are
+			int sx = c->x, sw = c->w;
+			c->x += 24;
+			c->w -= 24;
+			y = question(c, y, c->check++) + 4;
+			c->x = sx;
+			c->w = sw;
+			if (!A.browsing && !A.checks[ci].answered && !A.checks[ci].skipped) waiting = true;
+		}
 	}
 	if (shown < nsteps) {
 		if (A.example_shown < before) return y;		// a later one: its turn comes
+		if (waiting) return y;						// the question first
 		if (c->p && visible(c, y, 22)) {
 			int idx = A.nhot;
 			hot(c, c->x, y, 150, 22, A_EXAMPLE, 0);
@@ -1195,6 +1306,7 @@ static int data_block(ctx_t *c, int y, const lf_block_t *b) {
 			say_add(lx_nth(f, 2)->text);
 			continue;
 		}
+		if (!strcmp(n, "say") && A.lecture) continue;		// a lecture's: what is spoken for the paragraph above
 		if (!strcmp(n, "say") && lx_is_str(lx_nth(f, 1))) {
 			if (c->p && visible(c, y, 14)) { ld_speaker(c->p, c->x, y + 1, LD_INK); hot(c, c->x, y, 16, 16, A_SAY, 0); }
 			y = body(c, y, lx_nth(f, 1)->text, 22) + GAP;
@@ -1210,6 +1322,16 @@ static int data_block(ctx_t *c, int y, const lf_block_t *b) {
 			continue;
 		}
 		if (!strcmp(n, "example") && lx_is_form(f, "example")) { y = example(c, y, f) + GAP; continue; }
+		if (!strcmp(n, "listen") && lx_is_form(f, "listen")) {
+			// a clip to hear, and its words (if the step shows them)
+			int si = sound_index(f);
+			if (si >= 0) sound_button(c, c->x, y, si);
+			const char *words_shown = lx_nth(f, 2) && lx_is_str(lx_nth(f, 2)) ? lx_nth(f, 2)->text : "Listen (F6)";
+			char t[200];
+			snprintf(t, sizeof t, "**%s**", words_shown);
+			y = body(c, y, t, 24) + GAP;
+			continue;
+		}
 		if (!strcmp(n, "cards") && lx_is_form(f, "card")) {
 			if (f == b->forms->head) {
 				if (c->p && visible(c, y, 12)) { ld_style_t f5 = ld_st(&LDF.f5, 0); ld_textz(c->p, &f5, c->x, y + 8, "TO REMEMBER", LD_INK); }
@@ -1218,7 +1340,9 @@ static int data_block(ctx_t *c, int y, const lf_block_t *b) {
 			char t[300];
 			snprintf(t, sizeof t, "**%s** -- %s", lx_nth(f, 1) && lx_nth(f, 1)->text ? lx_nth(f, 1)->text : "",
 				lx_nth(f, 2) && lx_nth(f, 2)->text ? lx_nth(f, 2)->text : "");
-			y = body(c, y, t, 0) + 4;
+			int si = sound_index(f);
+			if (si >= 0) { sound_button(c, c->x, y, si); y = body(c, y, t, 24) + 4; }
+			else y = body(c, y, t, 0) + 4;
 			if (!f->next) y += GAP;
 			continue;
 		}
@@ -1244,9 +1368,74 @@ static int data_block(ctx_t *c, int y, const lf_block_t *b) {
 	return y;
 }
 
+// -- pictures (docs/learn_format.md, "Pictures"): ![words](file.png)
+// is drawn from file.lpi beside it, one bit, made by tools/learn/pics.py --
+
+typedef struct { char src[LF_PATH]; int w, h, wpl; uint32_t *bits; } lpic_t;
+static lpic_t pics[4];
+static int pic_next;
+
+static const lpic_t *pic_get(const char *src) {
+	if (!src || !fig_course) return NULL;
+	for (int i = 0; i < 4; i++) if (pics[i].bits && !strcmp(pics[i].src, src)) return &pics[i];
+	char path[LF_PATH + 200];
+	int n = snprintf(path, sizeof path, "%s/%s", fig_course, src);
+	char *dot = strrchr(path, '.'), *sl = strrchr(path, '/');
+	if (dot && (!sl || dot > sl)) n = (int)(dot - path);
+	snprintf(path + n, sizeof path - (size_t)n, ".lpi");
+	static uint8_t hdr[8];
+	int w, h;
+	if (LP->read_at(path, 0, (char *)hdr, 8) != 8 || !lpic_size(hdr, 8, &w, &h)) return NULL;
+	long cap = 8 + (long)h * (((w + 7) / 8) * 2 + 2);		// (at worst PackBits adds a byte in 128)
+	uint8_t *f = malloc((size_t)cap);
+	lpic_t *pc = &pics[pic_next];
+	pic_next = (pic_next + 1) % 4;
+	free(pc->bits);
+	pc->bits = NULL;
+	if (!f) return NULL;
+	long got = LP->read_at(path, 0, (char *)f, cap);
+	int wpl = (w + 31) / 32;
+	uint32_t *bits = malloc((size_t)wpl * 4 * (size_t)h);
+	if (got < 8 || !bits || !lpic_decode(f, got, bits, wpl)) { free(f); free(bits); return NULL; }
+	free(f);
+	snprintf(pc->src, sizeof pc->src, "%s", src);
+	pc->w = w; pc->h = h; pc->wpl = wpl; pc->bits = bits;
+	return pc;
+}
+
+// the picture into (x, y, w, h), nearest pixel; its dark parts unlit where ink is light
+static void pic_draw(ld_page_t *p, const lpic_t *pc, int x, int y, int w, int h) {
+	static uint32_t row[128];
+	int wpl = (w + 31) / 32;
+	if (wpl > 128) return;
+	for (int dy = 0; dy < h; dy++) {
+		int sy = (int)((long)dy * pc->h / h);
+		const uint32_t *s = pc->bits + (long)sy * pc->wpl;
+		memset(row, 0, (size_t)wpl * 4);
+		for (int dx = 0; dx < w; dx++) {
+			int sx = (int)((long)dx * pc->w / w);
+			bool dark = (s[sx >> 5] >> (sx & 31)) & 1;
+			if (dark != la_ink_light) row[dx >> 5] |= 1u << (dx & 31);
+		}
+		ld_blit(p, row, wpl, 0, 0, x, y + dy, w, 1, LD_ROP_COPY);
+	}
+}
+
 static int block(ctx_t *c, int y, const lf_block_t *b) {
 	switch (b->kind) {
-	case LB_PARA: say_add(b->text); return body(c, y, b->text, 0) + GAP;
+	case LB_PARA: {
+		if (!A.lecture) { say_add(b->text); return body(c, y, b->text, 0) + GAP; }
+		// a lecture: the paragraphs said so far, the one being said marked
+		int i = c->para++;
+		// the one before it too (more on a tall window): the picture stays in view
+		int keep = A.h >= 900 ? 3 : A.h >= 640 ? 2 : 1;
+		if (i > A.lec_para || i < A.lec_para - keep) return y;
+		int ny = body(c, y, b->text, 0);
+		if (i == A.lec_para && c->p && visible(c, y, ny - y)) ld_fill(c->p, c->x - 12, y + 3, 3, ny - y - 2, LD_INK);
+		if (i == A.lec_para && !c->p) lec_said_y1 = ny;		// (measuring: the view follows it)
+		say_add(b->text);
+		return ny + GAP;
+	}
 	case LB_HEAD:
 		say_add(b->text);
 		if (b->level == 2) return words(c, y, b->text, &LDF.serif_b, &LDF.serif_b, 21, 2, 0) + GAP + 4;
@@ -1304,15 +1493,33 @@ static int block(ctx_t *c, int y, const lf_block_t *b) {
 		return y + h + GAP;
 	}
 	case LB_IMAGE: {
-		int h = 80;
-		if (c->p && visible(c, y, h)) {
-			ld_frame(c->p, c->x, y, c->w, h, 1, LD_INK);
-			ld_style_t st = ld_st(&LDF.small, 0);
-			char t[120];
-			snprintf(t, sizeof t, "[picture: %s]", b->text);
-			ld_text_c(c->p, &st, c->x + c->w / 2, y + h / 2 + 4, t, LD_INK);
+		const lpic_t *pc = pic_get(b->src);
+		if (!pc) {
+			int h = 80;
+			if (c->p && visible(c, y, h)) {
+				ld_frame(c->p, c->x, y, c->w, h, 1, LD_INK);
+				ld_style_t st = ld_st(&LDF.small, 0);
+				char t[120];
+				snprintf(t, sizeof t, "[picture: %s]", b->text);
+				ld_text_c(c->p, &st, c->x + c->w / 2, y + h / 2 + 4, t, LD_INK);
+			}
+			return y + h + GAP;
 		}
-		return y + h + GAP;
+		// as big as it was made, or the column: whole pixels, never stretched
+		int tw = pc->w, th = pc->h;
+		if (tw > c->w) { th = (int)((long)th * c->w / tw); tw = c->w; }
+		int maxh = A.h - HDR - FOOT - 60;
+		if (th > maxh && maxh > 40) { tw = (int)((long)tw * maxh / th); th = maxh; }
+		int px = c->x + (c->w - tw) / 2;
+		if (c->p && visible(c, y, th)) pic_draw(c->p, pc, px, y, tw, th);
+		y += th + 4;
+		if (b->text && b->text[0]) {
+			ld_style_t st = ld_st(&LDF.small, 0);
+			if (c->p && visible(c, y, 14)) ld_text_c(c->p, &st, c->x + c->w / 2, y + 11, b->text, LD_INK);
+			y += 16;
+			say_add(b->text);
+		}
+		return y + GAP;
 	}
 	case LB_DATA: return data_block(c, y, b);
 	case LB_FIGURE: return y;		// in the pane
@@ -1337,9 +1544,21 @@ static int layout_step(ld_page_t *p, int top, bool *pane_beside) {
 	bool fig = has_figure();
 	int pw = PANE_W, ph = PANE_H;
 	bool beside = fig && A.w >= 2 * 24 + 260 + pw;
+	if (A.lecture && fig) {
+		// a lecture's figure is the picture: above its words, as big as leaves them room
+		beside = false;
+		pw = A.w - 48 < 640 ? A.w - 48 : 640;
+		int room = A.h - HDR - FOOT - 24 - 160;
+		if (pw * 3 / 4 > room) pw = room * 4 / 3;
+		if (pw < PANE_W) pw = A.w - 48 < PANE_W ? A.w - 48 : PANE_W;
+		ph = pw * 3 / 4;
+		if (p) draw_pane(p, (A.w - pw) / 2, top, pw, ph);
+		top += 0;
+	}
 	*pane_beside = beside;
 	int y = top;
-	if (fig && !beside) {
+	if (A.lecture && fig) y += ph + 14;
+	if (fig && !beside && !A.lecture) {
 		if (A.w - 48 < pw) { pw = A.w - 48; ph = pw * 3 / 4; }
 		if (p) draw_pane(p, (A.w - pw) / 2, y, pw, ph);
 		y += ph + pane_extra() + 14;
@@ -1347,6 +1566,7 @@ static int layout_step(ld_page_t *p, int top, bool *pane_beside) {
 	c.x = 24;
 	c.w = beside ? A.w - 24 - pw - 24 - 16 : A.w - 48;
 	if (!beside && c.w > 640) c.w = 640;
+	if (A.lecture) c.x = (A.w - c.w) / 2;		// under the picture
 	const lf_step_t *s = cur();
 	// with the layout kept, a block outside what is being drawn is passed over
 	bool kept = p && LC.ok;
@@ -1360,7 +1580,7 @@ static int layout_step(ld_page_t *p, int top, bool *pane_beside) {
 		char t[180];
 		snprintf(t, sizeof t, "From the lesson \"%s\"", A.rv_from);
 		y = words(&c, y, t, &LDF.small, &LDF.small_b, 13, 1, 0) + 12;
-	} else if (A.step == 0 && A.les->title) {
+	} else if (A.step == 0 && A.les->title && !A.lecture) {
 		// the first step opens with the lesson's title
 		y = words(&c, y, A.les->title, &LDF.serif_b, &LDF.serif_b, 24, 2, 0) + 14;
 		say_add(A.les->title);
@@ -1414,7 +1634,11 @@ void lv_draw(ld_page_t *p) {
 	A.fig_shown = false;
 	nstep_links = 0;
 	if (A.review) la_frame(p, A.crumb, A.rv_pos, A.rv_n);
-	else la_frame(p, A.crumb, A.step, A.les->nsteps);
+	else if (A.lecture) {
+		char cr[240];
+		snprintf(cr, sizeof cr, "%s  >  lecture", A.crumb);
+		la_frame(p, cr, A.step, A.les->nsteps);
+	} else la_frame(p, A.crumb, A.step, A.les->nsteps);
 	bool beside;
 	int view_h = A.h - HDR - FOOT - 1;
 	// measure (unless the layout is kept), clamp the scroll, then draw clipped to the view
@@ -1429,6 +1653,8 @@ void lv_draw(ld_page_t *p) {
 	}
 	A.step_height = LC.height + 16;
 	int max = A.step_height - view_h;
+	// a lecture: the view follows the paragraph being said
+	if (A.lecture && lec_said_y1 + 24 > A.scroll + view_h) A.scroll = lec_said_y1 + 24 - view_h;
 	if (A.scroll > max) A.scroll = max;
 	if (A.scroll < 0) A.scroll = 0;
 	ld_clip_t was = ld_clip_push(p, 0, HDR + 1, A.w, A.h - FOOT);
@@ -1436,12 +1662,20 @@ void lv_draw(ld_page_t *p) {
 	LC.ok = true;		// (its targets are known now too)
 	ld_clip_pop(p, was);
 	scrollbar(p);		// where the view is in the step
+	if (A.lecture) {
+		la_footer(p, A.lec_paused ? "Space|play;Left/Right|scene;S|voice;P|practice;Esc|leave" :
+			A.lec_quiet ? "Space|pause;Left/Right|scene;S|voice on;P|practice;Esc|leave" :
+			"Space|pause;Left/Right|scene;S|voice off;P|practice;Esc|leave",
+			A.lec_mode == LA_LEC_ONLY ? "Done  >" : "Practice  >", A_NEXT);
+		return;
+	}
 	bool last = A.review ? A.rv_pos == A.rv_n - 1 : A.step == A.les->nsteps - 1;
 	const char *btn = !lv_ready() ? NULL : (A.scroll < max ? "More  v" : last ? "Finish" : "Next  >");
 	const char *keys = A.review ? (A.rv_then >= 0 ? "1-6|choose;Enter|check;F5|hint;F8|skip;Esc|skip to the lesson" :
 		"1-6|choose;Enter|check;F5|hint;F8|skip;F7|mistake;Esc|stop") :
 		A.nchecks && A.typing >= 0 && !A.checks[A.typing].answered ? "Enter|check;F5|hint;F8|skip;F6|say;F7|mistake;Esc|leave" :
 		A.nchecks ? "1-6|choose;Enter|check;F5|hint;F8|skip;F6|say;F7|mistake;Esc|leave" :
+		A.has_lecture ? "Space|next;Bksp|back;L|lecture;F6|say;F7|mistake;Esc|leave" :
 		"Space|next;Bksp|back;F6|say;F7|mistake;Esc|leave";
 	bool folds = false;		// browsing: a question with mistakes or hints to open
 	for (int i = 0; i < A.nchecks; i++) if (mistakes_count(&A.checks[i].q)) folds = true;
@@ -1577,6 +1811,9 @@ static void check_typed(int ci) {
 }
 
 static void speak_step(void) {
+	// a step with a clip to hear: F6 plays it again; otherwise its words are read
+	if (A.step_sound >= 0 && play_sound(A.step_sound)) return;
+	if (A.nsound && play_sound(0)) return;
 	if (A.said[0]) LP->speak(A.said);
 }
 
@@ -1598,7 +1835,7 @@ static void leave(void) {
 
 // the first question of the step that is not answered yet
 static int open_check(void) {
-	for (int i = 0; i < A.nchecks; i++) if (!A.checks[i].answered) return i;
+	for (int i = 0; i < A.nchecks; i++) if (!A.checks[i].answered && !hidden_check(i)) return i;
 	return -1;
 }
 
@@ -1635,9 +1872,175 @@ static bool type_key(la_check_t *k, uint32_t key) {
 	return false;
 }
 
+// -- the lecture (docs/learn.md, "Lectures") --
+//
+// The lesson's "# Lecture" is A.les while it plays, its scenes the
+// steps; each scene's paragraphs are said one after another (shown as
+// they are said), its figure sees which one with (said).
+
+static int lec_paras(void) {
+	int n = 0;
+	const lf_step_t *s = cur();
+	for (int i = s->first; i < s->first + s->count; i++) if (A.les->blocks[i].kind == LB_PARA) n++;
+	return n;
+}
+
+// paragraph i's words to speak: its `say` block if one follows it, else its words
+static void lec_text(int i, char *out, int cap) {
+	out[0] = 0;
+	const lf_step_t *s = cur();
+	int n = 0;
+	for (int k = s->first; k < s->first + s->count; k++) {
+		const lf_block_t *b = &A.les->blocks[k];
+		if (b->kind != LB_PARA || n++ != i) continue;
+		for (int j = k + 1; j < s->first + s->count; j++) {
+			const lf_block_t *nb = &A.les->blocks[j];
+			if (nb->kind == LB_FIGURE) continue;
+			if (nb->kind == LB_DATA && !strcmp(nb->name, "say") && nb->forms && nb->forms->head &&
+				lx_is_str(lx_nth(nb->forms->head, 1))) {
+				snprintf(out, (size_t)cap, "%s", lx_nth(nb->forms->head, 1)->text);
+				return;
+			}
+			break;
+		}
+		lt_plain(&A.scratch, b->text, out, cap);
+		return;
+	}
+}
+
+static void lec_say(void) {
+	uint32_t now = LP->ms();
+	A.lec_gap = 0;
+	A.lec_speaking = false;
+	if (A.lec_paused) return;
+	static char t[1024];
+	lec_text(A.lec_para, t, sizeof t);
+	int words = 1;
+	for (const char *q = t; *q; q++) if (*q == ' ' && q[1] && q[1] != ' ') words++;
+	uint32_t ms = (uint32_t)words * 1000u * 10u / 26u;		// reading pace: 2.6 words a second
+	A.lec_read = now + (ms < 2500u ? 2500u : ms);
+	A.lec_early = now + (uint32_t)words * 120u;				// faster than any voice speaks
+	if (!A.lec_quiet && LP->speaking && t[0]) LP->speak(t);
+	// (no voice on this machine: nothing is being said, so reading pace)
+	if (!A.lec_quiet && LP->speaking && t[0] && LP->speaking()) {
+		A.lec_speaking = true;
+		A.lec_due = now + 4000u + (uint32_t)words * 700u;		// at the latest
+	} else {
+		if (LP->speak_stop) LP->speak_stop();
+		A.lec_due = A.lec_read;
+	}
+}
+
+static void lec_scene(int s) {
+	A.step = s;
+	A.lec_para = 0;
+	A.scroll = 0;
+	lv_enter();
+	A.lec_npara = lec_paras();
+	lg_set_said(0);
+	lec_say();
+	A.dirty = true;
+}
+
+static void lec_start(int scene) {
+	if (!A.has_lecture) return;
+	A.lecture = true;
+	A.les = A.lec;
+	A.lec_paused = false;
+	A.status[0] = 0;
+	lec_scene(scene);
+}
+
+// the lecture stops: the lesson is A.les again (at its first step)
+static void lec_off(void) {
+	if (!A.lecture) return;
+	A.lecture = false;
+	A.les = A.les_main;
+	A.step = 0;
+	A.scroll = 0;
+	if (LP->speak_stop) LP->speak_stop();
+}
+
+// the lecture is over or passed over: the practice, or (lectures only) the lesson ends
+static void lec_finish(void) {
+	lec_off();
+	if (A.lec_mode == LA_LEC_ONLY) {
+		uint32_t secs = (LP->ms() - A.started_ms) / 1000;
+		if (!ls_browsed(A.lesson_id, secs))
+			snprintf(A.status, sizeof A.status, "Your progress could not be saved: is the card or stick full?");
+		la_go(SC_DONE);
+		return;
+	}
+	lv_enter();
+	snprintf(A.status, sizeof A.status, "Now the practice: the lesson's steps and questions (L: the lecture again).");
+	A.dirty = true;
+}
+
+static void lec_next(void) {
+	if (A.lec_para + 1 < A.lec_npara) {
+		A.lec_para++;
+		lg_set_said(A.lec_para);
+		A.fig_need = true;
+		lec_say();
+		A.dirty = true;
+	} else if (A.step + 1 < A.les->nsteps) lec_scene(A.step + 1);
+	else lec_finish();
+}
+
+bool la_tick(void) {
+	if (A.screen != SC_LESSON || !A.lecture || A.lec_paused) return false;
+	uint32_t now = LP->ms();
+	if (A.lec_speaking) {
+		if (!A.lec_gap) {
+			if (LP->speaking() && (int32_t)(now - A.lec_due) < 0) return false;
+			if ((int32_t)(now - A.lec_early) < 0) {
+				// done at once: the voice said nothing (a browser without voices): reading pace
+				A.lec_speaking = false;
+				A.lec_due = A.lec_read;
+				return false;
+			}
+			A.lec_gap = now + 500;		// a breath between paragraphs
+			return false;
+		}
+		if ((int32_t)(now - A.lec_gap) < 0) return false;
+	} else if ((int32_t)(now - A.lec_due) < 0) return false;
+	lec_next();
+	return true;
+}
+
+static bool lec_key(uint32_t key) {
+	if (key == ' ') {
+		A.lec_paused = !A.lec_paused;
+		if (A.lec_paused) { if (LP->speak_stop) LP->speak_stop(); A.lec_speaking = false; }
+		else lec_say();
+		A.dirty = true;
+		return true;
+	}
+	if (key == Z_KEY_RIGHT || key == Z_KEY_PAGEDOWN) {
+		if (A.step + 1 < A.les->nsteps) lec_scene(A.step + 1); else lec_finish();
+		return true;
+	}
+	if (key == Z_KEY_LEFT || key == Z_KEY_PAGEUP) {
+		lec_scene(A.lec_para > 0 || A.step == 0 ? A.step : A.step - 1);
+		return true;
+	}
+	if (key == 's' || key == 'S') { A.lec_quiet = !A.lec_quiet; lec_say(); A.dirty = true; return true; }
+	if (key == 'p' || key == 'P' || key == K_ENTER) { lec_finish(); return true; }
+	if (key == K_ESC) { lec_off(); lv_enter(); leave(); return true; }
+	if (key == Z_KEY_UP || key == Z_KEY_DOWN) return lv_wheel(key == Z_KEY_UP ? 1 : -1);
+	if (key == Z_KEY_F7) { report(); return true; }
+	return false;
+}
+
 bool lv_key(uint32_t key, uint8_t mods) {
 	(void)mods;
 	if (A.review && A.rv_done) return rv_done_key(key);
+	if (A.lecture && !A.review) return lec_key(key);
+	// L: the lesson's lecture (again), when nothing is being typed
+	if ((key == 'l' || key == 'L') && A.has_lecture && !A.review && (A.typing < 0 || A.checks[A.typing].answered)) {
+		lec_start(0);
+		return true;
+	}
 	// F5-F7 work everywhere in a lesson, a typed answer's box too, where
 	// H, S and M are letters of the answer
 	if (key == Z_KEY_F5 && A.browsing && !A.review) { lv_hot(A_MISTAKES, -1); return true; }
@@ -1714,7 +2117,13 @@ bool lv_key(uint32_t key, uint8_t mods) {
 				if (lx_is_form(f, "example")) total += lx_count(f, "step");
 		}
 		if (A.example_shown < total) {
+			// a revealed step that is a question is answered (or skipped, F8) first
+			for (int i = 0; i < A.example_shown && i < (int)sizeof A.ex_check; i++) {
+				int ci = A.ex_check[i] - 1;
+				if (ci >= 0 && !A.browsing && !A.checks[ci].answered && !A.checks[ci].skipped) return true;
+			}
 			A.example_shown++;
+			give_keyboard();		// the step revealed may be a question
 			return true;
 		}
 		next_step();
@@ -1848,6 +2257,7 @@ bool lv_hot(int action, int arg) {
 	switch (action) {
 	case A_NEXT:
 		if (A.screen == SC_DONE) return lv_done_key(K_ENTER);
+		if (A.lecture) return lv_key('p', 0);
 		if (A.review && A.rv_done) return rv_done_key(K_ENTER);
 		next_step();
 		return true;
@@ -1864,7 +2274,8 @@ bool lv_hot(int action, int arg) {
 	case A_FIELD: A.typing = arg; return true;
 	case A_HINT: if (A.checks[arg].hints_shown < A.checks[arg].q.nhints) A.checks[arg].hints_shown++; return true;
 	case A_SAY: speak_step(); return true;
-	case A_EXAMPLE: A.example_shown++; return true;
+	case A_SOUND: play_sound(arg); return true;
+	case A_EXAMPLE: A.example_shown++; give_keyboard(); return true;
 	case A_TRY: {
 		const lf_step_t *s = cur();
 		for (int i = s->first; i < s->first + s->count; i++) {
@@ -2036,6 +2447,7 @@ static bool rv_load(void) {
 }
 
 bool lv_review_start(const char *course, int max, int then_lesson) {
+	lec_off();
 	if (max > (int)(sizeof A.rv_idx / sizeof A.rv_idx[0])) max = (int)(sizeof A.rv_idx / sizeof A.rv_idx[0]);
 	A.rv_n = lr_due(A.rv_idx, max, course);
 	if (!A.rv_n) return false;

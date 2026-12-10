@@ -93,7 +93,13 @@ static void load_lib(const char *course) {
 	lib_dir(dir);
 }
 
+static bool trying;			// a first run: a problem is only noted (out of memory: run again on a fresh Scheme)
+static bool tried_unfit;
+
 static int fig_problem(lc_ctx_t *c, int level, const char *file, int line, const char *what, const char *why) {
+	if (trying) {
+		if (strstr(why, "heap") || strstr(why, "memory") || strstr(why, "protect stack")) { tried_unfit = true; return level == LC_ERROR; }
+	}
 	char m[300];
 	snprintf(m, sizeof m, "figure%s%s: %s", what[0] ? ", " : "", what, why);
 	if (level == LC_WARN) c->warnings++;
@@ -101,7 +107,25 @@ static int fig_problem(lc_ctx_t *c, int level, const char *file, int line, const
 	return level == LC_ERROR;
 }
 
+// a lecture scene's figure: its paragraphs, for (said) (lcheck.h)
+static int said_n;
+static void set_said(int n) { said_n = n; lg_set_said(0); }
+
+static int run_figure_once(lc_ctx_t *c, const char *course, const char *src, const char *file, int line);
+
+// Scheme's heap is shared from figure to figure until it is started
+// again (lfig.c, every 16): a figure that runs out of it is run again on
+// a fresh one, as learn's next figure would be, before it counts.
 static int run_figure(lc_ctx_t *c, const char *course, const char *src, const char *file, int line) {
+	trying = true;
+	tried_unfit = false;
+	int e = run_figure_once(c, course, src, file, line);
+	trying = false;
+	if (!tried_unfit) return e;
+	return run_figure_once(c, course, src, file, line);
+}
+
+static int run_figure_once(lc_ctx_t *c, const char *course, const char *src, const char *file, int line) {
 	load_lib(course);
 	if (!lg_load(lib_len ? lib : NULL, src)) return fig_problem(c, LC_ERROR, file, line, "", LG.err);
 	uint32_t t0 = now_ms();
@@ -121,6 +145,21 @@ static int run_figure(lc_ctx_t *c, const char *course, const char *src, const ch
 			cut |= LG.cut;
 		}
 	}
+	// a lecture's: as each of its scene's paragraphs is said (one load, as learn plays it)
+	for (int k = 1; k < said_n; k++) {
+		lg_set_said(k);
+		for (int i = 0; i < 2; i++) {
+			if (!lg_frame(i ? 1.7 : 0.4 + k, 3000)) {
+				char w[48];
+				snprintf(w, sizeof w, "as paragraph %d is said", k + 1);
+				return errors + fig_problem(c, LC_ERROR, file, line, w, LG.frame_err);
+			}
+			outside |= LG.outside;
+			cut |= LG.cut;
+		}
+	}
+	if (said_n && LG.nctl)
+		errors += fig_problem(c, LC_ERROR, file, line, "", "a lecture's figure has no controls: nobody touches it");
 	// every control at each end (and each choice), the others as they start
 	int nctl = LG.nctl;
 	for (int i = 0; i < nctl; i++) {
@@ -185,6 +224,7 @@ int main(int argc, char **argv) {
 	c.fs = &host_fs;
 	c.report = report;
 	c.run_figure = run_figure;
+	c.set_said = set_said;
 	lg_set_clock(now_ms);
 	static unsigned char mem[2 << 20];
 	c.mem = mem;
@@ -228,9 +268,11 @@ int main(int argc, char **argv) {
 	c.known_courses = (const char *const *)ids;
 	c.nknown = npaths;
 	for (int i = 0; i < npaths; i++) lc_check_course(&c, paths[i]);
+	char lec[80] = "";
+	if (c.lectures) snprintf(lec, sizeof lec, "%d lectures (%d scenes, %d words), ", c.lectures, c.scenes, c.lecture_words);
 	printf("learncheck: %d course%s, %d lessons, %d steps, %d checks, %d cards, %d figures, "
-		"%d words, about %d minutes: %d error%s, %d warning%s\n",
-		npaths, npaths == 1 ? "" : "s", c.lessons, c.steps, c.checks, c.cards, c.figures, c.words,
+		"%d words, %sabout %d minutes: %d error%s, %d warning%s\n",
+		npaths, npaths == 1 ? "" : "s", c.lessons, c.steps, c.checks, c.cards, c.figures, c.words, lec,
 		c.minutes, c.errors, c.errors == 1 ? "" : "s", c.warnings, c.warnings == 1 ? "" : "s");
 	return c.errors ? 1 : 0;
 }

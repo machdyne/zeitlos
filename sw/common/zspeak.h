@@ -78,6 +78,9 @@ bool z_speak_mark(const char *text, uint32_t len, uint32_t flags, uint16_t mark)
 // Z_TTS_UTTER_MAX.
 bool z_speak_static(const char *text, uint32_t flags);
 
+// The same, told when it has been spoken (as z_speak_mark()).
+bool z_speak_static_mark(const char *text, uint32_t flags, uint16_t mark);
+
 // Stop speaking, discard the queue.
 void z_speak_stop(void);
 

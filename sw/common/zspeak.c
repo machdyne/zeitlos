@@ -201,6 +201,19 @@ bool z_speak_static(const char *text, uint32_t flags) {
 
 }
 
+bool z_speak_static_mark(const char *text, uint32_t flags, uint16_t mark) {
+
+	if (!zs_resolve()) return false;
+	if (!text) return false;
+
+	z_obj_t obj;
+	obj.type = Z_STR;
+	obj.val.str = (char *)text;
+
+	return zs_send(Z_TTS_SAY, Z_TTS_TAG(flags, mark), obj);
+
+}
+
 void z_speak_stop(void) {
 	zs_send(Z_TTS_STOP, 0, z_obj_none());
 }

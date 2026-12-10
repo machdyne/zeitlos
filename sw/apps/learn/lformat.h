@@ -77,6 +77,8 @@ typedef struct {
 	int			nblocks;
 	lf_step_t	steps[LF_MAX_STEPS];
 	int			nsteps;
+	int			lecture_at;		// "# Lecture": where it starts in the file (bytes), 0 if none
+	uint16_t	lecture_line;
 } lf_lesson_t;
 
 // Data blocks learn knows; any other fence is code, shown as written.
@@ -87,6 +89,12 @@ bool lf_is_data_block(const char *name);
 // closed, too many blocks); the finer rules are learncheck's.
 bool lf_lesson_parse(lx_arena_t *a, const char *text, long len, lf_lesson_t *out,
 	char *err, int errcap);
+
+// The lesson's lecture (docs/learn.md, "Lectures"): the part of the
+// file from its "# Lecture" line, read as a lesson is -- its steps are
+// the lecture's scenes. False if the lesson has none or it does not read.
+bool lf_lecture_parse(lx_arena_t *a, const char *text, long len, const lf_lesson_t *les,
+	lf_lesson_t *out, char *err, int errcap);
 
 // -- inline Markdown --
 

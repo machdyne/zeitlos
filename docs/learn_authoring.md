@@ -117,6 +117,28 @@ The format does not force this shape, but every lesson should have it:
 | practice | three to six questions, mixed in difficulty | `check` |
 | close | one sentence: what was learned | the last step |
 
+### The lecture
+
+Every lesson has a lecture (`# Lecture` at its end,
+[learn_format.md](learn_format.md#a-lecture)): 3-8 minutes, 500-900
+words said, 8-14 scenes. It is what a good teacher would say before
+the practice: the whole of the lesson and more -- why it is so, how the
+ideas connect, the mistake people make, one example worked slowly,
+where it shows up in the world. The lesson's steps then become the
+practice, met by someone who already knows something and wants to
+test it.
+
+- **Write for the ear**: short sentences, one idea each, numbers said
+  the way people say them; a formula's paragraph has a `say` block.
+- **A figure a scene**, and let it move with what is said: show the
+  next part with `(said)`, run the motion at its real speed, sweep a
+  quantity while the voice explains it. No controls.
+- **Every claim sourced**, as in the lesson: the fact-checker reads
+  the lecture too.
+- `tools/learn/preview` draws each scene as it is when its last
+  paragraph is said (`NN-LSS.png`); learncheck runs each figure with
+  each paragraph.
+
 ### Questions
 
 - **Ask for retrieval, not recognition, where you can.** A typed

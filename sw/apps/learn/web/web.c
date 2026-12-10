@@ -46,6 +46,12 @@ EM_JS(void, web_say, (const char *text), {
 	} catch (e) { }
 });
 
+EM_JS(int, js_speaking, (void), {
+	try { return speechSynthesis.speaking || speechSynthesis.pending ? 1 : 0; } catch (e) { return 0; }
+});
+
+bool web_speaking(void) { return js_speaking() != 0; }
+
 EM_JS(void, web_hush, (void), {
 	try { speechSynthesis.cancel(); } catch (e) { }
 });

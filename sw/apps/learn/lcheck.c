@@ -11,6 +11,8 @@
 #include <math.h>
 
 #include "lcheck.h"
+#include "lsound.h"
+#include "lpic.h"
 #include "lmath.h"
 #include "../../common/zutf8.h"
 
@@ -287,11 +289,35 @@ static const char *const try_apps[] = {
 	"cal", "clock", "midi", "track", "play", NULL
 };
 
+// (sound "file"): a clip in the course, a WAV learn plays (lsound.h)
+static void check_sound(cx_t *x, const lx_node_t *f) {
+	lx_node_t *sf = lx_find(f, "sound");
+	if (!sf) return;
+	const char *src = lx_is_str(lx_nth(sf, 1)) ? lx_nth(sf, 1)->text : NULL;
+	if (!src) { ERR(sf->line, "(sound \"file\"): the clip's file, in the course"); return; }
+	if (strstr(src, "..") || src[0] == '/') { ERR(sf->line, "a clip's path is inside the course: %s", src); return; }
+	char p[LF_PATH + 128];
+	snprintf(p, sizeof p, "%s/%s", x->course->m.path, src);
+	static uint8_t buf[1 << 20];
+	long n = x->c->fs->read(x->c->fs->ctx, p, (char *)buf, sizeof buf);
+	lsnd_wav_t w;
+	if (n < 0) ERR(sf->line, "the clip %s is not in the course", src);
+	else if (n >= (long)sizeof buf) ERR(sf->line, "the clip %s is over 1 MB: a minute of 16 kHz 8-bit at most", src);
+	else if (!lsnd_wav(buf, n, &w)) ERR(sf->line, "the clip %s is not a WAV of 8- or 16-bit PCM", src);
+	else if (w.bits != 8 || w.channels != 1) WARN(sf->line, "the clip %s is %d-bit, %d channel%s: learn plays 8-bit mono (tools/learn/voice.py makes them)",
+		src, w.bits, w.channels, w.channels == 1 ? "" : "s");
+}
+
 static void check_block(cx_t *x, const lf_block_t *b, int *steps_with_check) {
 	const char *n = b->name;
 	for (lx_node_t *f = b->forms->head; f; f = f->next) {
 		const char *k = lx_form_name(f);
 		if (!k) { ERR(f->line, "in the %s block: a form like (name ...) was expected", n); continue; }
+		check_sound(x, f);
+		if (!strcmp(n, "listen")) {
+			if (strcmp(k, "listen") || !lx_find(f, "sound")) ERR(f->line, "a listen block holds (listen (sound \"file\") \"its words\")");
+			continue;
+		}
 		if (!strcmp(n, "check")) {
 			if (!is_check_kind(k)) { ERR(f->line, "(%s) is not a kind of check (choice, number, fraction, text, order, match, point)", k); continue; }
 			check_one(x, f);
@@ -420,6 +446,16 @@ static void check_image(cx_t *x, int line, const char *src, const char *media) {
 	if (strstr(src, "..") || src[0] == '/') { ERR(line, "a picture's path is inside the course: %s", src); return; }
 	snprintf(p, sizeof p, "%s/%s", x->course->m.path, src);
 	if (x->c->fs->read(x->c->fs->ctx, p, dummy, sizeof dummy) < 0) ERR(line, "the picture %s is not in the course", src);
+	else {
+		// and as learn draws it: FILE.lpi beside it (tools/learn/pics.py makes it)
+		char *dot = strrchr(p, '.'), *sl = strrchr(p, '/');
+		if (dot && dot > sl) *dot = 0;
+		strncat(p, ".lpi", sizeof p - strlen(p) - 1);
+		static uint8_t hdr[8];
+		int w, h;
+		if (x->c->fs->read(x->c->fs->ctx, p, (char *)hdr, 8) != 8 || !lpic_size(hdr, 8, &w, &h))
+			ERR(line, "the picture %s is not made for learn yet: python3 tools/learn/pics.py on the course", src);
+	}
 	// its source and licence, from media.cfg
 	const char *m = media ? strstr(media, src) : NULL;
 	while (m && !((m == media || m[-1] == '\n') && (m[strlen(src)] == ' ' || m[strlen(src)] == '=')))
@@ -444,6 +480,99 @@ static void check_inline(cx_t *x, const lf_block_t *b) {
 	}
 	x->a->used = mark;
 	glyphs(x, b->line, b->text, (int)strlen(b->text), "text");
+}
+
+// The lesson's lecture (docs/learn.md, "Lectures"): its scenes, their
+// words and figures. Its figures run with (said) at each paragraph.
+static void check_lecture(cx_t *x, const char *buf, long n, const lf_lesson_t *les, int tg, const char *media) {
+	lc_ctx_t *c = x->c;
+	static lf_lesson_t lec;
+	char err[160];
+	if (!lf_lecture_parse(x->a, buf, n, les, &lec, err, sizeof err)) {
+		int line = 0;
+		sscanf(err, "line %d", &line);
+		const char *why = strchr(err, ':');
+		ERR(line ? line : les->lecture_line, "the lecture: %s", why ? why + 2 : err);
+		return;
+	}
+	if (!lec.nsteps) { ERR(les->lecture_line, "# Lecture with no scenes: write them, or take the line out"); return; }
+	c->lectures++;
+	c->scenes += lec.nsteps;
+	int total = 0;
+	static char prose[LF_MAX_LESSON];
+	int pl = 0;
+	for (int s = 0; s < lec.nsteps; s++) {
+		const lf_step_t *st = &lec.steps[s];
+		int line0 = st->count ? lec.blocks[st->first].line : les->lecture_line;
+		int paras = 0, figs = 0, words = 0;
+		bool head = false;
+		static char fig[16384];
+		int fl = 0, fig_line = 0;
+		for (int i = st->first; i < st->first + st->count; i++) {
+			const lf_block_t *b = &lec.blocks[i];
+			switch (b->kind) {
+			case LB_HEAD: head = true; check_inline(x, b); break;
+			case LB_PARA: {
+				int w = 0;
+				lc_reading_grade(b->text, &w);
+				words += w;
+				paras++;
+				check_inline(x, b);
+				// a formula is read aloud from the say block after it
+				if (strchr(b->text, '$')) {
+					const lf_block_t *nb = i + 1 < st->first + st->count ? &lec.blocks[i + 1] : NULL;
+					if (nb && nb->kind == LB_FIGURE) nb = i + 2 < st->first + st->count ? &lec.blocks[i + 2] : NULL;
+					if (!nb || nb->kind != LB_DATA || strcmp(nb->name, "say"))
+						WARN(b->line, "a paragraph with a formula: a ```say``` block after it says how to speak it");
+				}
+				int l = (int)strlen(b->text);
+				if (pl + l + 2 < (int)sizeof prose) { memcpy(prose + pl, b->text, (size_t)l); pl += l; prose[pl++] = ' '; prose[pl] = 0; }
+				break;
+			}
+			case LB_FIGURE: {
+				int e0 = c->errors;
+				figs++;
+				check_figure(x, b);
+				int l = (int)strlen(b->text);
+				if (c->errors == e0 && fl + l + 2 < (int)sizeof fig) {
+					if (!fig_line) fig_line = b->line;
+					memcpy(fig + fl, b->text, (size_t)l);
+					fl += l;
+					fig[fl++] = '\n';
+				}
+				break;
+			}
+			case LB_DATA:
+				if (!strcmp(b->name, "say")) {
+					if (!b->forms || !b->forms->head || !lx_is_str(lx_nth(b->forms->head, 1)))
+						ERR(b->line, "a say block holds (say \"the words\")");
+				} else if (strcmp(b->name, "sources")) ERR(b->line, "a lecture has words, figures, say and sources: no %s block", b->name);
+				else { int dummy = 0; check_block(x, b, &dummy); }
+				break;
+			case LB_MATH: check_math_str(x, b->line, b->text, "formula"); break;
+			case LB_IMAGE: check_image(x, b->line, b->src, media); break;
+			default: WARN(b->line, "a lecture scene is a ## title, paragraphs, a figure: lists, tables and code are not read aloud well"); break;
+			}
+		}
+		if (!head) WARN(line0, "lecture scene %d has no ## title", s + 1);
+		if (!paras) ERR(line0, "lecture scene %d says nothing: a scene has at least one paragraph", s + 1);
+		if (figs > 1) WARN(line0, "lecture scene %d has %d figures: one picture a scene", s + 1, figs);
+		if (words > 220) WARN(line0, "lecture scene %d has %d words: a scene is about one thing, 150 at most", s + 1, words);
+		total += words;
+		if (fl && c->run_figure) {
+			fig[fl] = 0;
+			if (c->set_said) c->set_said(paras);
+			c->errors += c->run_figure(c, x->course->m.path, fig, x->file, fig_line);
+			if (c->set_said) c->set_said(0);
+		}
+	}
+	c->lecture_words += total;
+	if (total < 250) WARN(les->lecture_line, "the lecture has %d words: a lecture teaches the whole lesson, about 500-900", total);
+	else if (total > 1500) WARN(les->lecture_line, "the lecture has %d words: about 500-900 (10 minutes at most)", total);
+	int w = 0;
+	double g = lc_reading_grade(prose, &w);
+	if (tg >= 0 && w >= 80 && g > tg + 3)
+		WARN(les->lecture_line, "the lecture reads at about grade %.0f for a grade %d course: shorter sentences, simpler words", g, tg);
 }
 
 static void check_lesson(cx_t *x, const char *path, const char *media, const char *level) {
@@ -557,6 +686,7 @@ static void check_lesson(cx_t *x, const char *path, const char *media, const cha
 	double g = lc_reading_grade(prose, &words);
 	if (tg >= 0 && words >= 80 && g > tg + 3)
 		WARN(0, "reads at about grade %.0f for a grade %d course: shorter sentences, simpler words", g, tg);
+	if (les.lecture_at) check_lecture(x, buf, n, &les, tg, media);
 }
 
 // -- a course --

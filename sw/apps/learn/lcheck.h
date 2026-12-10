@@ -36,6 +36,7 @@ struct lc_ctx {
 	// counts, filled in
 	int				errors, warnings;
 	int				lessons, steps, checks, cards, figures, words, minutes;
+	int				lectures, scenes, lecture_words;	// lectures (docs/learn.md, "Lectures")
 	// memory for one lesson at a time (>= 256 KB is plenty)
 	void			*mem;
 	unsigned long	memsize;
@@ -44,6 +45,9 @@ struct lc_ctx {
 	// returns the number of errors. NULL: brackets and strings only.
 	int				(*run_figure)(lc_ctx_t *c, const char *course_path, const char *src,
 						const char *file, int line);
+	// the next run_figure() is a lecture scene's with n paragraphs: it is
+	// run with (said) at each, as the lecture would (NULL: at 0 alone)
+	void			(*set_said)(int n);
 };
 
 // Checks one course folder. Returns the number of errors found in it.

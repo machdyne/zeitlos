@@ -78,6 +78,7 @@ static uint8_t scratch[96 << 10], cache[128 << 10];
 
 static void set_theme(bool l) {
 	light = l;
+	la_ink_light = !light;		// (pictures: dark stays dark)
 	ink_rgb = light ? 0xFF1E1E1Eu : 0xFFE6E6E6u;
 	paper_rgb = light ? 0xFFF4F1EAu : 0xFF000000u;
 	edge_rgb = light ? 0xFFDCD8CFu : 0xFF181818u;
@@ -694,6 +695,7 @@ int main(int argc, char **argv) {
 			la_work(15);
 			if (la_wants_draw()) redraw = true;
 		}
+		if (la_tick()) redraw = true;		// a lecture went on
 		if (redraw || la_wants_draw()) repaint();
 		else if (la_figure_due()) {
 			// the step's words are up: now its figure

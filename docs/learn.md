@@ -561,6 +561,45 @@ only: learn always opens in the ordinary way.
 that every lesson can be gone through with Space alone to its end
 ([learn_authoring.md](learn_authoring.md)).
 
+### Lectures
+
+A lesson's questions are how it teaches to remember, but they are a poor
+first meeting with an idea. So a lesson can have a **lecture**
+([learn_format.md](learn_format.md#a-lecture)): a few minutes in which
+the learner sits back while the lesson is explained, read aloud, with a
+figure that moves with what is said. Then the lesson's steps follow as
+practice -- more compelling, because the learner already knows
+something and wants to test it.
+
+- **A lesson opens with its lecture**, then its practice. Either can
+  be passed over: **P** (or the button) in the lecture goes to the
+  practice; **L** in the practice plays the lecture again; **L** on the
+  course screen changes how lessons open for the session: lecture then
+  practice, practice only, lectures only (a lecture alone is recorded
+  as browsed, not done). A lesson taken up again mid-way goes on with
+  its practice.
+- **Playing**: the scene's figure large, its words under it, each
+  paragraph shown as it is said and marked while it is; the view
+  follows. **Space** pauses, **Left/Right** go to the scene before or
+  after, **S** turns the voice off (the words then go at reading pace,
+  2.6 words a second) and on, **Esc** leaves the lesson.
+- **The voice** is the machine's: Zeitlos's speech service (learn
+  waits for each paragraph's `Z_TTS_MARK_DONE`), espeak-ng on Linux,
+  the browser's voice on the web. Where there is none, reading pace.
+  Lectures carry no recordings, so they cost a pack only their words.
+- The same code plays them on all three (`lstep.c`); a platform only
+  says whether its voice is still speaking (`lplat_t.speaking`).
+
+### Pictures and sound
+
+Pictures (`![words](file.png)`) are drawn from a one-bit `.lpi` made
+when the course is made, and sound clips (`(sound "file.wav")` on
+cards, listen blocks and listening questions) are 8-bit 16 kHz WAV
+that the mixer plays as they are -- the formats and tools are in
+[learn_format.md](learn_format.md#pictures). The same files play on
+Zeitlos (the mixer's channel 6; 7 is speech's), on Linux and on the
+web (SDL's audio).
+
 ## Open questions
 
 - **Japanese glyphs**: a vector kana face, and which kanji (and whose

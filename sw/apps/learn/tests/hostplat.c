@@ -108,6 +108,7 @@ const lplat_t host_plat = {
 	{ h_list, h_read, NULL },
 	h_read_at, h_write_whole, h_append, h_mkdir, h_exists,
 	h_now, h_ms, h_speak, h_stop, h_prompt, h_confirm, h_run,
+	NULL,		// (speaking: a lecture goes at reading pace)
 };
 
 void hp_reset_card(void) {

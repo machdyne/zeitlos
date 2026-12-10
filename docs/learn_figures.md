@@ -171,12 +171,19 @@ The learner can change controls in three ways:
 
 ## Time
 
-`(seconds)` returns the seconds since the step was shown. Asking for it
+`(seconds)` returns the seconds since the step was shown (in a lecture,
+since the scene was). Asking for it
 makes the figure **move**. learn draws it again up to a dozen times a
 second, but never spends more than a third of its time on it, so the
 window keeps answering. Only the figure is drawn, and only that part
 goes to the screen. **P** pauses and starts it, and the frame stops
 where it was.
+
+**`(said)`**, in a lecture ([learn_format.md](learn_format.md#a-lecture)),
+is the paragraph being said, from 0 (0 elsewhere): `(if (>= (said) 2)
+(begin ...))` shows something from the third paragraph on. A change of
+paragraph draws the still shapes again. learncheck runs a lecture's
+figure once for each of its scene's paragraphs.
 
 **`(still forms...)`** draws the parts that do not move. The forms run
 once, and again only when a control changes. What they draw stays at the

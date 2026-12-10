@@ -37,6 +37,15 @@ typedef struct {
 	bool		(*confirm)(const char *title, const char *msg);
 	// another app (a `try` step)
 	bool		(*run)(const char *app, const char *arg);
+	// still saying what speak() was given (a lecture waits for it); NULL:
+	// learn cannot tell, and a lecture goes at reading pace
+	bool		(*speaking)(void);
+	// a sound clip (a course's WAV, docs/learn_format.md "Sound"): play it
+	// (false if it cannot: no sound here, not a clip), stop it, still
+	// playing? Any may be NULL: no sound.
+	bool		(*play)(const char *path);
+	void		(*play_stop)(void);
+	bool		(*playing)(void);
 } lplat_t;
 
 extern const lplat_t *LP;

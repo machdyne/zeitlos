@@ -124,12 +124,20 @@ def courses_of(r):
     return sorted(want)
 
 
+# a picture's original stays in the source: the pack carries the .lpi
+# learn draws (tools/learn/pics.py); and the voice tool's report stays too
+PICTURE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".tif", ".tiff", ".bmp")
+
+
 def files_of(top):
     out = []
     for dp, dn, fn in os.walk(top):
         dn[:] = sorted(d for d in dn if not d.startswith(SKIP))
         for f in sorted(fn):
-            if f.startswith(SKIP) or f.endswith("~"):
+            if f.startswith(SKIP) or f.endswith("~") or f == "voice-report.txt":
+                continue
+            stem, ext = os.path.splitext(f)
+            if ext.lower() in PICTURE_EXT and stem + ".lpi" in fn:
                 continue
             out.append(os.path.join(dp, f))
     return out

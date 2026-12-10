@@ -113,6 +113,7 @@ typedef struct {
 	float		dirty[4];
 	bool		dirty_all;
 	bool		unchanged;		// it drew just what the frame before did
+	int			said;			// a lecture: the paragraph being spoken ((said)), from 0
 } lg_fig_t;
 
 extern lg_fig_t LG;
@@ -129,6 +130,10 @@ void lg_unload(void);
 // One frame at `t` seconds since the figure was shown. False, with
 // LG.frame_err, if it went wrong (what it drew before is kept).
 bool lg_frame(double t, uint32_t budget_ms);
+
+// A lecture's figure: the paragraph being spoken, (said). A change
+// draws the still shapes again (they may show it).
+void lg_set_said(int n);
 
 // Draws the display list into w x h at (x, y) (320x240 units scaled).
 void lg_render(ld_page_t *p, int x, int y, int w, int h);

@@ -65,10 +65,17 @@ void la_close(void);
 void la_open_arg(const char *arg);
 // a moving figure is showing: call la_draw_figure() a dozen times a second
 bool la_animating(void);
+// Time passing: a lecture goes on to its next paragraph or scene when
+// the voice has finished (or the reading time is up). Call it whenever
+// la_animating() is true; true if the page should be drawn again.
+bool la_tick(void);
 // A step's figure is read and run after its page is drawn without it,
 // when this is set (the board): la_figure_due() says one is waiting,
 // la_figure_now() runs it and asks for it to be drawn (la_partial()).
 extern bool la_defer_figures;
+// The page's ink is the light colour (a dark theme, as on Zeitlos): a
+// picture's dark parts are then left unlit. A light theme sets it false.
+extern bool la_ink_light;
 bool la_figure_due(void);
 void la_figure_now(void);
 // the next frame of the moving figure, drawn on the page alone; false if

@@ -98,6 +98,60 @@ img/moon.png = NASA, Apollo 11 AS11-44-6667; public domain (US government work)
 A picture with no line here is an error: every picture says where it
 came from.
 
+### Pictures
+
+`![words](img/heart.png)` in a step (or a lecture's scene) draws the
+picture, as big as it was made or the column's width, with its words
+under it. Paths are from the course's folder. learn draws not the
+original but **`img/heart.lpi` beside it**: one bit a pixel, dithered
+once when the course is made, each row run-length coded
+(`sw/apps/learn/lpic.h`) -- no decoding a board would be slow at, and
+the same file and the same look on Zeitlos, Linux and the web.
+
+    python3 tools/learn/pics.py COURSE      # every picture's .lpi (480 px wide at most)
+
+Photographs are dithered; line art (`--lines FILE`, or a name ending
+`-lines.png`) is thresholded, crisper and smaller. A 480 x 360
+picture is 10-22 KB. The original and the `.lpi` are both in the
+course's source; a pack (and the web) carries only the `.lpi`.
+learncheck says when a picture has no `.lpi`, or no line in
+`media.cfg`. In a dark theme a picture's dark parts stay dark: it is
+shown as a photograph is, whatever the ink.
+
+### Sound
+
+A clip is a WAV of **unsigned 8-bit PCM, mono, 16000 Hz** -- the
+samples zv's audio has ([zv.md](zv.md)), which the Zeitlos mixer plays
+as they are (one channel, no CPU after it starts: [audio.md](audio.md);
+IMA ADPCM was measured at 5.5 times the CPU for no better sound,
+[play_app.md](play_app.md)). About 16 KB a second. A clip is named by
+`(sound "FILE")`, its path from the course's folder:
+
+```
+(card "der Hund" "the dog" (typed) (sound "s/der-hund.wav"))     ; a speaker beside the card
+(listen (sound "s/bett.wav") "das Bett")                         ; in a listen block: a clip and its words
+(choice (ask "Which word do you hear?") (sound "s/beet.wav" "das Beet")
+  (right "das Beet") (wrong "das Bett" "..."))                   ; a listening question
+```
+
+A step's listening question (or listen block) plays as the step opens;
+**F6** or the speaker plays it again. A `(sound "FILE" "words")` names
+the words it says, for the tool that makes it:
+
+    python3 tools/learn/voice.py COURSE --lang de [--model VOICE.onnx] [--whisper small] [--cards]
+
+`voice.py` makes every missing clip from its words (a card's front, a
+listen's words, or the words in its `sound`): Piper with a voice (for
+German, Thorsten-Voice: a German speaker's recordings, CC0), else
+espeak-ng to try it out (not to ship); loudness-normalised, 16 kHz,
+dithered to 8 bits. With `--whisper` each clip is heard back by a
+speech recogniser in that language and made again (up to three times)
+if it does not match its words; a clip that still does not is reported
+and not used. `--cards` gives every card a `(sound ...)` first. Each
+clip gets its line in `media.cfg` (the voice, and whether it was
+checked); the run's report is `voice-report.txt`. learncheck checks
+that each clip is there and is 8-bit mono.
+
 ## A lesson
 
 ````
@@ -303,6 +357,49 @@ settings, cal, clock, midi, track, play.
 A `warn` is drawn heavier than anything else and cannot be skipped
 unread. A `source` names where the step's claims come from: title,
 author or publisher, year, and the part.
+
+## A lecture
+
+A lesson can end with a **lecture**: `# Lecture` on a line of its own,
+after the lesson's last step. Everything after it is the lecture; the
+lesson ends there. learn plays it before the lesson's steps, read aloud
+with its figures moving as it goes ([learn.md](learn.md#lectures)).
+
+````
+# Lecture
+
+## Weighing yourself in orbit
+
+In 1973, the astronauts on Skylab measured their mass every day.
+
+A bathroom scale is no use there: nothing presses down on it.
+
+```figure
+(still (wv-wall 20 60 130) (wv-surface 20 310 130 #f))
+(if (>= (said) 1) (text 160 200 "0 kg on a scale" 'centre 'body))
+```
+
+---
+
+## The period
+
+The time for one full trip is the period, $T$.
+
+```say
+(say "The time for one full trip is the period, T.")
+```
+````
+
+- **Scenes**, separated by `---`, each a `## title`, its paragraphs and
+  at most one `figure`. A paragraph is one thing said: learn says the
+  scene's paragraphs one after another and shows each as it is said.
+- **`(said)`**, in a lecture's figure, is the paragraph being said
+  (from 0), so a figure can show a part when it is mentioned;
+  `(seconds)` starts again with each scene. No controls: nobody
+  touches a lecture.
+- **`say`** after a paragraph is what is spoken for it, where its words
+  would not read aloud well (formulas, symbols).
+- `sources` may follow a scene; no other data blocks.
 
 ## Figures
 

@@ -45,6 +45,9 @@ static const char *const help_text =
 	"B\tbrowse: answers shown, nothing asked\n"
 	"\t(on a course or in a lesson)\n"
 	"W\tbrowsing: a question's mistakes, hints\n"
+	"L\ta lesson's lecture; on a course: lecture,\n"
+	"\tthen practice / practice only / lectures only\n"
+	"Space\tlecture: pause; S its voice, P practice\n"
 	"Esc\tgo back up; skip a warm-up\n"
 	"F3\tfind a course\n"
 	"L\tchange learner (on the home screen)\n"
@@ -78,7 +81,8 @@ void la_init(void *mem, uint32_t size) {
 	A.mem = (uint8_t *)mem;
 	A.memsize = size;
 	A.course = (lf_course_t *)la_alloc(sizeof(lf_course_t));
-	A.les = (lf_lesson_t *)la_alloc(sizeof(lf_lesson_t));
+	A.les = A.les_main = (lf_lesson_t *)la_alloc(sizeof(lf_lesson_t));
+	A.lec = (lf_lesson_t *)la_alloc(sizeof(lf_lesson_t));
 	A.lesson_memsize = 192u << 10;
 	A.lesson_mem = (uint8_t *)la_alloc(A.lesson_memsize);
 	A.rec_memsize = 160u << 10;
@@ -122,7 +126,7 @@ void la_resize(int w, int h) {
 bool la_quit(void) { return A.quit; }
 
 void la_close(void) {
-	if (A.screen == SC_LESSON && A.step > 0) ls_at(A.lesson_id, A.step);
+	if (A.screen == SC_LESSON && !A.lecture && A.step > 0) ls_at(A.lesson_id, A.step);
 	A.quit = true;
 }
 // with browse mode on, F1's box says so first
@@ -153,6 +157,12 @@ void la_hot(int x, int y, int w, int h, int action, int arg) {
 }
 
 void la_go(int screen) {
+	if (screen != SC_LESSON && A.lecture) {		// a lecture stops when its lesson is left
+		A.lecture = false;
+		A.les = A.les_main;
+		A.step = 0;
+		if (LP->speak_stop) LP->speak_stop();
+	}
 	A.screen = screen;
 	A.focus = -1;
 	A.status[0] = 0;
@@ -823,7 +833,14 @@ foot:
 			"BROWSING: answers shown, nothing scored.  Practice steps: skipped (P shows them)" :
 			"BROWSING: answers shown, nothing scored.  Practice steps: shown (P skips them)", LD_DARK);
 		la_footer(p, "Up/Down|choose;Enter|browse lesson;B|stop browsing;P|practice;Esc|back", "Browse lesson", A_OPEN);
-	} else la_footer(p, "Up/Down|choose;Left/Right|units, lessons;Enter|lesson;B|browse;Esc|back", "Open lesson", A_OPEN);
+	} else la_footer(p, "Up/Down|choose;Left/Right|units, lessons;Enter|lesson;L|lectures;B|browse;Esc|back", "Open lesson", A_OPEN);
+	if (A.lec_mode != LA_LEC_BOTH && !A.browsing) {
+		// how lessons open, when it is not the usual: lecture, then practice
+		ld_fill(p, 16, A.h - FOOT - 66, A.w - 32, 18, LD_INK);
+		ld_fitz(p, &s6, 24, A.h - FOOT - 53, A.w - 48, A.lec_mode == LA_LEC_PRACTICE ?
+			"LESSONS: practice only, no lectures  (L: lecture, then practice)" :
+			"LESSONS: lectures only, no practice  (L: lecture, then practice)", LD_DARK);
+	}
 }
 
 static bool key_course(uint32_t k) {
@@ -847,6 +864,14 @@ static bool key_course(uint32_t k) {
 		return true;
 	}
 	if (k == 'b' || k == 'B') { lv_set_browsing(!A.browsing); return true; }
+	// L: lessons open with their lecture, then practice; practice only; lectures only
+	if (k == 'l' || k == 'L') {
+		A.lec_mode = A.lec_mode == LA_LEC_BOTH ? LA_LEC_PRACTICE : A.lec_mode == LA_LEC_PRACTICE ? LA_LEC_ONLY : LA_LEC_BOTH;
+		snprintf(A.status, sizeof A.status, "%s", A.lec_mode == LA_LEC_BOTH ? "Lessons: the lecture, then the practice." :
+			A.lec_mode == LA_LEC_PRACTICE ? "Lessons: practice only (the lecture is one key away: L)." :
+			"Lessons: lectures only, no practice.");
+		return true;
+	}
 	if ((k == 'p' || k == 'P') && A.browsing) { A.skip_practice = !A.skip_practice; return true; }
 	if (k == K_ESC) { la_go(A.back_to == SC_CATALOGUE ? SC_CATALOGUE : SC_HOME); return true; }
 	return false;

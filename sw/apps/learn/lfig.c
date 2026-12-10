@@ -437,6 +437,9 @@ static ms_val *s_still_end(ms_val *a) {
 
 // (seconds): since the figure was shown; asking makes it a moving figure
 static ms_val *s_seconds(ms_val *a) { (void)a; LG.animated = true; return ms_mk_num(frame_t); }
+// (said): in a lecture, the paragraph being spoken (from 0); 0 elsewhere
+static ms_val *s_said(ms_val *a) { (void)a; return ms_mk_num(LG.said); }
+void lg_set_said(int n) { if (LG.said != n) { LG.said = n; LG.ctl_gen++; } }
 
 // (colour): this figure needs its colours to be read (a map, a chart
 // whose colours carry meaning); without it a figure is drawn in black
@@ -529,6 +532,7 @@ bool lg_start(void) {
 		ms_def_builtin("%ctl-x", s_ctl_x);
 		ms_def_builtin("%ctl-y", s_ctl_y);
 		ms_def_builtin("seconds", s_seconds);
+		ms_def_builtin("said", s_said);
 		ms_def_builtin("colour", s_colour);
 		ms_def_builtin("color", s_colour);
 		ms_def_builtin("fmt", s_fmt);
