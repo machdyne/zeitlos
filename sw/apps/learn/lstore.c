@@ -108,7 +108,63 @@ static struct {
 	char		last_course[32][LF_NAME];
 	char		last_lesson[32][128];
 	int			nlast;
+	int			lectures;			// learner.cfg "lectures =": LS_LEC_BOTH, _PRACTICE, _ONLY
 } S;
+
+// -- learner.cfg settings: `key = value` lines; read whole, written whole --
+
+static const char *const lec_words[] = { "both", "practice", "only" };
+
+static long read_cfg(char *buf, long cap) {
+	char path[128];
+	snprintf(path, sizeof path, "%s/learner.cfg", S.who.dir);
+	long n = LP->fs.read(LP->fs.ctx, path, buf, cap - 1);
+	if (n < 0) n = 0;
+	buf[n] = 0;
+	return n;
+}
+
+// the value of `key` in a cfg text, into out ("" if none)
+static void cfg_value(const char *cfg, const char *key, char *out, int cap) {
+	size_t kl = strlen(key);
+	out[0] = 0;
+	for (const char *p = cfg; *p; ) {
+		const char *e = strchr(p, '\n');
+		if (!e) e = p + strlen(p);
+		if (!strncmp(p, key, kl) && (p[kl] == ' ' || p[kl] == '=')) {
+			const char *v = p + kl;
+			while (*v == ' ' || *v == '=') v++;
+			int i = 0;
+			while (v + i < e && v[i] != '\r' && i < cap - 1) { out[i] = v[i]; i++; }
+			out[i] = 0;
+			return;
+		}
+		p = *e ? e + 1 : e;
+	}
+}
+
+int ls_lectures(void) { return S.open ? S.lectures : LS_LEC_BOTH; }
+
+bool ls_set_lectures(int mode) {
+	if (!S.open || mode < LS_LEC_BOTH || mode > LS_LEC_ONLY) return false;
+	S.lectures = mode;
+	static char cfg[1024], out[1024 + 64];
+	read_cfg(cfg, sizeof cfg);
+	// every line but an old `lectures =`, then the new one
+	int n = 0;
+	for (char *p = cfg; *p; ) {
+		char *e = strchr(p, '\n');
+		size_t len = e ? (size_t)(e - p + 1) : strlen(p);
+		bool old = !strncmp(p, "lectures", 8) && (p[8] == ' ' || p[8] == '=');
+		if (!old && n + (int)len < (int)sizeof out - 48) { memcpy(out + n, p, len); n += (int)len; }
+		p += len;
+	}
+	if (n && out[n - 1] != '\n') out[n++] = '\n';
+	n += snprintf(out + n, sizeof out - n, "lectures = %s\n", lec_words[mode]);
+	char path[128];
+	snprintf(path, sizeof path, "%s/learner.cfg", S.who.dir);
+	return LP->write_whole(path, out, n);
+}
 
 static uint32_t hash(const char *s) {
 	uint32_t h = 2166136261u;
@@ -224,6 +280,14 @@ bool ls_open(const ls_who_t *who, void *mem, uint32_t memsize) {
 	S.pool_cap = memsize - n * (uint32_t)sizeof(slot_t);
 	S.pool_used = 1;		// 0 means empty
 	S.open = true;
+
+	{	// settings
+		static char cfg[1024];
+		char v[16];
+		read_cfg(cfg, sizeof cfg);
+		cfg_value(cfg, "lectures", v, sizeof v);
+		for (int i = 0; i < 3; i++) if (!strcmp(v, lec_words[i])) S.lectures = i;
+	}
 
 	char path[128];
 	snprintf(path, sizeof path, "%s/progress.txt", who->dir);

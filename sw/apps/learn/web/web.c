@@ -67,6 +67,10 @@ EM_JS(void, web_closed, (void), {
 
 void web_yield(void) { emscripten_sleep(0); }
 
+EM_JS(void, web_showing, (const char *id), {
+	if (Module.learnShowing) Module.learnShowing(UTF8ToString(id));
+});
+
 // the page's arguments, one a line
 EM_JS(char *, js_args, (void), {
 	var a = (Module.learnArgs || []).join("\n");

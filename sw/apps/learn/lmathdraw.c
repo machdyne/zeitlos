@@ -181,11 +181,7 @@ static lm_box_t set(md_t *m, const lm_node_t *n, int size, int x, int base) {
 		{
 			ld_style_t st = upright(size);
 			lm_box_t f = text_box(m, &st, n->text, x, base);
-			lm_node_t pn;
-			memset(&pn, 0, sizeof pn);
-			pn.kind = LM_PAREN;
-			pn.a = n->a;
-			return join(f, paren(m, &pn, size, x + f.w + 1, base));
+			return join(f, paren(m, n->a, size, x + f.w + 1, base));	// paren() takes what goes inside
 		}
 	case LM_MIXED: {
 		lm_box_t w = set(m, n->a, size, x, base);

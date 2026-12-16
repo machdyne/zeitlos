@@ -47,6 +47,23 @@ int main(void) {
 	CHECK(!ls_get("math-3/broken"), "torn line ignored");
 	CHECK(!strcmp(ls_last_in("math-3"), "math-3/fractions/comparing/same-numerator"), "last in course");
 	CHECK(!strcmp(ls_last_in("sci-3"), ""), "no last in another course");
+	// the lectures setting: both by default, kept in learner.cfg, the name kept, one line only
+	CHECK(ls_lectures() == LS_LEC_BOTH, "lectures: both by default");
+	CHECK(ls_set_lectures(LS_LEC_PRACTICE) && ls_set_lectures(LS_LEC_ONLY), "set lectures");
+	CHECK(!ls_set_lectures(7), "no such setting");
+	CHECK(ls_open(&mia, mem, sizeof mem) && ls_lectures() == LS_LEC_ONLY, "lectures kept: %d", ls_lectures());
+	{
+		ls_who_t again_list[8];
+		int nl = ls_list(again_list, 8), found = 0;
+		for (int i = 0; i < nl; i++) if (!strcmp(again_list[i].name, "Mia")) found = 1;
+		CHECK(found, "the name still read from learner.cfg");
+		char p[160], cfg[512];
+		snprintf(p, sizeof p, "%s/learner.cfg", mia.dir);
+		long cn = LP->fs.read(LP->fs.ctx, p, cfg, sizeof cfg - 1);
+		cfg[cn > 0 ? cn : 0] = 0;
+		CHECK(strstr(cfg, "name = Mia\n") && strstr(cfg, "lectures = only\n") && !strstr(cfg, "lectures = practice"), "cfg: %s", cfg);
+	}
+	CHECK(ls_set_lectures(LS_LEC_BOTH) && ls_open(&mia, mem, sizeof mem) && ls_lectures() == LS_LEC_BOTH, "back to both");
 	// a better score replaces a worse one, a worse one does not
 	ls_done("math-3/fractions/comparing/same-denominator", 5, 5, 300);
 	ls_done("math-3/fractions/comparing/same-denominator", 1, 5, 300);

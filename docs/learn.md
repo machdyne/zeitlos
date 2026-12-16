@@ -574,10 +574,11 @@ something and wants to test it.
 - **A lesson opens with its lecture**, then its practice. Either can
   be passed over: **P** (or the button) in the lecture goes to the
   practice; **L** in the practice plays the lecture again; **L** on the
-  course screen changes how lessons open for the session: lecture then
-  practice, practice only, lectures only (a lecture alone is recorded
-  as browsed, not done). A lesson taken up again mid-way goes on with
-  its practice.
+  course screen changes how lessons open: lecture then practice,
+  practice only, lectures only (a lecture alone is recorded as browsed,
+  not done). The choice is the learner's, kept in their learner.cfg
+  (`lectures = both | practice | only`). A lesson taken up again
+  mid-way goes on with its practice.
 - **Playing**: the scene's figure large, its words under it, each
   paragraph shown as it is said and marked while it is; the view
   follows. **Space** pauses, **Left/Right** go to the scene before or

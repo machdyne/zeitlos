@@ -79,6 +79,13 @@ bool ls_at(const char *lesson_id, int step);
 // A mistake reported in a lesson, in the learner's words.
 bool ls_report(const char *course_id, int version, const char *lesson_id, int step, const char *words);
 
+// The learner's lessons: the lecture then practice, practice only, or
+// lectures only (learner.cfg "lectures = both | practice | only").
+enum { LS_LEC_BOTH = 0, LS_LEC_PRACTICE, LS_LEC_ONLY };
+int ls_lectures(void);
+// Kept in learner.cfg at once (the file is rewritten whole, its other lines kept).
+bool ls_set_lectures(int mode);
+
 // "2026-10-26T09:12", or "-" when the clock is not set
 void ls_stamp(uint32_t t, char *out, int cap);
 

@@ -519,6 +519,8 @@ static void usage(FILE *f) {
 		"  --no-colour         figures in black and white (F10 switches)\n"
 		"  --quiet             no speech (otherwise espeak-ng, if it is installed)\n"
 		"  --data DIR          learners and progress in DIR (default $XDG_DATA_HOME/learn)\n"
+		"  --lesson ID         with one course: open this lesson of it at once\n"
+		"                      (its id, e.g. math-3/fractions/comparing/same-denominator)\n"
 		"  --help\n"
 		"\n"
 		"docs/learn_linux.md in the Zeitlos source says more.\n");
@@ -530,7 +532,7 @@ static int learn_main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
 #endif
-	char data[PATH_MAX] = "", open_arg[PATH_MAX + 64] = "";
+	char data[PATH_MAX] = "", open_arg[PATH_MAX + 64] = "", lesson_arg[160] = "";
 	bool any_folder = false;
 	int want_scale = 0;
 	set_theme(false);
@@ -543,6 +545,7 @@ int main(int argc, char **argv) {
 		else if (!strcmp(a, "--quiet")) ll_speech(false);
 		else if (!strcmp(a, "--scale") && i + 1 < argc) want_scale = atoi(argv[++i]);
 		else if (!strcmp(a, "--data") && i + 1 < argc) snprintf(data, sizeof data, "%s", argv[++i]);
+		else if (!strcmp(a, "--lesson") && i + 1 < argc) snprintf(lesson_arg, sizeof lesson_arg, "%s", argv[++i]);
 		else if (a[0] == '-') { fprintf(stderr, "learn: what is %s?\n\n", a); usage(stderr); return 2; }
 		else {
 			char one[PATH_MAX + 64];
@@ -571,6 +574,9 @@ int main(int argc, char **argv) {
 	linux_plat.prompt = b_prompt;
 	linux_plat.confirm = b_confirm;
 	linux_plat.run = b_run;
+#ifdef __EMSCRIPTEN__
+	linux_plat.showing = web_showing;		// the page's address: a link to the lesson
+#endif
 	LP = &linux_plat;
 
 	if (SDL_Init(SDL_INIT_VIDEO) != 0) { fprintf(stderr, "learn: SDL: %s\n", SDL_GetError()); return 1; }
@@ -594,6 +600,7 @@ int main(int argc, char **argv) {
 	la_defer_figures = true;
 	la_init(mem, sizeof mem);
 	if (open_arg[0]) la_open_arg(open_arg);
+	if (open_arg[0] && lesson_arg[0]) la_open_lesson_arg(lesson_arg);
 	layout();
 	SDL_StartTextInput();
 	draw_all();

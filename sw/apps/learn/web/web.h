@@ -42,6 +42,10 @@ void web_closed(void);
 // learn-linux's command line, from the page (Module.learnArgs); argv[0] "learn"
 int web_args(char **argv, int max);
 
+// the lesson on the screen, by id, or "" (the page's Module.learnShowing:
+// it keeps the address a link to the lesson, ?lesson=ID)
+void web_showing(const char *lesson_id);
+
 // a moment for the browser: it draws, its events come in
 void web_yield(void);
 

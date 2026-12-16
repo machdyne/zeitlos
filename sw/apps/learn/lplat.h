@@ -46,6 +46,10 @@ typedef struct {
 	bool		(*play)(const char *path);
 	void		(*play_stop)(void);
 	bool		(*playing)(void);
+	// the lesson now on the screen, by id ("math-3/fractions/..."), or ""
+	// when none is: the web page keeps it in the address, a link to share.
+	// May be NULL.
+	void		(*showing)(const char *lesson_id);
 } lplat_t;
 
 extern const lplat_t *LP;

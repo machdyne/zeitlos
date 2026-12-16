@@ -63,6 +63,8 @@ bool la_quit(void);
 void la_close(void);
 // open this course (a launch argument: a course's folder or id)
 void la_open_arg(const char *arg);
+// and in it this lesson, by id ("math-3/fractions/comparing/..."): a link to it
+void la_open_lesson_arg(const char *lesson_id);
 // a moving figure is showing: call la_draw_figure() a dozen times a second
 bool la_animating(void);
 // Time passing: a lecture goes on to its next paragraph or scene when

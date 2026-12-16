@@ -108,6 +108,7 @@ typedef struct {
 	int			unit_sel, lesson_sel, course_col;	// col 0 units, 1 lessons
 	char		want_course[LF_PATH];				// to open after a scan
 	char		want_lesson[160];
+	bool		want_exact;			// that lesson itself (a link), not the next if it is done
 
 	// lesson
 	int			lesson;				// index in the course

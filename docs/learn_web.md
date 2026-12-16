@@ -15,8 +15,15 @@ pack in `/ark/NAME` as on the board in `/opt/ark/NAME`:
     https://machdyne.github.io/ark/edu/learn/
     https://machdyne.github.io/ark/edu/learn/?course=math-3     one course, opened at once
     https://machdyne.github.io/ark/edu/learn/?course=zeit-start
+    ...?lesson=math-3/fractions/comparing/same-denominator      one lesson, opened at once
     ...?light                                                  the light theme
     ...?quiet                                                  no speech
+
+While a lesson is open, the page keeps its link in the address bar
+(`?lesson=ID`, learn's id of the lesson: lplat's `showing`, the page's
+`Module.learnShowing`), so a learner can copy it and share it; leaving
+the lesson takes it out again. learn-linux opens a lesson the same way:
+`--lesson ID` with its course.
 
 The page around learn -- the courses, how they are fetched, the
 workflow that builds and publishes it all -- is in the Ark,

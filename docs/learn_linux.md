@@ -62,6 +62,7 @@ there to have them every time.
 | `--no-colour` | colour on | a figure that asks for colour drawn in black, white and patterns (F10 switches) |
 | `--quiet` | speech on | no speech |
 | `--data DIR` | `$XDG_DATA_HOME/learn` | where learners and their progress are kept |
+| `--lesson ID` | | with one course named: open this lesson of it at once, by its id (`math-3/fractions/comparing/same-denominator`) |
 | `--help` | | |
 
 ### Keys

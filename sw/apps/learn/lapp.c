@@ -73,6 +73,7 @@ static uint8_t scratch_mem[64 << 10];
 static bool open_learner(const ls_who_t *w) {
 	if (!ls_open(w, A.rec_mem, A.rec_memsize)) return false;
 	lr_open(A.rv_mem, A.rv_memsize);
+	A.lec_mode = ls_lectures();		// LA_LEC_* and LS_LEC_* are the same numbers
 	return true;
 }
 
@@ -167,6 +168,8 @@ void la_go(int screen) {
 	A.focus = -1;
 	A.status[0] = 0;
 	A.dirty = true;
+	// the lesson on the screen, for a link to it (a review's questions are no one lesson)
+	if (LP->showing) LP->showing((screen == SC_LESSON || screen == SC_DONE) && !A.review ? A.lesson_id : "");
 }
 
 static void remember_learner(void) {
@@ -436,6 +439,7 @@ static void continue_last(void) {
 		return;
 	}
 	snprintf(A.want_lesson, sizeof A.want_lesson, "%s", last);
+	A.want_exact = false;
 	snprintf(A.want_course, sizeof A.want_course, "%s", m->path);
 	A.back_to = SC_HOME;
 	la_go(SC_LOADING);
@@ -867,6 +871,7 @@ static bool key_course(uint32_t k) {
 	// L: lessons open with their lecture, then practice; practice only; lectures only
 	if (k == 'l' || k == 'L') {
 		A.lec_mode = A.lec_mode == LA_LEC_BOTH ? LA_LEC_PRACTICE : A.lec_mode == LA_LEC_PRACTICE ? LA_LEC_ONLY : LA_LEC_BOTH;
+		ls_set_lectures(A.lec_mode);		// kept for this learner (learner.cfg)
 		snprintf(A.status, sizeof A.status, "%s", A.lec_mode == LA_LEC_BOTH ? "Lessons: the lecture, then the practice." :
 			A.lec_mode == LA_LEC_PRACTICE ? "Lessons: practice only (the lecture is one key away: L)." :
 			"Lessons: lectures only, no practice.");
@@ -937,8 +942,10 @@ bool la_work(uint32_t budget_ms) {
 				if (!strcmp(id, A.want_lesson)) {
 					const ls_rec_t *r = ls_get(id);
 					// done: go on to the next lesson; else back into this one
-					int li = r && r->done && i + 1 < A.course->nlessons ? i + 1 : i;
+					// (a link opens its own lesson, done or not)
+					int li = !A.want_exact && r && r->done && i + 1 < A.course->nlessons ? i + 1 : i;
 					A.want_lesson[0] = 0;
+					A.want_exact = false;
 					la_open_lesson(li);
 					return false;
 				}
@@ -953,6 +960,13 @@ bool la_work(uint32_t budget_ms) {
 void la_open_arg(const char *arg) {
 	if (!arg || !arg[0]) return;
 	snprintf(A.want_course, sizeof A.want_course, "%s", arg);
+}
+
+// a lesson of that course, by id (a link to it): opened as it is, done or not
+void la_open_lesson_arg(const char *lesson_id) {
+	if (!lesson_id || !lesson_id[0]) return;
+	snprintf(A.want_lesson, sizeof A.want_lesson, "%s", lesson_id);
+	A.want_exact = true;
 }
 
 // -- events --
