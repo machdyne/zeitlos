@@ -489,16 +489,23 @@ static ms_val *s_not_here(ms_val *a) { (void)a; mistake("a figure cannot do that
 // another are never freed. So after such a failure, and every so many
 // figures, the next figure starts with a fresh Scheme (ms_init clears
 // the static heap); the cost is the library loaded again.
+// A heap nearly full of cells still kept does not run out at once: each
+// new cell then costs a collection that finds only a few, and a figure
+// crawls until it is "too long" (seen with the lectures: one stopped after
+// a few lecture scenes). So a figure also starts afresh when the last
+// collection kept over 3/4 of the heap.
 static bool restart_next;
 static int loads_since_start;
 #define LG_RESTART_EVERY 16
+long ms_gc_heap_size(void);		// (ms.c; ms_heap_used() is in ms_api.h)
 
 static bool unfit(const char *why) {
 	return strstr(why, "heap") || strstr(why, "protect stack") || strstr(why, "memory");
 }
 
 bool lg_start(void) {
-	if (started && (restart_next || loads_since_start >= LG_RESTART_EVERY)) {
+	if (started && (restart_next || loads_since_start >= LG_RESTART_EVERY ||
+		ms_heap_used() * 4 > ms_gc_heap_size() * 3)) {
 		started = false;
 		restart_next = false;
 	}
