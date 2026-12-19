@@ -883,7 +883,7 @@ static int small(ctx_t *c, int y, const char *text, int indent) {
 }
 
 static bool saying;		// the step's words are being gathered (measuring it)
-static int lec_said_y1;		// a lecture: where the paragraph being said ends (measured, from the top)
+static int lec_said_y0, lec_said_y1;	// a lecture: where the paragraph being said starts, ends (measured, from the top)
 
 static void say_add(const char *t) {
 	if (!saying) return;
@@ -1441,7 +1441,7 @@ static int block(ctx_t *c, int y, const lf_block_t *b) {
 		if (i > A.lec_para || i < A.lec_para - keep) return y;
 		int ny = body(c, y, b->text, 0);
 		if (i == A.lec_para && c->p && visible(c, y, ny - y)) ld_fill(c->p, c->x - 12, y + 3, 3, ny - y - 2, LD_INK);
-		if (i == A.lec_para && !c->p) lec_said_y1 = ny;		// (measuring: the view follows it)
+		if (i == A.lec_para && !c->p) { lec_said_y0 = y; lec_said_y1 = ny; }	// (measuring: the view follows it)
 		say_add(b->text);
 		return ny + GAP;
 	}
@@ -1662,8 +1662,15 @@ void lv_draw(ld_page_t *p) {
 	}
 	A.step_height = LC.height + 16;
 	int max = A.step_height - view_h;
-	// a lecture: the view follows the paragraph being said
-	if (A.lecture && lec_said_y1 + 24 > A.scroll + view_h) A.scroll = lec_said_y1 + 24 - view_h;
+	// a lecture: the view follows the paragraph being said; with the last,
+	// what follows it too (its sources), as far as the paragraph's start
+	// stays in view
+	if (A.lecture) {
+		int want = lec_said_y1 + 24 - view_h;
+		if (A.lec_para >= A.lec_npara - 1 && max > want) want = max;
+		if (want > lec_said_y0) want = lec_said_y0;
+		if (want > A.scroll) A.scroll = want;
+	}
 	if (A.scroll > max) A.scroll = max;
 	if (A.scroll < 0) A.scroll = 0;
 	ld_clip_t was = ld_clip_push(p, 0, HDR + 1, A.w, A.h - FOOT);
@@ -1704,6 +1711,15 @@ void lv_draw(ld_page_t *p) {
 }
 
 // -- going on --
+
+// how much of the step, as last drawn, is below the view (px; 0: all of it
+// was seen). For a lecture's scene at its last paragraph: what the view
+// cannot show however it follows (the preview reports it).
+int lv_below(void) {
+	int view_h = A.h - HDR - FOOT - 1;
+	int b = A.step_height - (A.scroll + view_h);
+	return b > 0 ? b : 0;
+}
 
 bool lv_ready(void) {
 	if (A.browsing && !A.review) return true;		// nothing to answer

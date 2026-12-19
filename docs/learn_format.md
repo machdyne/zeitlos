@@ -399,7 +399,9 @@ The time for one full trip is the period, $T$.
   touches a lecture.
 - **`say`** after a paragraph is what is spoken for it, where its words
   would not read aloud well (formulas, symbols).
-- `sources` may follow a scene; no other data blocks.
+- `sources` may follow a scene; no other data blocks. They are shown
+  under the scene's paragraphs; keep them short (a source a line), and
+  put a source after the scene that uses it.
 
 ## Figures
 

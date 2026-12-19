@@ -581,7 +581,9 @@ something and wants to test it.
   mid-way goes on with its practice.
 - **Playing**: the scene's figure large, its words under it, each
   paragraph shown as it is said and marked while it is; the view
-  follows. **Space** pauses, **Left/Right** go to the scene before or
+  follows, and with the scene's last paragraph it goes on to what
+  follows it (its sources), as far as that paragraph stays in view.
+  **Space** pauses, **Left/Right** go to the scene before or
   after, **S** turns the voice off (the words then go at reading pace,
   2.6 words a second) and on, **Esc** leaves the lesson.
 - **The voice** is the machine's: Zeitlos's speech service (learn

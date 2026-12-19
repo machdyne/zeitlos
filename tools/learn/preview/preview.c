@@ -193,6 +193,13 @@ int main(int argc, char **argv) {
 			char n[32];
 			snprintf(n, sizeof n, "%02d-L%02d", l + 1, s + 1);
 			shot(argv[2], n);
+			// at its last paragraph the view shows what follows it (its
+			// sources), as far as the paragraph stays in view: if some is
+			// still below, the learner never sees it (docs/learn_format.md)
+			if (lv_below() > 0) {
+				fprintf(stderr, "preview: %s: the scene's words run %d px past the screen at its last paragraph (shorten it or its sources)\n", n, lv_below());
+				mistakes++;
+			}
 			if (A.fig && (LG.err[0] || LG.frame_err[0])) {
 				fprintf(stderr, "preview: %s: the figure: %s%s\n", n, LG.err, LG.frame_err);
 				mistakes++;

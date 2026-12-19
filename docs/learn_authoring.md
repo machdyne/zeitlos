@@ -136,8 +136,11 @@ test it.
 - **Every claim sourced**, as in the lesson: the fact-checker reads
   the lecture too.
 - `tools/learn/preview` draws each scene as it is when its last
-  paragraph is said (`NN-LSS.png`); learncheck runs each figure with
-  each paragraph.
+  paragraph is said (`NN-LSS.png`), and fails a scene whose words do
+  not fit: at its last paragraph the view goes on to what follows it
+  (its sources) only as far as that paragraph stays in view, so keep a
+  scene's last paragraph and its sources short (a source a line).
+  learncheck runs each figure with each paragraph.
 
 ### Questions
 

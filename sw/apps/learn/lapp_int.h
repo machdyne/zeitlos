@@ -202,6 +202,7 @@ bool lv_hot(int action, int arg);
 void lv_done_draw(ld_page_t *p);
 bool lv_done_key(uint32_t key);
 bool lv_ready(void);			// may the learner go on from this step?
+int lv_below(void);				// px of the step, as last drawn, below the view
 bool lv_wheel(int notches);		// false if the view did not move
 void lv_scrolled(ld_page_t *p);	// draws a pending scroll: pixels moved, the band uncovered
 bool lv_mouse(int type, int x, int y);	// LA_DOWN/MOVE/UP: the figure's; true if taken
