@@ -207,12 +207,13 @@ Zeitlos will initially support ECP5, Artix-7, GateMate FPGAs.
 
 The following boards are fully supported:
 
- - [Machdyne Obst](https://github.com/machdyne/obst) (see [DFU upgrade docs](docs/dfu_upgrade.md))
- - [Machdyne Lakritz](https://github.com/machdyne/lakritz) (see [DFU upgrade docs](docs/dfu_upgrade.md))
+ - [Machdyne Konfekt](https://github.com/machdyne/konfekt)
+ - [Machdyne Lakritz](https://github.com/machdyne/lakritz)
  - [Machdyne Mozart](https://github.com/machdyne/mozart) / [ML1](https://github.com/machdyne/sechzig)
  - [Machdyne Mozart](https://github.com/machdyne/mozart) / [ML2](https://github.com/machdyne/sechzig)
  - [Machdyne Sergei](https://github.com/machdyne/sergei) / [ML1](https://github.com/machdyne/sechzig)
  - [Machdyne Sergei](https://github.com/machdyne/sergei) / [ML2](https://github.com/machdyne/sechzig)
+ - [Machdyne Obst](https://github.com/machdyne/obst)
  - [Radiona ULX3S](https://radiona.org/ulx3s/) (85F tested, see [docs/ulx3s.md](docs/ulx3s.md))
  - (more soon)
 
@@ -221,7 +222,6 @@ Packed utilisation and routed clocks for every board that builds:
 
 The following boards are currently partially supported or untested:
 
- - [Machdyne Konfekt](https://github.com/machdyne/konfekt) (builds and meets timing; untested on hardware)
  - [Machdyne Minze](https://github.com/machdyne/minze) (builds and meets timing; untested on hardware)
  - [Machdyne Schoko](https://github.com/machdyne/schoko) (builds and meets timing; untested on hardware)
  - [Machdyne Noir](https://github.com/machdyne/noir) (DDR3; builds and meets timing; untested on hardware)
