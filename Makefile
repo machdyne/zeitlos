@@ -1130,8 +1130,11 @@ CORE_BUDGETS_NORMAL = fs=35K/80K usb=35K/60K usbd=5696/8448 wm=89536/168K net=10
 # ethernet, and the netx handover. net is then 251,421 bytes, and net
 # 287K -> 264K pays for fs 77,312 -> 79,360 and wm 151K -> 156,672.
 # usbd 5,632 -> 5,696 in flash (5,659, the USB device phases).
+# December 2026: repl 308K -> 310K of RAM. ms's GC safety fix (9b6e4e3)
+# took it to 315,440 bytes, 48 over 308K. From the small RAM rule's
+# spare, which net's smaller build left: 1,005 -> 1,007 of 1,024 KB.
 CORE_BUDGETS_SMALL = fs=36K/79360 usb=35K/53504 usbd=5696/8K wm=84K/156672 net=104K/264K term=62K/138K \
-	console=10K/12544 cron=18K/48K text=88K/212K files=66K/138K repl=124K/308K \
+	console=10K/12544 cron=18K/48K text=88K/212K files=66K/138K repl=124K/310K \
 	welcome=42K/76K read=70K/210K keyboard=38K/64K
 CORE_RESERVE = 59136
 # Core apps stored as they are, not compressed: their budget is then
