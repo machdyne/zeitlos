@@ -376,6 +376,89 @@ def main():
             _fat.build, ZR.mkfatimg.build = real_fat, real_zr_fat
             ZR._publish_store = real_store
 
+        print("\n== session 6: gateware built elsewhere ==")
+        #
+        # What the release workflow does (docs/releases.md, "A release
+        # from a tag"): each target's gateware in a job of its own, then
+        # one build that assembles them. The assembled release must have
+        # the same assets as one built in one go, and must refuse any
+        # bitstream that is not of this commit, not the recorded one, or
+        # that missed timing.
+        shutil.rmtree(OUT, ignore_errors=True)
+        gw = os.path.join(ROOT, "release/dist", VERSION + "-gw")
+        shutil.rmtree(gw, ignore_errors=True)
+        created.append(gw)
+        real_gwdir = ZR.gatewaredir
+        ZR.gatewaredir = lambda: gw
+        pair = ["lakritz_gpio", "mozart_ml1"]
+        try:
+            r = run_build(pair)
+            whole = sorted(os.listdir(OUT))
+            shutil.rmtree(OUT)
+
+            for name in pair:
+                r = run_build([name], extra=["--gateware-only"])
+                if r.returncode:
+                    failures.append("--gateware-only %s failed: %s"
+                                    % (name, r.stdout[-500:]))
+            r = run_build(pair, extra=["--gateware-from", gw])
+            if r.returncode or sorted(os.listdir(OUT)) != whole:
+                failures.append("a release from prebuilt gateware is not the "
+                                "one built in one go: %s" % r.stdout[-800:])
+            else:
+                print("   the same %d assets as a build in one go" % len(whole))
+            for t in manifest()["targets"]:
+                if not t["timing"]["clocks"] or "attempts" not in t["pnr"]:
+                    failures.append("%s: no timing in the manifest" % t["target"])
+            for name in pair:
+                bit = "zeitlos-%s-gateware.bit" % name
+                with open(os.path.join(gw, bit), "rb") as a, \
+                        open(os.path.join(OUT, bit), "rb") as b:
+                    if a.read() != b.read():
+                        failures.append("%s is not the one handed over" % bit)
+
+            rec = os.path.join(gw, "zeitlos-mozart_ml1-gateware.json")
+            with open(rec) as f:
+                good = f.read()
+
+            def refused(what, word, change=None, bit=None):
+                shutil.rmtree(OUT, ignore_errors=True)
+                d = json.loads(good)
+                if change:
+                    change(d)
+                with open(rec, "w") as f:
+                    json.dump(d, f)
+                try:
+                    r = run_build(pair, extra=["--gateware-from", gw])
+                    msg = r.stdout if r.returncode else ""
+                except build_mod.BuildError as e:
+                    msg = str(e)
+                if word not in msg:
+                    failures.append("%s was not refused (%r)" % (what, msg[-300:]))
+                elif os.path.isdir(OUT):
+                    failures.append("%s was refused only after building" % what)
+                else:
+                    print("   refused: %s" % what)
+
+            refused("another commit's bitstream", "commit",
+                    lambda d: d.update(commit="0" * 40))
+            refused("another version's bitstream", "version",
+                    lambda d: d.update(version="9.9.9"))
+            refused("a bitstream with other defines", "defines",
+                    lambda d: d["defines"].update(EXTRA="1"))
+            refused("one that missed timing", "missed timing",
+                    lambda d: d["timing"].update(failed=True))
+            refused("one with no timing report", "no timing report",
+                    lambda d: d["timing"].update(clocks=[]))
+            with open(os.path.join(gw, "zeitlos-mozart_ml1-gateware.bit"),
+                      "ab") as f:
+                f.write(b"x")
+            refused("a changed bitstream", "sha256")
+            os.unlink(os.path.join(gw, "zeitlos-mozart_ml1-gateware.bit"))
+            refused("a missing one", "no zeitlos-mozart_ml1-gateware.bit")
+        finally:
+            ZR.gatewaredir = real_gwdir
+
     finally:
         for p in created:
             if os.path.isdir(p):

@@ -7,8 +7,8 @@
 #   - Lakritz's gateware: synthesis and place-and-route with the OSS CAD
 #     Suite, failing if a clock misses timing after routing.
 #
-# All boards' gateware is not built here: about as long as a release,
-# so that is `zrelease build`'s, on a machine of one's own.
+# All targets' gateware is release.yml's, which can be started by hand
+# as a rehearsal.
 
 name: weekly
 

@@ -86,7 +86,7 @@ def fake_run(pnr_text):
                           if c.startswith("BOARD=")), "lakritz").lower()
             outdir = os.path.join("output", board)
         out = os.path.join(ROOT, outdir)
-        if "zeitlos_pico" in cmd or "soc" in cmd:
+        if {"zeitlos_pico", "soc", "pnr_again"} & set(cmd):
             os.makedirs(out, exist_ok=True)
             with open(os.path.join(out, "soc.bit"), "wb") as f:
                 f.write(os.urandom(412 * 1024))
@@ -274,6 +274,59 @@ def main():
             failures.append("--gateware-only recorded %s" % r["artifacts"])
         else:
             print("   %s, and nothing else" % made[0])
+
+        # --- 2d. a seed that never routes -----------------------------
+        #
+        # The first run is stopped by the time limit (make reports
+        # timeout's 124), the second seed routes: the target is built,
+        # with that seed recorded. When none routes there is no
+        # bitstream, and --allow-timing-fail must not pretend otherwise.
+        print("\n== a seed that does not route ==")
+        ok_run = fake_run(FAKE_PNR)
+
+        def stuck(until):
+            calls = []
+
+            def _run(cmd, cwd, env=None, dry=False, echo=True):
+                if "PNR_LIMIT=timeout 60m" in cmd:
+                    calls.append(cmd)
+                    if len(calls) <= until:
+                        o = os.path.join(ROOT, "output/releases/lakritz")
+                        os.makedirs(o, exist_ok=True)
+                        open(os.path.join(o, "soc.json"), "w").close()
+                        raise build_mod.BuildError(
+                            "command failed: make\n\nmake: *** [Makefile:1: "
+                            "output/releases/lakritz/soc.config] Error 124")
+                    os.makedirs(os.path.join(ROOT, "output/releases/lakritz"),
+                                exist_ok=True)
+                    with open(os.path.join(ROOT, "output/releases/lakritz",
+                                           "pnr.log"), "w") as f:
+                        f.write(FAKE_PNR)
+                    return ""
+                return ok_run(cmd, cwd, env, dry, echo)
+            return _run
+
+        t = spec.load_target(ROOT, "lakritz_gpio")
+        build_mod.run = stuck(1)
+        r = build_mod.build_target(ROOT, t, version, gw_out, None,
+                                   gateware_only=True)
+        seeds = [(a["seed"], a["passed"]) for a in r["pnr"]["attempts"]]
+        if seeds != [(None, False), (2, True)] or r["timing"]["failed"]:
+            failures.append("a stuck seed was not followed by the next: %s"
+                            % seeds)
+        else:
+            print("   stopped, and seed 2 built it")
+        build_mod.run = stuck(9)
+        try:
+            build_mod.build_target(ROOT, t, version, gw_out, None,
+                                   gateware_only=True, allow_timing_fail=True)
+            failures.append("a target no seed routed was built")
+        except build_mod.BuildError as e:
+            if "did not route" not in str(e):
+                failures.append("wrong refusal of an unrouted target: %s" % e)
+            else:
+                print("   no seed routes: refused, --allow-timing-fail or not")
+        build_mod.run = fake_run(FAKE_PNR)
 
         # --- 3. the images really do contain what they claim ----------
         print("\n== image contents ==")

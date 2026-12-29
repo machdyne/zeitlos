@@ -345,6 +345,9 @@ def load_scroll(path, opts):
 # filename. `docs/` here is consistent about having one, which is why
 # a result can say "Memory Translation Unit" rather than "mtu.md".
 
+_H1 = re.compile(r"^# +(.+)$", re.M)
+
+
 @adapter("mdtree")
 def load_mdtree(path, opts):
     src = opts.get("prefix", "docs")

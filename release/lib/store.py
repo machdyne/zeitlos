@@ -175,6 +175,13 @@ def _index_text(store):
     return "\n".join(lines) + "\n"
 
 
+def reindex(store):
+    """INDEX again, from the manifests in the store: after a release was
+    added to it by copying (`zrelease fetch`) rather than publish()."""
+    _write_atomic(os.path.join(store, "INDEX"),
+                  _index_text(store).encode("utf-8"))
+
+
 def publish(store, m, sources, latest=True, verbose=True):
     """Publish manifest `m` into `store`.
 

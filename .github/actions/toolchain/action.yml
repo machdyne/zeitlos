@@ -1,0 +1,70 @@
+# The toolchains a release is built with, at fixed versions, for the jobs
+# of .github/workflows/release.yml. The RISC-V GCC is the one the core
+# app budgets are set with (docs/build.md); the OSS CAD Suite is pinned
+# because timing closes on a seed of one nextpnr, not of any nextpnr.
+# 2026-12-27 never finished routing lakritz_gpio (docs/releases.md).
+# weekly.yml takes the newest suite on purpose: it says when moving this
+# pin will need work.
+name: toolchain
+description: xPack RISC-V GCC, and the OSS CAD Suite if asked for
+inputs:
+  fpga:
+    description: "'true' to install the OSS CAD Suite too"
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Versions
+      id: v
+      shell: bash
+      run: |
+        echo "xpack=15.2.0-1" >> "$GITHUB_OUTPUT"
+        echo "osscad=2026-10-14" >> "$GITHUB_OUTPUT"
+
+    - name: RISC-V GCC (cached)
+      id: xpack
+      uses: actions/cache@v4
+      with:
+        path: /opt/xpack
+        key: xpack-riscv-${{ steps.v.outputs.xpack }}
+
+    - name: RISC-V GCC
+      shell: bash
+      env:
+        V: ${{ steps.v.outputs.xpack }}
+        HIT: ${{ steps.xpack.outputs.cache-hit }}
+      run: |
+        if [ "$HIT" != true ]; then
+          sudo mkdir -p /opt/xpack && sudo chown "$USER" /opt/xpack
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/xpack.tgz" \
+            "https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v$V/xpack-riscv-none-elf-gcc-$V-linux-x64.tar.gz"
+          tar -C /opt/xpack -xzf "$RUNNER_TEMP/xpack.tgz"
+          rm "$RUNNER_TEMP/xpack.tgz"
+        fi
+        p="/opt/xpack/xpack-riscv-none-elf-gcc-$V/bin/riscv-none-elf-"
+        "${p}gcc" --version | head -1
+        echo "PREFIX=$p" >> "$GITHUB_ENV"
+        echo "RISCV_PREFIX=$p" >> "$GITHUB_ENV"
+
+    - name: OSS CAD Suite (cached)
+      if: inputs.fpga == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ~/oss-cad-suite.tgz
+        key: oss-cad-suite-${{ steps.v.outputs.osscad }}
+
+    - name: OSS CAD Suite
+      if: inputs.fpga == 'true'
+      shell: bash
+      env:
+        V: ${{ steps.v.outputs.osscad }}
+      run: |
+        if [ ! -f ~/oss-cad-suite.tgz ]; then
+          curl -fsSL --retry 5 -o ~/oss-cad-suite.tgz.part \
+            "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/$V/oss-cad-suite-linux-x64-${V//-/}.tgz"
+          mv ~/oss-cad-suite.tgz.part ~/oss-cad-suite.tgz
+        fi
+        tar -C "$RUNNER_TEMP" -xzf ~/oss-cad-suite.tgz
+        echo "$RUNNER_TEMP/oss-cad-suite/bin" >> "$GITHUB_PATH"
+        "$RUNNER_TEMP/oss-cad-suite/bin/yosys" -V
+        "$RUNNER_TEMP/oss-cad-suite/bin/nextpnr-ecp5" --version

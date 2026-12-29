@@ -39,6 +39,63 @@ Publishing is a network operation that is awkward to take back. `ship`
 never builds: if `dist/<version>/` is missing it says so rather than
 helpfully rebuilding something nobody has looked at.
 
+Or push the tag and let GitHub build it, as a draft: next section.
+
+---
+
+## A release from a tag
+
+```
+$ git tag v0.1.0 && git push origin v0.1.0     # zversion.h must say 0.1.0
+  ... Actions > release; then flash one of the draft's images, try it ...
+$ git fetch --tags
+$ release/zrelease fetch v0.1.0                # the assets and the update store, checked
+$ release/zrelease ship v0.1.0 --server-only   # signs the store, uploads it and the images
+$ gh release edit v0.1.0 --draft=false         # published
+```
+
+`.github/workflows/release.yml` makes every asset `zrelease build` makes,
+with the same code: each target's gateware in a job of its own
+(`build --gateware-only`), then one job that compiles the kernel and the
+apps once and assembles every image from those bitstreams
+(`build VERSION --gateware-from DIR`). It ends in a **draft** release,
+which only maintainers see: building and publishing stay two decisions
+([below](#what-will-stop-a-build-and-why)), with a board in between.
+
+**A rehearsal**: Actions, release, Run workflow, on any branch. The same
+build, no release; the images (without Ark Medium) are the run's
+`rehearsal` artifact for three days.
+
+- **Each bitstream has a record** beside it,
+  `zeitlos-<target>-gateware.json`: version, commit, defines, SHA-256,
+  timing and seeds. `--gateware-from` refuses one of another commit, one
+  that is not the file recorded, or one that missed timing, before it
+  compiles anything.
+- **Timing** has five seeds here, not three: a job has hours and nothing
+  waits for it. A target that misses on all five fails its job, and there
+  is no release until it is fixed or `--allow-timing-fail` is given in the
+  workflow, deliberately. The other targets' jobs carry on, and "Re-run
+  failed jobs" keeps what they built.
+- **The tools are pinned**, in `.github/actions/toolchain`: a seed that
+  closes timing does so with one nextpnr. The OSS CAD Suite is that of
+  2026-10-14 because 2026-12-27's nextpnr never finishes routing
+  `lakritz_gpio` (5 arcs left, for good), from the same netlist the older
+  one routes in seven minutes. `weekly.yml` builds with the newest suite,
+  which says what moving the pin would take.
+- **The signing key is not on GitHub.** `fetch` checks that the tag here,
+  the workflow's run and `MANIFEST.json` name one commit, and the assets
+  against `SHA256SUMS`, and puts everything where `build` would have.
+  Signing it is then vouching for what GitHub built.
+- **The recorded voice** comes from an earlier release's card, by hash
+  (`VOICE_FROM` in the workflow), since `tools/speech` needs gigabytes of
+  recordings. After changing it, build and `ship` one release from a
+  machine that has the new pack, and name that release there.
+- **The Ark packs** (Ark Lite, Ark Medium, and the `edu` courses that
+  `update -s edu` offers) are built when their recipes or the Ark have
+  changed, and kept in the Actions cache otherwise.
+- A tag whose release is **published** is refused: nothing replaces a
+  public asset from here. `ship` still does.
+
 ---
 
 ## What comes out
@@ -568,6 +625,12 @@ every attempt's result) and in `soc.bit.prov`, and the failed runs' logs
 are kept as `pnr.seedN.log`. A pass on a retry is reported: the target
 is close to the edge. `--pnr-attempts N` changes the number of runs
 (1 turns retrying off) and `--pnr-seeds` names the seeds to retry with.
+
+**A run that does not finish is a miss too.** On a nearly full part a
+seed can leave nextpnr ripping up the same few arcs for ever, without
+failing. After 60 minutes (`--pnr-minutes`) a run is stopped and the next
+seed tried. If none routes there is no bitstream, and
+`--allow-timing-fail` does not help.
 
 **A nearly full part is warned about.** At 95% of the LUTs or more the
 build prints a warning: timing gets harder and less repeatable as the

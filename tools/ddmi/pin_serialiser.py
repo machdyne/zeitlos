@@ -169,6 +169,21 @@ def main():
         print("pin_serialiser: no 378 MHz serialiser in this build; nothing pinned")
         return
 
+    # ... and drives the picture. A build without screen modes (the
+    # console profile, Obst) has gpu_vchar.v all the same, unused, and
+    # the registers with keep on them (p_x, q_x, rg_x) outlive the rest:
+    # flip-flops that go nowhere. gpu_ddmi.v's serialiser makes its
+    # picture, at 126 MHz, and needs no pinning.
+    read = {b for cell in cells.values()
+            for port, bits in cell.get("connections", {}).items()
+            if cell.get("port_directions", {}).get(port) != "output"
+            for b in bits}
+    if not any(b in read for lane in LANES for name in flops("q_" + lane)
+               for b in cells[name]["connections"].get("Q", [])):
+        print("pin_serialiser: the 378 MHz serialiser is not used in this "
+              "build; nothing pinned")
+        return
+
     cols = {}
     for lane, port in LANES.items():
         site = sites.get(port)

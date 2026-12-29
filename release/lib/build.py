@@ -43,6 +43,7 @@
 # Between 3 and 5 the pnr log is read for timing. See check_timing().
 #
 
+import json
 import os
 import re
 import shutil
@@ -261,6 +262,8 @@ def check_timing(pnr_log, strict_io_timing=False):
 
 
 def timing_summary(t):
+    if t.get("not_routed"):
+        return "not routed after %d minutes" % t["not_routed"]
     if not t["clocks"]:
         return "no timing data"
     parts = []
@@ -443,6 +446,16 @@ def target_zar(root, target, software, dry=False):
 # over on every seed.
 PNR_ATTEMPTS = 3
 
+# -- a seed that does not route --
+#
+# On a nearly full part a seed can leave nextpnr ripping up the same few
+# arcs for ever (December 2026, lakritz_gpio at 93%: 5 arcs left after
+# nine minutes, the same 5 twenty minutes later; another nextpnr routed
+# that netlist in seven). It never fails, so nothing would try the next
+# seed. A run is therefore stopped after this many minutes and counts as
+# a miss. A run that does route takes 5 to 15 minutes; 0 is no limit.
+PNR_MINUTES = 60
+
 # Utilisation at or above this (percent of the LUTs) is warned about:
 # place and route gets slower and timing worse as a part fills, well
 # before it runs out.
@@ -460,6 +473,35 @@ def board_pnr_seed(root, common):
     return int(out) if out.isdigit() else None
 
 
+def run_pnr(cmd, root, boutput, minutes, dry=False):
+    """run() a make that ends in place and route, limited to `minutes`.
+    True if it finished, False if the limit stopped it; any other
+    failure is run()'s BuildError."""
+    if minutes:
+        cmd = cmd + ["PNR_LIMIT=timeout %dm" % minutes]
+    # from the last run, or a time limit could pass for a result
+    for stale in ("soc.config", "pnr.log"):
+        p = os.path.join(boutput, stale)
+        if not dry and os.path.exists(p):
+            os.unlink(p)
+    try:
+        run(cmd, root, dry=dry)
+        return True
+    except BuildError as e:
+        # timeout(1)'s own status, as make reports it, and a netlist to
+        # try again from
+        if minutes and re.search(r"\*\*\* .*Error 124\b", str(e)) and \
+                os.path.exists(os.path.join(boutput, "soc.json")):
+            return False
+        raise
+
+
+def not_routed(minutes):
+    """check_timing()'s result for a run the limit stopped."""
+    return {"clocks": [], "rounds": 0, "failed": True, "failing": [],
+            "advisory": [], "utilisation": {}, "not_routed": minutes}
+
+
 def retry_seeds(first, attempts, seeds=None):
     if seeds:
         return [s for s in seeds if s != first][:max(attempts - 1, 0)]
@@ -467,11 +509,194 @@ def retry_seeds(first, attempts, seeds=None):
     return [base + k for k in range(1, attempts)]
 
 
+# -- gateware built somewhere else (docs/releases.md, "A release from a tag") --
+#
+# `build --gateware-only` writes a record beside each bitstream: which
+# commit and version it is, its hash, and the timing report and seeds the
+# manifest needs. `build VERSION --gateware-from DIR` takes the pair in
+# place of synthesis and place and route, and refuses one that is not of
+# this commit, not the bitstream recorded, or that missed timing: a
+# release assembled from parts must be the release one machine would have
+# built.
+
+def gateware_names(target_name):
+    stem = "zeitlos-%s-gateware" % target_name
+    return stem + ".bit", stem + ".json"
+
+
+def write_gateware_record(outdir, result, version, commit, dirty):
+    bit, rec = gateware_names(result["target"])
+    with open(os.path.join(outdir, rec), "w") as f:
+        json.dump({"target": result["target"], "version": version,
+                   "commit": commit, "dirty": bool(dirty),
+                   "defines": result["defines"],
+                   "sha256": mkflashimg.sha256(os.path.join(outdir, bit)),
+                   "timing": result["timing"], "pnr": result["pnr"]},
+                  f, indent=1, sort_keys=True)
+        f.write("\n")
+
+
+def load_gateware(gwdir, target, version, commit, allow_timing_fail=False,
+                  allow_dirty=False):
+    """(bitstream path, record) for `target`, or BuildError."""
+    bit, rec = (os.path.join(gwdir, n) for n in gateware_names(target.name))
+    for p in (bit, rec):
+        if not os.path.isfile(p):
+            raise BuildError("%s: no %s in %s" % (target.name,
+                                                  os.path.basename(p), gwdir))
+    with open(rec) as f:
+        try:
+            r = json.load(f)
+        except ValueError as e:
+            raise BuildError("%s: %s" % (rec, e))
+    for key, want in (("target", target.name), ("version", version),
+                      ("commit", commit), ("defines", dict(target.defines)),
+                      ("sha256", mkflashimg.sha256(bit))):
+        if r.get(key) != want:
+            raise BuildError("%s: the bitstream in %s has %s %s, not %s"
+                             % (target.name, gwdir, key, r.get(key), want))
+    if r.get("dirty") and not allow_dirty:
+        raise BuildError("%s: the bitstream in %s was built from a tree with "
+                         "uncommitted changes" % (target.name, gwdir))
+    if not r["timing"]["clocks"]:
+        raise BuildError("%s: the bitstream in %s has no timing report"
+                         % (target.name, gwdir))
+    if r["timing"]["failed"] and not allow_timing_fail:
+        raise BuildError("%s: the bitstream in %s missed timing: %s"
+                         % (target.name, gwdir, timing_summary(r["timing"])))
+    return bit, r
+
+
+def build_image(root, target, version, outdir, software, bitstream, result,
+                lay, dry=False, full_image=False):
+    """The flash image (and DFU image) of one target, from its bitstream
+    and the shared software: build_target()'s last step."""
+    board_lc = target.board.lower()
+
+    print("  [4/4] flash image")
+
+    if dry:
+        return result
+
+    parts = {
+        "gateware": bitstream,
+        "kernel": software["kernel"],
+        "apps": target_zar(root, target, software),
+    }
+    # The jumploader (docs/zboot.md sec. 5) is opt-in, JUMP=1, and
+    # lives past the first 2 MB -- outside a release image, which is
+    # the first 2 MB. Gateware packed to reload from it would boot
+    # from this image and then never reboot, so a release refuses
+    # to be built that way.
+    jump_bit = os.path.join(os.path.dirname(bitstream), "jump.bit")
+    if os.path.exists(jump_bit):
+        raise BuildError(
+            "%s: %s exists, but %s's gateware does not reload through a "
+            "jumploader (JUMP is not set): a stale build? Delete it."
+            % (target.name, jump_bit, board_lc))
+    img, rows = mkflashimg.build(lay, parts, full=full_image)
+
+    # -- Asset names carry the TARGET but not the VERSION -----------
+    #
+    # "zeitlos-lakritz_uart.img" rather than
+    # "zeitlos-v0.0.3-lakritz_uart.img", so that
+    #
+    #   .../releases/latest/download/zeitlos-lakritz_uart.img
+    #
+    # is a permanent URL that always resolves to the newest release.
+    # The project README can then print a command that stays
+    # correct, which a versioned name would make impossible -- and
+    # that README already relies on exactly this for
+    # zeitlos.img.gz.
+    #
+    # The version is not lost: it is the release tag, it is in
+    # MANIFEST.json, it is in README.txt next to the files, and the
+    # info app reports it from the running system. A filename is the
+    # one place it is least useful and most costly.
+    os.makedirs(outdir, exist_ok=True)
+    stem = "zeitlos-%s" % target.name
+    img_path = os.path.join(outdir, stem + ".img")
+    with open(img_path, "wb") as f:
+        f.write(img)
+    print()
+    print(mkflashimg.describe(rows, len(img), lay["flash_size"]))
+    print()
+
+    # The bitstream also ships on its own, for the fourth iteration
+    # of a debugging session when rewriting 1.5MB over JTAG to
+    # change one thing is the slow part.
+    #
+    # The core app archive does NOT ship per target any more -- it
+    # is byte-identical on every board now that net picks its
+    # driver at runtime, so cmd_build writes one zeitlos-apps.zar
+    # alongside zeitlos-kernel.bin.
+    dst = os.path.join(outdir, stem + "-gateware.bit")
+    shutil.copy2(parts["gateware"], dst)
+    result["artifacts"]["gateware"] = os.path.basename(dst)
+
+    # The jumploader ships on its own too: it is built for the die,
+    # so it is per target like the gateware, and flashing the
+    # gateware alone onto a board that has never had one needs it.
+    # As a .bin, not a .bit: openFPGALoader writes only what follows
+    # a .bit's header, and the header carries the ZJUMP1 line the
+    # kernel re-points the jumploader by. The bytes are the .bit's.
+    if "jump" in parts:
+        dst = os.path.join(outdir, stem + "-jump.bin")
+        shutil.copy2(parts["jump"], dst)
+        result["artifacts"]["jumploader"] = os.path.basename(dst)
+        result["jump_addr"] = next(r.offset for r in lay["regions"] if r.key == "jump")
+
+    # -- DFU variant ------------------------------------------------
+    #
+    # The same four artifacts with the gateware relocated to the
+    # bootloader's user partition, trimmed to start there. This is
+    # what `dfu-util -a 0 -D` writes, so it must not be padded at
+    # the front and must not be the full 2MB.
+    #
+    # Emitted alongside the .img rather than instead of it: a board
+    # with a DFU bootloader can still be flashed over JTAG, and the
+    # .img is what does that.
+    if target.dfu_base:
+        dimg, drows = mkflashimg.build_dfu(lay, parts, target.dfu_base)
+        dfu_path = os.path.join(outdir, stem + "-dfu.bin")
+        with open(dfu_path, "wb") as f:
+            f.write(dimg)
+        print("    DFU image (dfu-util -a 0 -D), user partition at "
+              "0x%06x:" % target.dfu_base)
+        print("      %-28s %7d bytes (%d KB)"
+              % (os.path.basename(dfu_path), len(dimg), len(dimg) // 1024))
+        gwrow = next((r for r in drows if r[0].key == "gateware"), None)
+        if gwrow:
+            print("      gateware %d of %d bytes (%d%% -- the rest of "
+                  "the partition is the same regions at the same "
+                  "absolute offsets)"
+                  % (gwrow[2], gwrow[3], gwrow[2] * 100 // gwrow[3]))
+        print()
+        result["artifacts"]["dfu_image"] = os.path.basename(dfu_path)
+        result["dfu_base"] = target.dfu_base
+        result["dfu_image_bytes"] = len(dimg)
+
+    result["artifacts"]["flash_image"] = os.path.basename(img_path)
+    result["image_bytes"] = len(img)
+    if parts["apps"] != software["zar"]:
+        dst = os.path.join(outdir, "zeitlos-%s-apps.zar" % target.name)
+        shutil.copy2(parts["apps"], dst)
+        result["artifacts"]["apps"] = os.path.basename(dst)
+    result["regions"] = [
+        {"region": r.key, "offset": r.offset, "used": used,
+         "limit": limit, "file": os.path.basename(p.path)}
+        for r, p, used, limit in rows
+    ]
+
+    return result
+
+
 def build_target(root, target, version, outdir, software, dry=False,
                  allow_timing_fail=False, keep_generated=False,
                  jobs=None, full_image=False, strict_io_timing=False,
                  pnr_attempts=PNR_ATTEMPTS, pnr_seeds=None,
-                 gateware_only=False):
+                 pnr_minutes=PNR_MINUTES,
+                 gateware_only=False, gateware_from=None, allow_dirty=False):
     """Gateware and BIOS for one target, then its flash image.
 
     `software` is what build_software() returned -- the kernel and the
@@ -480,6 +705,10 @@ def build_target(root, target, version, outdir, software, dry=False,
     gateware_only (zrelease build --gateware-only): stop after the timing
     gate, and copy the bitstream into `outdir` as the release would name
     it; `software` is then None, and nothing else is built.
+
+    gateware_from (zrelease build --gateware-from DIR): no synthesis or
+    place and route; the bitstream and its timing come from DIR, where
+    --gateware-only put them (load_gateware()).
     """
     lay = layout_mod.load(root)
     arch = software["arch"] if software else spec.derive_arch(root)
@@ -530,6 +759,17 @@ def build_target(root, target, version, outdir, software, dry=False,
     if cov:
         raise BuildError("%s: %s" % (target.name, "\n  ".join(cov)))
 
+    if gateware_from:
+        bitstream, rec = load_gateware(gateware_from, target, version, commit,
+                                       allow_timing_fail=allow_timing_fail,
+                                       allow_dirty=allow_dirty)
+        print("  gateware from %s: %s" % (gateware_from,
+                                          timing_summary(rec["timing"])))
+        result["timing"] = rec["timing"]
+        result["pnr"] = rec["pnr"]
+        return build_image(root, target, version, outdir, software, bitstream,
+                           result, lay, dry=dry, full_image=full_image)
+
     with gen.Generated(root, keep=keep_generated) as g:
         # -- generated inputs ------------------------------------------
         g.write("rtl/zspec.vh", gen.zspec_vh(target, version, commit))
@@ -572,10 +812,12 @@ def build_target(root, target, version, outdir, software, dry=False,
         print("  [3/4] gateware (yosys + nextpnr -- this is the slow one)")
         # No `jumploader`: releases are built without JUMP (refused
         # above), and a release image has none (docs/zboot.md sec. 5).
-        run(mk + common + ["zeitlos_pico", "bios", "soc"], root, dry=dry)
+        routed = run_pnr(mk + common + ["zeitlos_pico", "bios", "soc"], root,
+                         boutput, pnr_minutes, dry=dry)
 
         pnr_log = os.path.join(boutput, "pnr.log")
-        timing = check_timing(pnr_log, strict_io_timing=strict_io_timing)
+        timing = check_timing(pnr_log, strict_io_timing=strict_io_timing) \
+            if routed else not_routed(pnr_minutes)
         print("        %s" % timing_summary(timing))
 
         # -- another seed if that one missed (see PNR_ATTEMPTS) --------
@@ -584,20 +826,24 @@ def build_target(root, target, version, outdir, software, dry=False,
                   "passed": not timing["failed"]}]
         if timing["failed"] and not dry:
             for seed in retry_seeds(first, pnr_attempts, pnr_seeds):
-                shutil.copyfile(pnr_log, os.path.join(
-                    boutput, "pnr.seed%s.log" % (tries[-1]["seed"] or "default")))
-                print("        missed timing -- placing and routing again "
+                if os.path.exists(pnr_log):
+                    shutil.copyfile(pnr_log, os.path.join(
+                        boutput, "pnr.seed%s.log" % (tries[-1]["seed"] or "default")))
+                print("        missed -- placing and routing again "
                       "with seed %d (attempt %d of %d)"
                       % (seed, len(tries) + 1, pnr_attempts))
-                run(mk + common + ["PNR_SEED=%d" % seed, "pnr_again"], root)
+                routed = run_pnr(mk + common + ["PNR_SEED=%d" % seed,
+                                                "pnr_again"],
+                                 root, boutput, pnr_minutes)
                 timing = check_timing(pnr_log,
-                                      strict_io_timing=strict_io_timing)
+                                      strict_io_timing=strict_io_timing) \
+                    if routed else not_routed(pnr_minutes)
                 tries.append({"seed": seed, "summary": timing_summary(timing),
                               "passed": not timing["failed"]})
                 print("        %s" % timing_summary(timing))
                 if not timing["failed"]:
                     break
-            if len(tries) > 1:
+            if len(tries) > 1 and routed:
                 # pack again: soc.bit is the first seed's until now
                 run(mk + common + ["soc"], root)
                 if not timing["failed"]:
@@ -627,6 +873,19 @@ def build_target(root, target, version, outdir, software, dry=False,
                       % (key, u[key]["percent"]))
                 print("        consider what this target can leave out "
                       "(its spec's defines).")
+
+        if timing.get("not_routed"):
+            # no bitstream, so nothing --allow-timing-fail could allow
+            raise BuildError(
+                "%s did not route: %s.\n\n"
+                "  Each run was stopped after %d minutes (--pnr-minutes). "
+                "Another nextpnr, more seeds\n"
+                "  (--pnr-attempts), or a smaller design (its spec's defines) "
+                "are what there is to try."
+                % (target.name,
+                   "; ".join("seed %s: %s" % (t["seed"] or "default",
+                                              t["summary"]) for t in tries),
+                   pnr_minutes))
 
         if timing["failed"] and not allow_timing_fail:
             names = ", ".join("%s (%.1f of %.1f MHz)"
@@ -661,119 +920,6 @@ def build_target(root, target, version, outdir, software, dry=False,
             result["artifacts"]["gateware"] = os.path.basename(dst)
             return result
 
-        print("  [4/4] flash image")
-
-        if dry:
-            return result
-
-        parts = {
-            "gateware": os.path.join(boutput, "soc.bit"),
-            "kernel": software["kernel"],
-            "apps": target_zar(root, target, software),
-        }
-        # The jumploader (docs/zboot.md sec. 5) is opt-in, JUMP=1, and
-        # lives past the first 2 MB -- outside a release image, which is
-        # the first 2 MB. Gateware packed to reload from it would boot
-        # from this image and then never reboot, so a release refuses
-        # to be built that way.
-        jump_bit = os.path.join(boutput, "jump.bit")
-        if os.path.exists(jump_bit):
-            raise BuildError(
-                "%s: %s exists, but %s's gateware does not reload through a "
-                "jumploader (JUMP is not set): a stale build? Delete it."
-                % (target.name, jump_bit, board_lc))
-        img, rows = mkflashimg.build(lay, parts, full=full_image)
-
-        # -- Asset names carry the TARGET but not the VERSION -----------
-        #
-        # "zeitlos-lakritz_uart.img" rather than
-        # "zeitlos-v0.0.3-lakritz_uart.img", so that
-        #
-        #   .../releases/latest/download/zeitlos-lakritz_uart.img
-        #
-        # is a permanent URL that always resolves to the newest release.
-        # The project README can then print a command that stays
-        # correct, which a versioned name would make impossible -- and
-        # that README already relies on exactly this for
-        # zeitlos.img.gz.
-        #
-        # The version is not lost: it is the release tag, it is in
-        # MANIFEST.json, it is in README.txt next to the files, and the
-        # info app reports it from the running system. A filename is the
-        # one place it is least useful and most costly.
-        os.makedirs(outdir, exist_ok=True)
-        stem = "zeitlos-%s" % target.name
-        img_path = os.path.join(outdir, stem + ".img")
-        with open(img_path, "wb") as f:
-            f.write(img)
-        print()
-        print(mkflashimg.describe(rows, len(img), lay["flash_size"]))
-        print()
-
-        # The bitstream also ships on its own, for the fourth iteration
-        # of a debugging session when rewriting 1.5MB over JTAG to
-        # change one thing is the slow part.
-        #
-        # The core app archive does NOT ship per target any more -- it
-        # is byte-identical on every board now that net picks its
-        # driver at runtime, so cmd_build writes one zeitlos-apps.zar
-        # alongside zeitlos-kernel.bin.
-        dst = os.path.join(outdir, stem + "-gateware.bit")
-        shutil.copy2(parts["gateware"], dst)
-        result["artifacts"]["gateware"] = os.path.basename(dst)
-
-        # The jumploader ships on its own too: it is built for the die,
-        # so it is per target like the gateware, and flashing the
-        # gateware alone onto a board that has never had one needs it.
-        # As a .bin, not a .bit: openFPGALoader writes only what follows
-        # a .bit's header, and the header carries the ZJUMP1 line the
-        # kernel re-points the jumploader by. The bytes are the .bit's.
-        if "jump" in parts:
-            dst = os.path.join(outdir, stem + "-jump.bin")
-            shutil.copy2(parts["jump"], dst)
-            result["artifacts"]["jumploader"] = os.path.basename(dst)
-            result["jump_addr"] = next(r.offset for r in lay["regions"] if r.key == "jump")
-
-        # -- DFU variant ------------------------------------------------
-        #
-        # The same four artifacts with the gateware relocated to the
-        # bootloader's user partition, trimmed to start there. This is
-        # what `dfu-util -a 0 -D` writes, so it must not be padded at
-        # the front and must not be the full 2MB.
-        #
-        # Emitted alongside the .img rather than instead of it: a board
-        # with a DFU bootloader can still be flashed over JTAG, and the
-        # .img is what does that.
-        if target.dfu_base:
-            dimg, drows = mkflashimg.build_dfu(lay, parts, target.dfu_base)
-            dfu_path = os.path.join(outdir, stem + "-dfu.bin")
-            with open(dfu_path, "wb") as f:
-                f.write(dimg)
-            print("    DFU image (dfu-util -a 0 -D), user partition at "
-                  "0x%06x:" % target.dfu_base)
-            print("      %-28s %7d bytes (%d KB)"
-                  % (os.path.basename(dfu_path), len(dimg), len(dimg) // 1024))
-            gwrow = next((r for r in drows if r[0].key == "gateware"), None)
-            if gwrow:
-                print("      gateware %d of %d bytes (%d%% -- the rest of "
-                      "the partition is the same regions at the same "
-                      "absolute offsets)"
-                      % (gwrow[2], gwrow[3], gwrow[2] * 100 // gwrow[3]))
-            print()
-            result["artifacts"]["dfu_image"] = os.path.basename(dfu_path)
-            result["dfu_base"] = target.dfu_base
-            result["dfu_image_bytes"] = len(dimg)
-
-        result["artifacts"]["flash_image"] = os.path.basename(img_path)
-        result["image_bytes"] = len(img)
-        if parts["apps"] != software["zar"]:
-            dst = os.path.join(outdir, "zeitlos-%s-apps.zar" % target.name)
-            shutil.copy2(parts["apps"], dst)
-            result["artifacts"]["apps"] = os.path.basename(dst)
-        result["regions"] = [
-            {"region": r.key, "offset": r.offset, "used": used,
-             "limit": limit, "file": os.path.basename(p.path)}
-            for r, p, used, limit in rows
-        ]
-
-    return result
+        return build_image(root, target, version, outdir, software,
+                           os.path.join(boutput, "soc.bit"), result, lay,
+                           dry=dry, full_image=full_image)

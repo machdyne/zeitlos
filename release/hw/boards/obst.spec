@@ -92,6 +92,7 @@ defines =
     GPU_CURSOR
     GPU_VGA
     GPU_VGA_DAC3
+    NO_VIDEO_MODES
     UART0
     USB_CDC
     USB_HID

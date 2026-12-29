@@ -590,6 +590,10 @@ PNR_LOG = $(OUTDIR)/pnr.log
 # ---------------------------------------------------------------------
 SOC_CONFIG_STAMP = $(OUTDIR)/.soc_config
 SOC_INPUTS_HASH  = $(OUTDIR)/soc.inputs.sha256
+# The same, of the netlist: written after synthesis, and what soc.config
+# takes its hash from once it is placed and routed -- by pnr_again too,
+# when the first seed never finished (PNR_LIMIT) and left none.
+SOC_JSON_HASH    = $(OUTDIR)/soc.json.inputs.sha256
 
 # File-level dependencies are wired for ecp5, which is what this
 # Makefile can actually rebuild here. ice40 and gatemate keep their
@@ -670,7 +674,12 @@ zeitlos_ice40_pico:
 else ifeq ($(FAMILY), ecp5)
 # Place and route, from the netlist in $(OUTDIR)/soc.json. The seed
 # that was used goes in $(OUTDIR)/pnr.seed, for soc.bit.prov.
-ECP5_PNR = nextpnr-ecp5 --$(DEVICE) --package $(PACKAGE) --lpf boards/$(LPF) \
+#
+# PNR_LIMIT goes in front of nextpnr: a release build's `timeout`, since
+# on a nearly full part some seeds never finish routing (release/lib/
+# build.py, "a seed that does not route").
+PNR_LIMIT ?=
+ECP5_PNR = $(PNR_LIMIT) nextpnr-ecp5 --$(DEVICE) --package $(PACKAGE) --lpf boards/$(LPF) \
 		--json $(OUTDIR)/soc.json \
 		--report $(OUTDIR)/report.txt \
 		--textcfg $(OUTDIR)/soc.config \
@@ -688,10 +697,11 @@ $(OUTDIR)/soc.config: $(SOC_SYNTH_INPUTS) $(SOC_CONFIG_STAMP)
 	mkdir -p $(OUTDIR)
 	yosys $(EXTRA_DEFINES) $(JUMP_DEFINES) $(DEVICE_DEFINES) -DBOARD_$(BOARD_UC) -DECP5 -q -l $(SYNTH_LOG) -p \
 		"$(YOSYS_PRE)synth_ecp5 $(ABC9) -top sysctl -json $(OUTDIR)/soc.json" $(RTL_PICO)
+	@{ cat $(SOC_CONFIG_STAMP); cat $(SOC_SYNTH_INPUTS); } | openssl dgst -sha256 | awk '{print $$NF}' > $(SOC_JSON_HASH)
 	$(ECP5_PIN)
 	$(ECP5_PNR)
 	@echo "$(or $(PNR_SEED),default)" > $(OUTDIR)/pnr.seed
-	@{ cat $(SOC_CONFIG_STAMP); cat $(SOC_SYNTH_INPUTS); } | openssl dgst -sha256 | awk '{print $$NF}' > $(SOC_INPUTS_HASH)
+	@cp $(SOC_JSON_HASH) $(SOC_INPUTS_HASH)
 	@echo
 	@tools/pnr_timing.sh $(PNR_LOG) $(BOARD_LC)
 
@@ -708,6 +718,7 @@ pnr_again:
 	@test -f $(OUTDIR)/soc.json || { echo "pnr_again: no $(OUTDIR)/soc.json -- build first"; exit 1; }
 	$(ECP5_PIN)
 	$(ECP5_PNR)
+	@if [ -f $(SOC_JSON_HASH) ]; then cp $(SOC_JSON_HASH) $(SOC_INPUTS_HASH); fi
 	@echo "$(or $(PNR_SEED),default)" > $(OUTDIR)/pnr.seed
 	@echo
 	@tools/pnr_timing.sh $(PNR_LOG) $(BOARD_LC)

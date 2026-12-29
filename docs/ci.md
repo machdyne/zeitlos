@@ -1,8 +1,8 @@
 # CI: what GitHub checks
 
-Two workflows, in `.github/workflows/`. Neither needs a board, and
-neither makes a release: `zrelease build` stays on a machine of one's
-own ([../release/README.md](../release/README.md)).
+Three workflows, in `.github/workflows/`. None needs a board. The third,
+`release.yml`, builds a release from its tag, as a draft: see
+[releases.md](releases.md#a-release-from-a-tag).
 
 ## Every push and pull request (`ci.yml`)
 
@@ -57,8 +57,8 @@ Run workflow). What is too slow for every push:
   after routing (`tools/pnr_timing.sh`). The utilisation goes in the
   summary.
 
-Only Lakritz: every board's gateware takes about as long as a release,
-and is checked before one, by hand.
+Only Lakritz: every target's gateware is built by `release.yml`, which
+can be started by hand as a rehearsal, on any branch.
 
 ## Limits
 

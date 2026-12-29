@@ -11,6 +11,7 @@
 #   zrelease build <version>       build everything into dist/<version>/
 #   zrelease verify <version>      re-check what is in dist/<version>/
 #   zrelease ship  <version>       create or update the GitHub release
+#   zrelease fetch <version>       download the release GitHub built from a tag
 #   zrelease clean                 remove generated files from the tree
 #
 # Build and ship are separate commands and neither implies the other:
@@ -84,6 +85,9 @@ def die(msg):
 # ---------------------------------------------------------------------
 
 def cmd_list(args):
+    if args.json:
+        print(json.dumps(spec.list_targets(ROOT)))
+        return 0
     print("targets:\n")
     for name in spec.list_targets(ROOT):
         t = spec.load_target(ROOT, name)
@@ -481,7 +485,7 @@ def cmd_build(args):
               % (", ".join(sorted(sum(nic_needed.values(), []))),
                  ", ".join(nicfw.asset_name(b) for b in sorted(nic_needed))))
         nic_needed = {}
-    if nic_needed and not args.dry_run:
+    if nic_needed and not args.dry_run and not args.nic_firmware:
         nic_idf, err = nicfw.preflight(ROOT, args.idf)
         if err:
             die("%s need the network module firmware (%s), and it cannot be "
@@ -491,6 +495,15 @@ def cmd_build(args):
                 % (", ".join(sorted(sum(nic_needed.values(), []))),
                    ", ".join(nicfw.asset_name(b) for b in sorted(nic_needed)),
                    err))
+
+    # Gateware built elsewhere: every target's is checked before any
+    # software is compiled, so a missing one costs seconds.
+    if args.gateware_from:
+        for name in targets:
+            build_mod.load_gateware(
+                args.gateware_from, spec.load_target(ROOT, name), version,
+                commit, allow_timing_fail=args.allow_timing_fail,
+                allow_dirty=args.allow_dirty)
 
     if not args.dry_run:
         os.makedirs(out, exist_ok=True)
@@ -538,9 +551,12 @@ def cmd_build(args):
             strict_io_timing=args.strict_io_timing,
             pnr_attempts=args.pnr_attempts,
             pnr_seeds=args.pnr_seeds,
+            pnr_minutes=args.pnr_minutes,
             keep_generated=args.keep_generated,
             jobs=args.jobs,
-            full_image=args.full_image))
+            full_image=args.full_image,
+            gateware_from=args.gateware_from,
+            allow_dirty=args.allow_dirty))
 
         # -- record it NOW, not after the loop -------------------------
         #
@@ -595,7 +611,9 @@ def cmd_build(args):
     # module on a PMOD (release/lib/nicfw.py). After the gateware, so a
     # timing failure does not spend a firmware build first; the
     # preflight above has already made sure it can run.
-    if nic_needed:
+    if nic_needed and args.nic_firmware:
+        nicfw.use_prebuilt(nic_needed, args.nic_firmware, out)
+    elif nic_needed:
         nicfw.build_into(ROOT, nic_needed, nic_idf, out)
 
     # -- SD cards ------------------------------------------------------
@@ -661,8 +679,10 @@ def cmd_build_gateware(args):
     the only software in it, and it is built per target either way.
 
     Bitstreams go to release/dist/gateware/, never dist/<version>/, and
-    no manifest or notes are written: this is for trying gateware, not
-    for shipping it (see gatewaredir()).
+    no manifest or notes are written (see gatewaredir()). Beside each
+    goes a record of its commit, hash and timing, which is what lets
+    `build VERSION --gateware-from DIR` make a release of them
+    (docs/releases.md, "A release from a tag").
     """
     tree_version = build_mod.read_version(ROOT)
     version = (build_mod.normalise_version(args.version) if args.version
@@ -675,7 +695,9 @@ def cmd_build_gateware(args):
     ignored = [flag for flag, on in (
         ("--resume", args.resume), ("--rebuild-sdcard", args.rebuild_sdcard),
         ("--bump", args.bump), ("--full-image", args.full_image),
-        ("--allow-mixed-commits", args.allow_mixed_commits))
+        ("--allow-mixed-commits", args.allow_mixed_commits),
+        ("--gateware-from", args.gateware_from),
+        ("--nic-firmware", args.nic_firmware))
         if on]
     if ignored:
         die("%s: nothing to do with --gateware-only." % ", ".join(ignored))
@@ -719,9 +741,13 @@ def cmd_build_gateware(args):
             strict_io_timing=args.strict_io_timing,
             pnr_attempts=args.pnr_attempts,
             pnr_seeds=args.pnr_seeds,
+            pnr_minutes=args.pnr_minutes,
             keep_generated=args.keep_generated,
             jobs=args.jobs,
             gateware_only=True))
+        if not args.dry_run:
+            build_mod.write_gateware_record(out, results[-1], version, commit,
+                                            dirty)
 
     if args.dry_run:
         print("\n--dry-run: nothing was built.\n")
@@ -1378,6 +1404,83 @@ def ship_server(version, dry=False):
         print("  (no ship_images in release.cfg: images not uploaded)")
 
 
+# The workflow that builds a release from a tag, and the artifact its
+# update store is in (.github/workflows/release.yml).
+RELEASE_WORKFLOW = "release.yml"
+STORE_ARTIFACT = "update-store"
+
+
+def cmd_fetch(args):
+    """The release GitHub built from a tag, into dist/<version>/, and its
+    update store into dist/update/release/, as `build` here would have
+    left them -- so that `ship --server-only` can sign the store and
+    upload both. The signing key is on this machine only, which is why
+    the workflow does not do that part (docs/releases.md, "A release
+    from a tag")."""
+    version = build_mod.normalise_version(args.version)
+    tag = "v" + version
+    out = distdir(version)
+    try:
+        ship_mod.preflight()
+    except ship_mod.ShipError as e:
+        die(str(e))
+
+    def git(*a):
+        r = subprocess.run(["git"] + list(a), cwd=ROOT, capture_output=True,
+                           text=True)
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    want = git("rev-parse", "--verify", "--quiet", tag + "^{commit}")
+    if not want:
+        die("no tag %s in this clone: git fetch --tags" % tag)
+    if os.path.isdir(out) and os.listdir(out):
+        die("%s is not empty: a release built here? Move it away first."
+            % os.path.relpath(out, ROOT))
+
+    def gh(*a):
+        print("    $ gh %s" % " ".join(a))
+        r = subprocess.run(["gh"] + list(a), cwd=ROOT, stdout=subprocess.PIPE,
+                           text=True)
+        if r.returncode:
+            die("gh %s failed" % " ".join(a[:2]))
+        return r.stdout
+
+    runs = json.loads(gh("run", "list", "--workflow", RELEASE_WORKFLOW,
+                         "--event", "push", "--branch", tag, "--status",
+                         "success", "--limit", "1",
+                         "--json", "databaseId,headSha"))
+    if not runs:
+        die("no finished run of %s for %s" % (RELEASE_WORKFLOW, tag))
+    if runs[0]["headSha"] != want:
+        die("%s here is %s, but GitHub built %s: was the tag moved?"
+            % (tag, want[:12], runs[0]["headSha"][:12]))
+
+    os.makedirs(out, exist_ok=True)
+    gh("release", "download", tag, "--dir", out)
+    man = _load_manifest(out)
+    if man.get("commit") != want:
+        die("the release's MANIFEST.json says commit %s, but %s is %s"
+            % (str(man.get("commit"))[:12], tag, want[:12]))
+    if cmd_verify(args):
+        die("the download does not match its SHA256SUMS")
+
+    # The store: objects are named by their contents, so adding this
+    # release's to what is here disturbs no other version's.
+    st = update_store_dir()
+    os.makedirs(st, exist_ok=True)
+    gh("run", "download", str(runs[0]["databaseId"]), "--name", STORE_ARTIFACT,
+       "--dir", out + ".store")
+    tar = os.path.join(out + ".store", STORE_ARTIFACT + ".tar")
+    r = subprocess.run(["tar", "-C", st, "-xf", tar])
+    shutil.rmtree(out + ".store", ignore_errors=True)
+    if r.returncode or not os.path.isfile(os.path.join(st, tag, "manifest")):
+        die("%s: no manifest for %s in it" % (STORE_ARTIFACT, tag))
+    store_mod.reindex(st)
+    print("\nnow: release/zrelease ship %s --server-only   (signs the update "
+          "store and uploads it)\n" % version)
+    return 0
+
+
 def cmd_verify(args):
     version = build_mod.normalise_version(args.version)
     out = distdir(version)
@@ -1497,8 +1600,10 @@ def make_parser():
         prog="zrelease", description="Zeitlos release builder")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("list", help="show buildable targets").set_defaults(
-        func=cmd_list)
+    ls = sub.add_parser("list", help="show buildable targets")
+    ls.add_argument("--json", action="store_true",
+                    help="only the names, as a JSON list")
+    ls.set_defaults(func=cmd_list)
     sub.add_parser("layout", help="show the flash map").set_defaults(
         func=cmd_layout)
     sub.add_parser("check", help="check specs, layout and tools"
@@ -1556,11 +1661,23 @@ def make_parser():
     b.add_argument("--pnr-seeds", type=int, nargs="+", metavar="SEED",
                    help="the seeds to retry with (default: the board's "
                         "seed + 1, + 2, ...)")
+    b.add_argument("--pnr-minutes", type=int,
+                   default=build_mod.PNR_MINUTES, metavar="M",
+                   help="stop a place and route that has not finished after "
+                        "M minutes, and try the next seed (default %d; 0 = "
+                        "no limit)" % build_mod.PNR_MINUTES)
     b.add_argument("--keep-generated", action="store_true",
                    help="leave rtl/zspec.vh etc. in place for inspection")
     b.add_argument("--no-nic-firmware", action="store_true",
                    help="do not build the network module firmware "
                         "(zeitlos-nic-kabellos.bin) for Kabellos targets")
+    b.add_argument("--gateware-from", default=None, metavar="DIR",
+                   help="take each target's bitstream from DIR, where "
+                        "--gateware-only put it (another machine's, say), "
+                        "instead of building it")
+    b.add_argument("--nic-firmware", default=None, metavar="FILE",
+                   help="use this zeitlos-nic-kabellos.bin instead of "
+                        "building it, so no ESP-IDF is needed")
     b.add_argument("--idf", default=None, metavar="PATH",
                    help="ESP-IDF v5.4 checkout for the network module "
                         "firmware (default: idf.py on PATH, $IDF_PATH, "
@@ -1621,6 +1738,11 @@ def make_parser():
     tf.add_argument("--dry-run", action="store_true",
                     help="gather and hash, write nothing")
     tf.set_defaults(func=cmd_tftp)
+
+    fe = sub.add_parser("fetch", help="download the release GitHub built "
+                        "from a tag, for `ship --server-only` to sign")
+    fe.add_argument("version")
+    fe.set_defaults(func=cmd_fetch)
 
     v = sub.add_parser("verify", help="re-check a built release")
     v.add_argument("version")

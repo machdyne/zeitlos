@@ -1,0 +1,308 @@
+# A release, built from its tag (docs/releases.md, "A release from a tag"):
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# makes a DRAFT release with every asset `zrelease build` makes. Flash one,
+# try it, publish the draft. The update store is signed and uploaded from
+# the release machine, where the key is (`zrelease fetch`, then
+# `zrelease ship --server-only`): no key is on GitHub.
+#
+# Run by hand (Actions > release > Run workflow), it is a rehearsal: the
+# same build of the branch it is started on, with no release made.
+#
+#   plan       the tag is the tree's version; specs, layout and core app
+#              budgets hold -- minutes, before anything slow starts
+#   gateware   a job per target, side by side: synthesis, place and route,
+#              more seeds if timing is missed
+#   firmware   the Kabellos PMOD's ESP32 firmware
+#   packs      the Ark packs on the cards, kept until their recipe changes
+#   release    kernel and apps once, every image, the cards, the draft
+
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      targets: ${{ steps.plan.outputs.targets }}
+      packs: ${{ steps.plan.outputs.packs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Version, targets, packs
+        id: plan
+        run: |
+          version=$(sed -n 's/^#define *Z_OS_VERSION *"\([^"]*\)".*/\1/p' sw/common/zversion.h)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but sw/common/zversion.h says $version"
+            exit 1
+          fi
+          ark=$(git ls-remote https://github.com/machdyne/ark HEAD | cut -f1)
+          test -n "$ark"
+          {
+            echo "version=$version"
+            echo "targets=$(release/zrelease list --json)"
+            echo "packs=packs-${{ hashFiles('tools/ask/**', 'tools/learn/**') }}-$ark"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Not a release that is already out
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          draft=$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>/dev/null || true)
+          if [ "$draft" = false ]; then
+            echo "::error::$GITHUB_REF_NAME is published; its assets are not replaced from here (zrelease ship does that)"
+            exit 1
+          fi
+
+      - uses: ./.github/actions/toolchain
+        with:
+          fpga: "true"      # for the cache: 23 jobs take it from there
+
+      - name: Host packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq iverilog python3-pil python3-numpy
+
+      - name: Every target's spec, ports and board agree
+        # What `zrelease build` refuses a target for, asked of all of them
+        # before any is built.
+        run: release/zrelease build --gateware-only --dry-run > /dev/null
+
+      - name: zrelease check (a report)
+        # Its lint of card paths is not a reason to stop a release.
+        run: |
+          release/zrelease check > /tmp/check.txt || echo "::warning::zrelease check has problems: see the job summary"
+          { echo '```'; cat /tmp/check.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The core archives fit their budgets, both sizes of machine
+        run: |
+          make BOARD=obst PREFIX="$PREFIX" output/obst/apps.zar
+          make BOARD=lakritz PREFIX="$PREFIX" output/lakritz/apps.zar
+
+  gateware:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false      # one target's timing says nothing of another's
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    name: gateware (${{ matrix.target }})
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          fpga: "true"
+
+      - name: Synthesis, place and route, timing
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -o pipefail
+          release/zrelease build --gateware-only --targets "$TARGET" \
+            --pnr-attempts 5 | tee /tmp/build.log
+
+      - name: Timing (job summary)
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep -E "MHz|TRELLIS_COMB|missed timing|met timing" /tmp/build.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gateware-${{ matrix.target }}
+          path: release/dist/gateware/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+      - name: Logs, on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.target }}
+          path: |
+            output/releases/*/*.log
+            output/releases/*/report.txt
+          overwrite: true
+          retention-days: 14
+
+  firmware:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: zeitlos-nic for Kabellos (ESP-IDF v5.4)
+        run: |
+          docker run --rm -v "$PWD:/project" -w /project \
+            -e IDF_GIT_SAFE_DIR=/project espressif/idf:v5.4 \
+            python3 esp32/nic_build.py kabellos --clean
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: esp32/zeitlos-nic/build-kabellos/zeitlos-nic-kabellos.bin
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  packs:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Built before, from the same recipe and Ark?
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            tools/ask/out/arklite
+            tools/ask/out/arkmed
+            tools/learn/out/edu
+          key: ${{ needs.plan.outputs.packs }}
+
+      - name: Ark Lite, Ark Medium, the Ark courses
+        # The Ark's large files are in git-lfs; Ark Medium also fetches
+        # from Project Gutenberg. A download that fails is the usual
+        # reason for this job to: re-run it, the others are kept.
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq git-lfs python3-pil python3-numpy python3-sklearn
+          ./tools/ask/ask build tools/ask/dist/arklite.spec
+          ./tools/ask/ask fetch tools/ask/dist/arkmed.spec
+          ./tools/ask/ask build tools/ask/dist/arkmed.spec
+          ./tools/learn/pack.py build tools/learn/packs/edu.cfg
+
+  release:
+    needs: [plan, gateware, firmware, packs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: write       # the draft release
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      # The recorded voice (docs/tts_data.md) takes gigabytes of
+      # recordings to build, and has not changed since v0.0.9: it is
+      # taken from that release's card. After changing tools/speech,
+      # name the release (or its successor) that has the new one.
+      VOICE_FROM: v0.0.9
+      VOICE_SHA256: 16aa8d6f6ee4e964b1e7cc1b82f052a923e5d2b042935e9fdac301ac92d1ce95
+      SPEECH_PACK: ${{ github.workspace }}/output/voice/en.spk
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+
+      - name: Host packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dosfstools mtools python3-pil python3-numpy python3-sklearn
+
+      - name: Gateware
+        uses: actions/download-artifact@v4
+        with:
+          pattern: gateware-*
+          merge-multiple: true
+          path: release/dist/gateware
+
+      - name: Network module firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: output/firmware
+
+      - name: Ark packs
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            tools/ask/out/arklite
+            tools/ask/out/arkmed
+            tools/learn/out/edu
+          key: ${{ needs.plan.outputs.packs }}
+          fail-on-cache-miss: true
+
+      - name: Docs and course packs, the recorded voice
+        run: |
+          ./tools/ask/ask build tools/ask/dist/zdocs.spec
+          ./tools/learn/pack.py build tools/learn/packs/edu-zeitlos.cfg
+          mkdir -p output/voice
+          curl -fsSL --retry 5 "https://github.com/machdyne/zeitlos/releases/download/$VOICE_FROM/zeitlos.img.gz" \
+            | gunzip > output/voice/card.img
+          mcopy -n -i output/voice/card.img ::/data/tts/speech/en.spk "$SPEECH_PACK"
+          rm output/voice/card.img
+          echo "$VOICE_SHA256  $SPEECH_PACK" | sha256sum -c -
+
+      - name: The release
+        run: |
+          release/zrelease build "v$VERSION" -j "$(nproc)" \
+            --gateware-from release/dist/gateware \
+            --nic-firmware output/firmware/zeitlos-nic-kabellos.bin
+          release/zrelease verify "v$VERSION"
+          cat "release/dist/$VERSION/NOTES.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The update store, unsigned
+        run: tar -C release/dist/update/release --exclude .lock -cf output/update-store.tar .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: update-store
+          path: output/update-store.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+
+      - name: Draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: release/zrelease ship "v$VERSION" --draft --no-server
+
+      - name: The images, of a rehearsal
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal
+          path: |
+            release/dist/${{ needs.plan.outputs.version }}/
+            !release/dist/${{ needs.plan.outputs.version }}/zeitlos-arkmedium.img.gz
+          overwrite: true
+          retention-days: 3

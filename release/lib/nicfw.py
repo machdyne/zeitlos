@@ -67,6 +67,28 @@ def preflight(root, idf):
         return None, str(e)
 
 
+def use_prebuilt(boards, path, out):
+    """`build --nic-firmware FILE`: the merged image somebody else built
+    clean from this commit (the release workflow's ESP-IDF job,
+    docs/releases.md, "A release from a tag"), instead of building it."""
+    if len(boards) != 1:
+        raise RuntimeError("--nic-firmware is one file, and this release "
+                           "needs %d: %s"
+                           % (len(boards), ", ".join(sorted(boards))))
+    board = list(boards)[0]
+    name = asset_name(board)
+    if os.path.basename(path) != name:
+        raise RuntimeError("--nic-firmware %s: expected a file named %s"
+                           % (path, name))
+    with open(path, "rb") as f:
+        head = f.read(1)
+    # an ESP image starts 0xE9, at offset 0x0 of a C3's flash
+    if head != b"\xe9":
+        raise RuntimeError("%s is not an ESP32 firmware image" % path)
+    shutil.copy2(path, os.path.join(out, name))
+    return {board: name}
+
+
 def build_into(root, boards, idf_dir, out):
     """Build each firmware board clean and copy its merged image to out.
 
