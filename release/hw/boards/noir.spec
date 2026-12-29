@@ -20,6 +20,8 @@ lpf         = noir_v0.lpf
 flash_cmd = openFPGALoader -v -c dirtyJtag -f -o 0 {file}
 
 # The 256KB DFU bootloader's user partition (docs/dfu_upgrade.md).
+# NO_VIDEO_WIDE is for it: with all the 45F modes the gateware does not
+# fit (832,736 bytes, of 786,432).
 dfu_base = 0x040000
 
 defines =
@@ -49,6 +51,7 @@ defines =
     GPU_BLIT
     GPU_CURSOR
     GPU_DDMI
+    NO_VIDEO_WIDE
     COLOR
     GAME_PLANES=8
     COLOR_WINDOW

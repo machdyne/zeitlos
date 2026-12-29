@@ -1049,6 +1049,7 @@
 `define GPU_RASTER
 `define GPU_BLIT
 `define GPU_CURSOR
+`define NO_VIDEO_WIDE
 `define GPU_DDMI
 // Game-mode colour (docs/color.md): one block RAM and a few hundred
 // LUT4 on a 45F, which has plenty of both.

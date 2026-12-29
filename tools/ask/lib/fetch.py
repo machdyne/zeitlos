@@ -222,7 +222,7 @@ def _sha256(path, chunk=1 << 20):
     return h.hexdigest()
 
 
-def download(url, dest, sha256=None, quiet=False, force=False):
+def download(url, dest, sha256=None, quiet=False, force=False, retries=4):
     """Fetch `url` to `dest`, resuming a partial transfer.
 
     The partial file is `dest + ".part"` and is only moved into place
@@ -282,6 +282,16 @@ def download(url, dest, sha256=None, quiet=False, force=False):
     if not quiet:
         print("\r  fetched  %s  %.1f MB%s"
               % (os.path.basename(dest), got / 1e6, " " * 12))
+
+    # A connection dropped halfway ends the loop above exactly as the
+    # end of the file does. Go on from where it stopped; the .part file
+    # stays for the next run if that does not help.
+    if total and got < total:
+        if retries > 0:
+            if not quiet:
+                print("  cut off at %d of %d bytes, going on" % (got, total))
+            return download(url, dest, sha256, quiet, force, retries - 1)
+        raise FetchError("%s: cut off at %d of %d bytes" % (url, got, total))
 
     if sha256:
         actual = _sha256(part)

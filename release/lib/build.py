@@ -918,6 +918,10 @@ def build_target(root, target, version, outdir, software, dry=False,
             dst = os.path.join(outdir, "zeitlos-%s-gateware.bit" % target.name)
             shutil.copy2(os.path.join(boutput, "soc.bit"), dst)
             result["artifacts"]["gateware"] = os.path.basename(dst)
+            if target.dfu_base:
+                # The one size limit a bitstream alone can break: checked
+                # here, not when an image is made of it in another job.
+                mkflashimg.build_dfu(lay, {"gateware": dst}, target.dfu_base)
             return result
 
         return build_image(root, target, version, outdir, software,

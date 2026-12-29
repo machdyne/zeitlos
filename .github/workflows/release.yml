@@ -184,6 +184,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          submodules: recursive     # the courses' check compiles sw/ext/ms
           persist-credentials: false
 
       - name: Built before, from the same recipe and Ark?
@@ -204,10 +205,10 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq git-lfs python3-pil python3-numpy python3-sklearn
+          ./tools/learn/pack.py build tools/learn/packs/edu.cfg
           ./tools/ask/ask build tools/ask/dist/arklite.spec
           ./tools/ask/ask fetch tools/ask/dist/arkmed.spec
           ./tools/ask/ask build tools/ask/dist/arkmed.spec
-          ./tools/learn/pack.py build tools/learn/packs/edu.cfg
 
   release:
     needs: [plan, gateware, firmware, packs]

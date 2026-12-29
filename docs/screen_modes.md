@@ -10,10 +10,10 @@ the countdown brings the old mode back.
 
 | Board | Modes |
 |---|---|
-| 45F and 85F (Mozart ML1/ML2, Sergei ML1, Noir, Schoko, ULX3S 45F/85F) | 640x480, 800x600, 1024x768, 1280x720, 800x480, 1280x800, and 1920x1080 showing a 960x540 desktop at twice the size each way |
+| 45F and 85F (Mozart ML1/ML2, Sergei ML1, Schoko, ULX3S 45F/85F) | 640x480, 800x600, 1024x768, 1280x720, 800x480, 1280x800, and 1920x1080 showing a 960x540 desktop at twice the size each way |
 | Sergei ML2 | 640x480, 800x600, 1024x768, 800x480, and two shown at twice the size each way: 1280x720 from a 640x360 desktop and 1920x1080 from 960x540 (below) |
 | Lakritz | 640x480, 800x480, and two shown at twice the size each way: 1280x720 from a 640x360 desktop and 1920x1080 from 960x540 (below) |
-| the other 25F and 12F boards with a picture (Mozart ML0, Sergei ML0, Konfekt, Minze, ULX3S 12F/25F) | 640x480, and 1280x720 showing a 640x360 desktop at twice the size each way |
+| the other 25F and 12F boards with a picture (Mozart ML0, Sergei ML0, Konfekt, Minze, Noir, ULX3S 12F/25F) | 640x480, and 1280x720 showing a 640x360 desktop at twice the size each way |
 | Obst | 640x480: it is the small build, a 1 MB machine (below) |
 | the console profile, headless boards, Artix-7, GateMate | 640x480, as before |
 

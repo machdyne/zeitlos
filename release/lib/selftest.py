@@ -316,6 +316,22 @@ def main():
                             % seeds)
         else:
             print("   stopped, and seed 2 built it")
+        # ... and a bitstream too large for the board's DFU image is
+        # refused here, not when the release is assembled.
+        build_mod.run = ok_run
+        real_dfu = build_mod.mkflashimg.build_dfu
+
+        def small(lay, parts, base):
+            raise build_mod.mkflashimg.ImageError("too large for DFU")
+        build_mod.mkflashimg.build_dfu = small
+        try:
+            build_mod.build_target(ROOT, t, version, gw_out, None,
+                                   gateware_only=True)
+            failures.append("--gateware-only did not check the DFU size")
+        except build_mod.mkflashimg.ImageError:
+            print("   too large for its DFU image: refused with the bitstream")
+        finally:
+            build_mod.mkflashimg.build_dfu = real_dfu
         build_mod.run = stuck(9)
         try:
             build_mod.build_target(ROOT, t, version, gw_out, None,
