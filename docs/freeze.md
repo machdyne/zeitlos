@@ -1,7 +1,7 @@
 # 1.0: freezing the interfaces (plan)
 
 Status: **a plan, being prepared**, November 2026. Nothing here is
-frozen yet. The system is 0.1.0
+frozen yet. The system is 0.1.1
 (`sw/common/zversion.h`); this is what has to be true before a version
 called 1.0 can promise that **a program written for 1.0 runs on every
 1.x release, on every board that has what it needs** -- the promise the
