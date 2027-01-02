@@ -105,7 +105,7 @@ typedef enum {
 
 typedef bool (*z_line_complete_fn)(const char *s, void *user);
 
-typedef struct {
+typedef struct z_line {
 	char		buf[Z_LINE_MAX + 1];
 	uint32_t	len;
 
@@ -241,5 +241,62 @@ void z_line_reset(z_line_t *line);
 // set on return (0 if there's nothing to send back).
 int z_line_feed(z_line_t *line, uint8_t byte,
 	char *echo, uint32_t *echo_len, uint32_t echo_cap);
+
+// -- Tab --
+//
+// Completing the name before the cursor (docs/line_editing.md, "Tab").
+// What a name can BE is the caller's business -- a Scheme procedure, a
+// file, a command -- so the caller says which part of the line is the
+// name and offers the candidates; this does what is the same for all
+// of them: keeps those that match, types what they have in common, and
+// when that adds nothing, lists them and draws the prompt and the line
+// again below.
+//
+// z_line_feed() itself ignores a Tab, so a caller that does not want
+// this has nothing to do. One that does feeds the Tab first all the
+// same (it ends a half-received escape or UTF-8 sequence), then calls
+// z_line_tab().
+//
+// Needs the prompt's width: z_line_set_multiline(), with a NULL `fn`
+// for a caller whose input is a single line.
+typedef struct z_tab z_tab_t;
+
+struct z_tab {
+
+	// The caller's.
+	z_line_t	*line;
+	const char	*typed;		// the name so far, which ends at the cursor
+							// (not necessarily NUL-terminated)
+	uint32_t	len;		// its length in bytes, may be 0
+	bool		fold;		// ASCII case does not matter (file names)
+	const char	*esc;		// characters typed with a \ before them, or NULL
+	const char	*end;		// typed after a name that is the only one; a
+							// directory gets a / instead
+	const char	*prompt;
+
+	// Calls z_tab_name() for every candidate. Called once to match and,
+	// if there is a list to show, once more, so it must offer the same
+	// names both times.
+	void		(*names)(z_tab_t *t);
+
+	// Where the echo goes.
+	void		(*put)(const char *s, uint32_t n);
+
+	// z_line_tab()'s own.
+	char		common[Z_LINE_MAX + 1];
+	uint32_t	ncommon;	// how much of it every match shares
+	uint32_t	width;		// of the widest match, 0 while there is none
+	uint32_t	col;
+	bool		only;		// one match (or several the same)
+	bool		dir;
+	bool		list;		// the second time round
+
+};
+
+// From `names`: one candidate. `dir`: a directory, shown and completed
+// with a / after it.
+void z_tab_name(z_tab_t *t, const char *name, bool dir);
+
+void z_line_tab(z_tab_t *t);
 
 #endif

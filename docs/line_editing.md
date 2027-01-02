@@ -1,8 +1,8 @@
 # Line editing
 
 `sw/common/zline.c` — the line discipline used by port providers.
-`repl` is its only consumer today; any other provider wanting a
-command line uses the same code.
+`repl` and `posix` use it; any other provider wanting a command line
+uses the same code.
 
 ## Where it lives, and why not elsewhere
 
@@ -55,6 +55,7 @@ that has to work when nothing else does. Richer editing belongs in
 | Ctrl+K / Ctrl+U | kill to end of line / whole line |
 | up / down | move between rows, or history |
 | Ctrl+C | abandon the input |
+| Tab | complete the name before the cursor, or list what fits ("Tab", below) |
 
 Typing inserts at the cursor. `pos` is separate from `len` — they were
 one variable when this could only append, which is what made it not an
@@ -133,9 +134,9 @@ So the suite drives a small simulated terminal (UTF-8 cells at
 `z_cp_width()`, backspace, CR, `ESC[nC`, `ESC[nD`, `ESC[K`) with the
 echo bytes, and after every keystroke asserts that the terminal's
 visible line and cursor column match the buffer and position exactly.
-175 checks, covering movement, mid-line insert, delete, kill, history
+214 checks, covering movement, mid-line insert, delete, kill, history
 including the stash, escape sequences that must never reach the line,
-the full-buffer limit, all of the multi-line behaviour above, and
+the full-buffer limit, all of the multi-line behaviour above, Tab, and
 UTF-8: an accent inserted and deleted as one character, a wide
 character taking two columns, a sequence that does not fit or is not
 valid dropped with no echo.
@@ -144,6 +145,53 @@ The echo batching has its own harness (`/tmp` scratch, not checked in)
 that models the port's send window and confirms both that a paste now
 arrives whole in one message and that the per-byte scheme really did
 drop it — a fix whose failure mode you can't reproduce isn't verified.
+
+## Tab
+
+Tab completes the name before the cursor as far as the possible names
+agree. When that adds nothing, it lists them, in columns, and draws the
+prompt and the input again below. There is no state between two presses:
+the same line and the same Tab always do the same.
+
+The work is split:
+
+| | |
+|---|---|
+| `z_line_tab()` (`zline.c`) | matching, what the matches share, typing it, the list, the redraw |
+| the caller | which part of the line is the name, and what it can be: it fills in a `z_tab_t` and calls `z_tab_name()` for each candidate |
+
+- **The completion is typed**, through `z_line_feed()`, one byte at a
+  time: the echo, a full line and a cursor in the middle of a row need no
+  code of their own.
+- **No candidates are kept.** `names` is called once to find what the
+  matches share and, only when there is a list to show, once more to
+  print it. Nothing is allocated here.
+- **A directory** gets a `/` after it, any other only match the caller's
+  `end` (a space, or the closing quote).
+- **`fold`** is for file names, where FAT ignores case: `README` finds
+  `Readme.md`, and what was typed takes the case the file has.
+- **Never half a character**: `gr` with `grün` and `grön`, which share the
+  first byte of the third letter, lists both and types nothing.
+- **A pasted Tab does nothing.** Both callers act on a Tab only when it
+  is the last byte of what arrived; one in the middle is indentation.
+  `z_line_feed()` ignores every Tab.
+
+**repl** (`tab()` in `repl.c`): a name that starts with `/` is a file's,
+in a string (`(load "/home/pr`) or bare (`page /docs/re`). Any other is a
+name Scheme has a value for -- its own procedures, zapi's and yours --
+or a special form; at the start of a line, a command too. A string that
+is not a path, and an empty name, are left alone. The list is in no
+order, as `(ls)` is, and a directory is read up to 400 names or 8 KB of
+paths.
+
+**posix** (`sw/apps/posix/tab.c`): [posix.md](posix.md#tab).
+
+**What it cost repl**, a core app: about 2.5 KB of code. It was paid for
+in repl itself, so no budget changed: `(msg-wait)` had the only signed
+64-bit division (1.2 KB of libgcc), and nothing prints a `long double`
+(`ZFMT_NO_LDOUBLE`, [build.md](build.md), 1 KB). repl went from 124,287
+to 124,466 bytes in flash, of 124,928, and from 321,984 to 322,112 in
+RAM, of 322,560 (a normal board, xPack GCC 15.2).
 
 ## Multi-line
 
@@ -188,6 +236,11 @@ changes the cursor's logical row before anything is redrawn, while the
 terminal's cursor hasn't moved at all — a repaint navigating by the
 logical row starts one row too low and leaves the original behind.
 That was a real bug, caught by the test suite.
+
+A repaint steps past the prompt before it erases. It used to erase from
+column 0, which took the prompt of the first row with it whenever two
+rows were joined: the editor does not know the prompt's text, so it
+could not put it back.
 
 Single-row edits still use the cheap path (rewrite the rest of this
 row); a full repaint happens only when the row structure changes.

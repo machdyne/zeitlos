@@ -215,6 +215,13 @@ if [ -x "$here/px_case_test" ]; then
     PX_STACK_FILE="$work/stack.txt" "$here/px_case_test" "$work" "$here/pipes.txt" || exit 1
 fi
 
+# Names for Tab (run_main.c, section 9)
+mkdir -p "$work/tabs/alphabet"
+for n in alpha.c alpha.txt alphabet/only .hidden "it's" "$(printf 'gr\303\274n')" "$(printf 'gr\303\266n')"; do
+    echo x > "$work/tabs/$n"
+done
+echo spaced > "$work/tabs/My Notes.txt"
+
 if [ -x "$here/px_main_test" ]; then
     echo
     "$here/px_main_test" "$work" || exit 1

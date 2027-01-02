@@ -41,6 +41,7 @@ Set these **above** the `include`.
 | `GFX_HW_BLIT` | `1` | Text through the hardware glyph blitter (`-DZ_GFX_HW_BLIT`); `0` for the software path. |
 | `ZFMT` | `0` | `1`: integer-only `printf` family, about 50KB smaller. The core apps set it; see below. |
 | `ZFMT_FLOAT` | `0` | with `ZFMT = 1`: `%e %f %g` and `strtod` too, for `repl` ("Floating point too") |
+| `ZFMT_NO_LDOUBLE` | `0` | with `ZFMT_FLOAT = 1`: no `long double`, for `repl` (the same section) |
 | `SRC_DIRS` | empty | More directories to search for sources, before `sw/common`. |
 | `GC_SECTIONS` | `1` | Section garbage collection. See below. |
 | `APP_LISTING` | `1` | Also write `$(APP).asm` from `$(APP).c`. |
@@ -275,6 +276,11 @@ printf engines, `_dtoa_r`, the multi-precision helpers and its
 |---|---:|---:|
 | newlib | 239,464 | 356,328 |
 | `ZFMT_FLOAT` | 190,448 | 311,420 |
+
+**`ZFMT_NO_LDOUBLE = 1`** (with `ZFMT_FLOAT = 1`), for a program that
+prints no `long double`: a `%Lf` prints `?`, its argument still consumed,
+and libgcc's conversion from the 128-bit kind (`__trunctfdf2`, about 1KB)
+is not linked. `repl` sets it: Scheme's reals are doubles.
 
 **How exact.** The digits come from scaling by a power of ten carried
 in two doubles (about 106 bits), not from newlib's multi-precision

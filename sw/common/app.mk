@@ -34,6 +34,8 @@
 #                 stdio (zfmt.c, ZFMT_LITE_STDIO).
 #   ZFMT_NO64     0 (default). 1, with ZFMT = 1, for a program that
 #                 prints no 64-bit number: no 64-bit division linked.
+#   ZFMT_NO_LDOUBLE  0 (default). 1, with ZFMT_FLOAT = 1, for a program
+#                 that prints no long double: no 128-bit conversion.
 #   ZFMT          0 (default). 1 replaces newlib's printf family with
 #                 sw/common/zfmt.c: integers only, ~50KB smaller. For
 #                 the core apps in flash; see below.
@@ -188,6 +190,12 @@ endif
 # 2.3KB) is not linked (zfmt.c, zf_int()).
 ifeq ($(ZFMT_NO64),1)
 ZFMT_CFLAGS += -DZFMT_NO64
+endif
+# ZFMT_NO_LDOUBLE = 1: for a program built with ZFMT_FLOAT that prints
+# no long double -- a %Lf prints "?", and libgcc's conversion from the
+# 128-bit kind (__trunctfdf2, about 1KB) is not linked.
+ifeq ($(ZFMT_NO_LDOUBLE),1)
+ZFMT_CFLAGS += -DZFMT_NO_LDOUBLE
 endif
 endif
 

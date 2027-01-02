@@ -517,6 +517,114 @@ static void s8_overflow(uint8_t *normal) {
     nothing_held("after overflow");
 }
 
+/* Tab (tab.c, zline.c): `typed`, in one message that ends with the Tab,
+ * leaves `want` in the line, and the cursor after it. `list`, if given,
+ * is what is shown below before the prompt and the line come back. */
+static void tab_case(const char *typed, const char *want, const char *list) {
+    px_conn_t *c = conn_of(A);
+    term_type(A, "\x15");
+    settle();
+    size_t n0 = A->n;
+    term_type(A, typed);
+    settle();
+    CHECK(!strcmp(c->line.buf, want), "Tab after '%s': '%s', not '%s'", typed, c->line.buf, want);
+    CHECK(c->line.pos == strlen(want), "Tab after '%s': cursor at %u", typed, (unsigned)c->line.pos);
+    char shown[2048];
+    size_t k = A->n - n0 < sizeof(shown) ? A->n - n0 : sizeof(shown) - 1;
+    memcpy(shown, A->screen + n0, k);
+    shown[k] = 0;
+    if (list) {
+        char exp[1024];
+        snprintf(exp, sizeof(exp), "\r\n\x1b[J%s\r\n$ \r\x1b[2C\x1b[J%s", list, want);
+        CHECK(strstr(shown, exp) != NULL, "Tab after '%s' showed '%s', not '%s'", typed, shown, exp);
+    } else {
+        CHECK(!strchr(shown, '\n'), "Tab after '%s' listed: '%s'", typed, shown);
+    }
+}
+
+static void s9_tab(void) {
+    printf("9. Tab\n");
+    two_sessions();
+
+    /* commands: builtins, installed programs, programs here */
+    tab_case("gun\t", "gunzip ", NULL);
+    tab_case("zca\t", "zcat ", NULL);
+    tab_case("zc\t", "zc", "zcat  zcc   ");
+    tab_case("cat notes.txt | so\t", "cat notes.txt | sort ", NULL);
+    tab_case("true && basen\t", "true && basename ", NULL);
+    tab_case("failp\t", "failprog ", NULL);
+    tab_case("which failp\t", "which failprog ", NULL);
+    tab_case("run zc\t", "run zcc ", NULL);
+    tab_case("\t", "", NULL);
+    tab_case("nosuchthing\t", "nosuchthing", NULL);
+
+    /* files */
+    tab_case("cat tabs/al\t", "cat tabs/alpha", NULL);
+    tab_case("cat tabs/alpha\t", "cat tabs/alpha", "alpha.c    alpha.txt  alphabet/  ");
+    tab_case("cat tabs/alpha.t\t", "cat tabs/alpha.txt ", NULL);
+    tab_case("cat tabs/ALPHA.T\t", "cat tabs/alpha.txt ", NULL);
+    tab_case("cat /tabs/alphab\t", "cat /tabs/alphabet/", NULL);
+    tab_case("cat tabs/alphabet/\t", "cat tabs/alphabet/only ", NULL);
+    tab_case("cat tabs/../tabs/alpha.c\t", "cat tabs/../tabs/alpha.c ", NULL);
+    tab_case("cat tabs/.h\t", "cat tabs/.hidden ", NULL);
+    tab_case("echo hi > tabs/alpha.c\t", "echo hi > tabs/alpha.c ", NULL);
+    tab_case("echo hi >>tabs/alpha.c\t", "echo hi >>tabs/alpha.c ", NULL);
+    tab_case("wc nosuch/\t", "wc nosuch/", NULL);
+    tab_case("cd tabs/al\t", "cd tabs/alphabet/", NULL);
+    tab_case("tabs/alpha.c\t", "tabs/alpha.c ", NULL);
+
+    /* names that need quoting, in each way of typing them */
+    tab_case("cat tabs/My\t", "cat tabs/My\\ Notes.txt ", NULL);
+    tab_case("cat tabs/My\\ N\t", "cat tabs/My\\ Notes.txt ", NULL);
+    tab_case("cat 'tabs/My\t", "cat 'tabs/My Notes.txt' ", NULL);
+    tab_case("cat 'tabs/my n\t", "cat 'tabs/My Notes.txt' ", NULL);
+    tab_case("cat \"tabs/My\t", "cat \"tabs/My Notes.txt\" ", NULL);
+    tab_case("cat tabs/it\t", "cat tabs/it\\'s ", NULL);
+    tab_case("cat \"tabs/it\t", "cat \"tabs/it's\" ", NULL);
+    tab_case("cat 'tabs/it\t", "cat 'tabs/it", NULL);
+
+    /* \303\274 and \303\266 share their first byte: a list, and never half
+     * a character typed */
+    tab_case("cat tabs/gr\t", "cat tabs/gr", "gr\303\266n  gr\303\274n  ");
+    tab_case("cat tabs/gr\303\274\t", "cat tabs/gr\303\274n ", NULL);
+
+    /* what it completed is what runs */
+    term_type(A, "\x15");
+    term_type(A, "cat tabs/My\t");
+    settle();
+    term_type(A, "\r");
+    settle();
+    CHECK(ends_with(A, "spaced\r\n$ "), "the completed name did not open");
+
+    /* in the middle of a line: what is after the cursor stays */
+    term_type(A, "cat tabs/alpha.t | wc\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\t");
+    settle();
+    CHECK(!strcmp(conn_of(A)->line.buf, "cat tabs/alpha.txt  | wc"), "mid-line: '%s'", conn_of(A)->line.buf);
+    term_type(A, "\x15");
+
+    /* pasted text with a Tab in it is not completed */
+    term_type(A, "gun\tx");
+    settle();
+    CHECK(!strcmp(conn_of(A)->line.buf, "gunx"), "paste: '%s'", conn_of(A)->line.buf);
+    term_type(A, "\x15");
+    settle();
+
+    /* while another session's command is between two slices */
+    const char *want = expected("find /");
+    size_t from = B->n;
+    term_type(B, "find /\r");
+    pass();
+    pass();
+    tab_case("cat tabs/alpha\t", "cat tabs/alpha", "alpha.c    alpha.txt  alphabet/  ");
+    settle();
+    CHECK(B->n - from == strlen("find /\r\n") + strlen(want) + 2 &&
+          !memcmp(B->screen + from + strlen("find /\r\n"), want, strlen(want)),
+          "the other session's find changed");
+    term_type(A, "\x15");
+    settle();
+    nothing_held("after Tab");
+}
+
 int main(int argc, char **argv) {
 
     if (argc < 2) { fprintf(stderr, "usage: %s ROOT\n", argv[0]); return 2; }
@@ -542,6 +650,7 @@ int main(int argc, char **argv) {
     s5_slow_terminal();
     s6_typeahead();
     s7_child();
+    s9_tab();
     s8_overflow(job_mem);
 
     printf("\nmain loop: %s (%d failure%s); command stack peak %zu bytes of %zu\n",

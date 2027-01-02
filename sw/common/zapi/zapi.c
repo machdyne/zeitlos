@@ -23,7 +23,7 @@
  *   //@ Files
  *   //: (file-size "file")
  *   //:   The file's size in bytes, or #f if it is missing or empty.
- *   //:   > (file-size "/docs/repl.md")  =>  5919
+ *   //:   > (file-size "/docs/repl.md")  =>  5981
  *
  * The build fails on a procedure with no entry, and on an entry with
  * no procedure. docs/scheme_api.md has the rules.
@@ -135,7 +135,7 @@ static ms_val *zapi_ls(ms_val *args) {
 
 //: (file-size "file")
 //:   The file's size in bytes, or #f if it is missing or empty.
-//:   > (file-size "/docs/repl.md")  =>  5919
+//:   > (file-size "/docs/repl.md")  =>  5981
 //
 // (file-size "name") -- size in bytes, or #f if missing (or
 // genuinely empty -- fs_size()'s own documented ambiguity, zfsapp.h).
@@ -1157,7 +1157,11 @@ static ms_val *zapi_msg_wait(ms_val *args) {
 	if (!has_timeout) {
 		found = (z_msg_wait(&msg, (uint32_t)subject, (uint32_t)tag) == Z_OK);
 	} else {
-		uint32_t timeout_ticks = (uint32_t)(((int64_t)timeout_ms * 732) / 1000);
+		// timeout_ms * 732 / 1000, a part at a time so that it stays in
+		// 32 bits: the only signed 64-bit division in repl, which cost
+		// it 1.2KB of libgcc (__divdi3).
+		uint32_t timeout_ticks = (uint32_t)(timeout_ms / 1000 * 732 +
+			timeout_ms % 1000 * 732 / 1000);
 		found = zapi_msg_wait_timeout(&msg, (uint32_t)subject, (uint32_t)tag, timeout_ticks);
 	}
 

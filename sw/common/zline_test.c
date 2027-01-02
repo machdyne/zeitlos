@@ -210,6 +210,99 @@ static void start_multi(void){
 #define END   "\x1b[F"
 #define DEL   "\x1b[3~"
 
+// -- Tab --
+
+static const char **tab_set;      // name, "/" for a directory else ""
+static char shown[4096]; static unsigned shown_n;
+static void tab_names(z_tab_t *t){
+    for(const char **p=tab_set;*p;p+=2) z_tab_name(t,p[0],p[1][0]!=0);
+}
+static const char TAB_PROMPT[]="> ";
+static void tab_put(const char *s, uint32_t n){
+    if(s==TAB_PROMPT) term_reset();      // the input starts again from here
+    term_feed(s,n);
+    if(shown_n+n<sizeof shown){ memcpy(shown+shown_n,s,n); shown_n+=n; shown[shown_n]=0; }
+}
+// The name is the last `n` bytes before the cursor.
+static void tab(unsigned n, bool fold, const char *esc){
+    z_tab_t t; memset(&t,0,sizeof t);
+    char typed[Z_LINE_MAX+1];
+    memcpy(typed,L.buf+L.pos-n,n);
+    t.line=&L; t.typed=typed; t.len=n; t.fold=fold; t.esc=esc;
+    t.end=" "; t.prompt=TAB_PROMPT; t.names=tab_names; t.put=tab_put;
+    shown_n=0; shown[0]=0;
+    z_line_tab(&t);
+}
+static void has(const char *s, bool want, const char *what){
+    checks++;
+    if((strstr(shown,s)!=NULL)!=want){ printf("  FAIL %-26s \"%s\" %s in what was shown\n",what,s,want?"not":"is"); fails++; }
+}
+
+// The caller's prompt, in front of the first row, is still there.
+static void prompted(const char *what){
+    checks++;
+    if(scr[0][0]!='>'){ printf("  FAIL %-26s the prompt is gone\n",what); fails++; }
+}
+
+static void test_tab(void){
+    static const char *names[]={"string-append","","string-length","","string-length","",
+        "substring","","Readme.md","","data","/","\xc3\xb1" "a","","\xc3\xb1" "b","",NULL};
+    printf("\ntab:\n");
+    tab_set=names;
+    start_multi();
+    type("(sub"); tab(3,false,NULL);
+    bufis("(substring ","the only match, and a space"); agree("the only match");
+    type("\x15"); type("(str"); tab(3,false,NULL);
+    bufis("(string-","as far as they agree"); agree("as far as they agree"); has("\n",false,"no list yet");
+    tab(7,false,NULL);
+    bufis("(string-","a list changes nothing"); agree("line back after a list");
+    prompted("line back after a list");
+    has("string-append  string-length  ",true,"the list");
+    type("\x15"); type("string-l"); tab(8,false,NULL);
+    bufis("string-length ","the same name twice is one"); agree("the same name twice");
+    type("\x15"); type("da"); tab(2,true,NULL);
+    bufis("data/","a directory"); agree("a directory");
+    type("\x15"); type("x README"); tab(6,true,NULL);
+    bufis("x Readme.md ","the case it has"); agree("the case it has");
+    type("\x15"); type("README"); tab(6,false,NULL);
+    bufis("README","case matters without fold");
+    type("\x15"); type("zz"); tab(2,false,NULL);
+    bufis("zz","no match"); checks++; if(shown_n){ printf("  FAIL no match echoed\n"); fails++; }
+
+    // In the middle, and in a form of several rows: what follows stays,
+    // and after a list every row is back.
+    type("\x15"); type("(f sub)" LEFT); tab(3,false,NULL);
+    bufis("(f substring )","in the middle"); agree("in the middle");
+    type("\x15"); type("(f str\rbc)" UP); type(END);
+    tab(3,false,NULL); bufis("(f string-\nbc)","upper row"); agree("upper row");
+    tab(7,false,NULL); bufis("(f string-\nbc)","upper row, list"); agree("upper row, list");
+    type(DOWN); agree("down after the list");
+
+    type("\x15"); type("x"); type("\x7f"); tab(0,false,NULL);
+    bufis("","an empty name lists all"); agree("empty"); has("data/",true,"a directory in the list");
+
+    // characters that need a backslash
+    { static const char *sp[]={"My Notes.txt","",NULL}; tab_set=sp; }
+    type("\x15"); type("My"); tab(2,true," "); bufis("My\\ Notes.txt ","escaped"); agree("escaped");
+    // names that differ inside a character: nothing typed, a list
+    { static const char *u[]={"gr\xc3\xbcn","","gr\xc3\xb6n","",NULL}; tab_set=u; }
+    type("\x15"); type("gr"); tab(2,false,NULL); bufis("gr","never half a character"); agree("half a character");
+    has("gr\xc3\xbcn  gr\xc3\xb6n",true,"listed instead");
+    // no room
+    { static const char *l[]={"aaaaaaaaaaaaaaaaaaaaaaaa","",NULL}; tab_set=l; }
+    start(); for(int i=0;i<Z_LINE_MAX-5;i++) type("a"); type(" aa"); tab(2,false,NULL);
+    checks++; if(L.len!=Z_LINE_MAX){ printf("  FAIL full line: %u\n",L.len); fails++; }
+    agree("full line");
+    // nothing but newlines: the longest redraw there is
+    start_multi(); type("(");
+    for(int i=0;i<12;i++) type("\r");
+    { static const char *l[]={"ab","","ac","",NULL}; tab_set=l; }
+    tab(0,false,NULL); tab(1,false,NULL); agree("many rows");
+    // the same for joining two rows, which draws them all again too
+    start_multi(); term_feed("\r> ",3); type("(a\rb" HOME "\x7f");
+    bufis("(ab","joined behind a prompt"); agree("joined behind a prompt"); prompted("joined behind a prompt");
+}
+
 int main(void){
     memset(&H,0,sizeof H);
 
@@ -529,6 +622,8 @@ int main(void){
     type(HOME); type("\x7f");
     bufis("(x" U_N "yz","joined");
     agree("joined, ntilde intact");
+
+    test_tab();
 
     printf("\n%d checks", checks);
     printf(fails?", %d FAILED\n":", all passed\n",fails);

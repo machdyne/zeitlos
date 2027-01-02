@@ -107,6 +107,39 @@ installed program: `zcc: running /proj/zcc, not the installed one`. A
 name with a `/` in it is a path, resolved against the working
 directory, so `proj/test` and `./test` work as on Unix.
 
+### Tab
+
+Tab completes the word before the cursor, or lists what it could be:
+
+```
+$ gun<Tab>                 gunzip
+$ cat no<Tab>              cat notes.txt
+$ ls pro<Tab>
+program.c  project/
+$ ls pro
+```
+
+| the word | is completed from |
+|---|---|
+| a command: the first of the line, or after `\|`, `&&`, `\|\|`; `which`'s arguments | the builtins, `/apps` (in flash too) and the programs in the working directory |
+| after `run` | the same, without the builtins |
+| after `cd` and `rmdir` | directories |
+| anything else, after `>`, `>>` and `<`, or with a `/` in it | files and directories |
+
+It types as far as the matches agree; when they agree no further, it
+lists them. The only match gets a space after it, a directory a `/`. A
+name that needs quoting is completed the way it was begun: `cat My<Tab>`
+gives `My\ Notes.txt`, `cat "My<Tab>` gives `"My Notes.txt"`. Inside
+single quotes a name with a `'` in it is not offered, since it cannot be
+written there. As for wildcards, a file's case does not matter, and
+names starting with `.` are offered only when the `.` is typed. Tab on
+an empty command does nothing: `help` and `ls /apps` list those.
+
+The code is `tab.c`, over the line editor's `z_line_tab()`
+([line_editing.md](line_editing.md#tab)). It runs in the main loop, so it
+works while another session's command runs. Tests: section 9 of
+`tests/run_main.c`.
+
 ### Quoting
 
 File names can have spaces in them (long file names, [sdcard.md](sdcard.md)),

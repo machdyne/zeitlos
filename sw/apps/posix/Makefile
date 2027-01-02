@@ -64,7 +64,7 @@ OBJS = zeitlos.o zobj.o zport.o zline.o zfsapp.o zfsutil.o zwin.o zgfx.o zfont_d
 	zxz.o xz_crc32.o xz_crc64.o xz_sha256.o xz_dec_stream.o xz_dec_lzma2.o \
 	zf_core.o zf_xml.o zf_zip.o zf_arch.o zwalk.o zfsc.o zco.o \
 	zrtc.o zcfg.o \
-	vfs.o sh.o tools.o text.o rx.o clock.o tree.o job.o main.o
+	vfs.o sh.o tools.o text.o rx.o clock.o tree.o job.o tab.o main.o
 
 SRC_DIRS = ../../common/formats ../../ext/xz
 
@@ -86,6 +86,8 @@ tree.o: tree.c posix.h
 	$(CC) $(OWN_CFLAGS) -c tree.c -o tree.o
 job.o: job.c posix.h
 	$(CC) $(OWN_CFLAGS) -c job.c -o job.o
+tab.o: tab.c posix.h
+	$(CC) $(OWN_CFLAGS) -c tab.c -o tab.o
 
 # The shell's own test suite, built with the HOST compiler.
 #

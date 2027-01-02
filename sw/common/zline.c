@@ -312,12 +312,14 @@ static void redraw_all(emit_t *e, z_line_t *line) {
 	if (line->screen_row) emit_up(e, line->screen_row);
 	emit_ch(e, '\r');
 
+	// Past the prompt BEFORE erasing: it is the caller's, and nothing
+	// here could write it again.
+	emit_right(e, line->prompt_w);
+
 	// Erase everything from here down before rewriting: the input may
 	// have got shorter, and rows the previous render left behind
 	// would otherwise stay on screen.
 	emit_erase_below(e);
-
-	emit_right(e, line->prompt_w);
 
 	uint32_t rows = row_count(line);
 	uint32_t i = 0;
@@ -339,6 +341,13 @@ static void redraw_all(emit_t *e, z_line_t *line) {
 
 	line->drawn_rows = rows;
 
+	line->screen_row = cur_row;
+
+	// At the very end, which is where the cursor now is: nothing to put
+	// back. Not only shorter -- an input wider than the terminal has
+	// wrapped, and a column counted from the prompt would be wrong.
+	if (line->pos == line->len) return;
+
 	// Now put the cursor back. It is currently at the end of the last
 	// row; walk up to its row and along to its column.
 	uint32_t last_row = rows - 1;
@@ -347,8 +356,6 @@ static void redraw_all(emit_t *e, z_line_t *line) {
 
 	emit_ch(e, '\r');
 	emit_right(e, line->prompt_w + col_of(line, row_start_of(line, line->pos), line->pos));
-
-	line->screen_row = cur_row;
 
 }
 
@@ -747,12 +754,7 @@ static void csi_final(z_line_t *line, emit_t *e, char f, uint32_t p) {
 
 }
 
-int z_line_feed(z_line_t *line, uint8_t byte,
-	char *echo, uint32_t *echo_len, uint32_t echo_cap) {
-
-	emit_t e = { echo, echo_cap, 0 };
-
-	*echo_len = 0;
+static int feed(z_line_t *line, uint8_t byte, emit_t *e) {
 
 	// A UTF-8 sequence in progress. A continuation byte extends it;
 	// anything else abandons it with no echo and is then read for
@@ -765,14 +767,13 @@ int z_line_feed(z_line_t *line, uint8_t byte,
 			line->utf8[line->utf8_len++] = byte;
 
 			if (line->utf8_len >= line->utf8_need) {
-				commit_utf8(line, &e);
+				commit_utf8(line, e);
 				line->utf8_len = 0;
 				line->utf8_need = 0;
 			}
 
 			// This byte was text, so a CR waiting for its LF is over.
 			line->had_cr = false;
-			*echo_len = e.len;
 			return 0;
 
 		}
@@ -813,8 +814,7 @@ int z_line_feed(z_line_t *line, uint8_t byte,
 		// A final byte ends the sequence.
 		if (byte >= 0x40 && byte <= 0x7e) {
 			line->esc = Z_LINE_ESC_NONE;
-			csi_final(line, &e, (char)byte, line->esc_p);
-			*echo_len = e.len;
+			csi_final(line, e, (char)byte, line->esc_p);
 			return 0;
 		}
 
@@ -841,13 +841,11 @@ int z_line_feed(z_line_t *line, uint8_t byte,
 		// depends on what the text is, and this module has no
 		// opinion on that.
 		if (line->complete && !line->complete(line->buf, line->complete_user)) {
-			do_newline(line, &e);
-			*echo_len = e.len;
+			do_newline(line, e);
 			return 0;
 		}
 
-		emit_str(&e, "\r\n");
-		*echo_len = e.len;
+		emit_str(e, "\r\n");
 		return 1;
 
 	}
@@ -862,13 +860,11 @@ int z_line_feed(z_line_t *line, uint8_t byte,
 		line->buf[line->len] = 0;
 
 		if (line->complete && !line->complete(line->buf, line->complete_user)) {
-			do_newline(line, &e);
-			*echo_len = e.len;
+			do_newline(line, e);
 			return 0;
 		}
 
-		emit_str(&e, "\r\n");
-		*echo_len = e.len;
+		emit_str(e, "\r\n");
 		return 1;
 	}
 
@@ -878,20 +874,19 @@ int z_line_feed(z_line_t *line, uint8_t byte,
 	// actually sends, see term.c's key_to_bytes()) or classic BS
 	// (0x08) -- accept both.
 	if (byte == 0x7f || byte == 0x08) {
-		do_backspace(line, &e);
-		*echo_len = e.len;
+		do_backspace(line, e);
 		return 0;
 	}
 
 	// The emacs-style control keys every line editor has. They cost
 	// nothing to support and are what hands already know.
 	switch (byte) {
-		case 0x01: do_home(line, &e); *echo_len = e.len; return 0;	// Ctrl+A
-		case 0x05: do_end(line, &e); *echo_len = e.len; return 0;	// Ctrl+E
-		case 0x02: do_left(line, &e); *echo_len = e.len; return 0;	// Ctrl+B
-		case 0x06: do_right(line, &e); *echo_len = e.len; return 0;	// Ctrl+F
-		case 0x0b: do_kill_eol(line, &e); *echo_len = e.len; return 0;	// Ctrl+K
-		case 0x15: do_kill_line(line, &e); *echo_len = e.len; return 0;	// Ctrl+U
+		case 0x01: do_home(line, e); return 0;	// Ctrl+A
+		case 0x05: do_end(line, e); return 0;	// Ctrl+E
+		case 0x02: do_left(line, e); return 0;	// Ctrl+B
+		case 0x06: do_right(line, e); return 0;	// Ctrl+F
+		case 0x0b: do_kill_eol(line, e); return 0;	// Ctrl+K
+		case 0x15: do_kill_line(line, e); return 0;	// Ctrl+U
 		case 0x03:													// Ctrl+C
 			// Abandon whatever is being typed and hand the caller an
 			// empty line, which it answers with a fresh prompt.
@@ -905,8 +900,7 @@ int z_line_feed(z_line_t *line, uint8_t byte,
 			line->pos = 0;
 			line->buf[0] = 0;
 			line->hist_at = Z_LINE_HIST_NONE;
-			emit_str(&e, "\r\n");
-			*echo_len = e.len;
+			emit_str(e, "\r\n");
 			return 1;
 
 		case 0x04:													// Ctrl+D
@@ -914,16 +908,14 @@ int z_line_feed(z_line_t *line, uint8_t byte,
 			// a shell would take this as end-of-input; that is a
 			// decision about what a line MEANS, so it is left to the
 			// caller -- this just does nothing.
-			do_delete(line, &e);
-			*echo_len = e.len;
+			do_delete(line, e);
 			return 0;
 		default: break;
 	}
 
 	// Printable ASCII: one byte, one column. Same path as before.
 	if (byte >= 0x20 && byte < 0x7f) {
-		do_insert(line, &e, (char)byte);
-		*echo_len = e.len;
+		do_insert(line, e, (char)byte);
 		return 0;
 	}
 
@@ -943,5 +935,137 @@ int z_line_feed(z_line_t *line, uint8_t byte,
 	}
 
 	return 0;
+
+}
+
+int z_line_feed(z_line_t *line, uint8_t byte,
+	char *echo, uint32_t *echo_len, uint32_t echo_cap) {
+
+	emit_t e = { echo, echo_cap, 0 };
+	int done = feed(line, byte, &e);
+
+	*echo_len = e.len;
+	return done;
+
+}
+
+// -- Tab -- see zline.h
+
+static char tab_fold(const z_tab_t *t, char c) {
+	return (t->fold && c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+// How many of the first `n` bytes of `a` and `b` are the same. Stops at
+// the end of `a`.
+static uint32_t tab_same(const z_tab_t *t, const char *a, const char *b, uint32_t n) {
+	uint32_t i = 0;
+	while (i < n && a[i] && tab_fold(t, a[i]) == tab_fold(t, b[i])) i++;
+	return i;
+}
+
+static void tab_puts(z_tab_t *t, const char *s) {
+	t->put(s, str_len(s));
+}
+
+static void tab_type(z_tab_t *t, char c) {
+	char echo[Z_LINE_ECHO_MAX];
+	uint32_t n;
+	z_line_feed(t->line, (uint8_t)c, echo, &n, sizeof(echo));
+	t->put(echo, n);
+}
+
+void z_tab_name(z_tab_t *t, const char *name, bool dir) {
+
+	uint32_t n = str_len(name), w;
+
+	// A name longer than a line could never be typed whole.
+	if (n > Z_LINE_MAX || tab_same(t, name, t->typed, t->len) < t->len) return;
+
+	w = cols_span(name, n) + dir;
+
+	if (t->list) {
+		// Columns as wide as the widest name, in 80.
+		if (t->col && t->col + t->width > 79) {
+			tab_puts(t, "\r\n");
+			t->col = 0;
+		}
+		tab_puts(t, name);
+		if (dir) tab_puts(t, "/");
+		for (; w < t->width; w++) tab_puts(t, " ");
+		t->col += t->width;
+		return;
+	}
+
+	if (!t->width) {
+		str_copy(t->common, name, sizeof(t->common));
+		t->ncommon = n;
+		t->only = true;
+		t->dir = dir;
+	}
+
+	uint32_t k = tab_same(t, name, t->common, t->ncommon);
+	if (k < n || k < t->ncommon) t->only = false;
+	t->ncommon = k;
+	if (w + 2 > t->width) t->width = w + 2;
+
+}
+
+void z_line_tab(z_tab_t *t) {
+
+	z_line_t *line = t->line;
+
+	t->width = t->col = 0;
+	t->list = false;
+	t->names(t);
+	if (!t->width) return;
+
+	// Never half a character: two names can part in the middle of one.
+	while (t->ncommon > t->len && (t->common[t->ncommon] & 0xC0) == 0x80) t->ncommon--;
+
+	if (t->only || t->ncommon > t->len) {
+
+		uint32_t i = t->len;
+
+		// A file typed in the other case gets the case it has, unless it
+		// was typed in pieces ('My'" No"), which are left as they are.
+		if (t->fold && i <= line->pos) {
+			uint32_t from = line->pos - i, k = 0;
+			bool wrong = false;
+			for (; k < i && line->buf[from + k] == t->typed[k]; k++)
+				if (t->typed[k] != t->common[k]) wrong = true;
+			if (wrong && k == i) {
+				while (line->pos > from) tab_type(t, 0x7f);
+				i = 0;
+			}
+		}
+
+		for (; i < t->ncommon; i++) {
+			for (const char *p = t->esc; p && *p; p++)
+				if (*p == t->common[i]) tab_type(t, '\\');
+			tab_type(t, t->common[i]);
+		}
+
+		if (t->only)
+			for (const char *p = t->dir ? "/" : t->end; *p; p++) tab_type(t, *p);
+
+		return;
+
+	}
+
+	// Nothing to add: show what there is. The rows of the input below
+	// the cursor make way for it; all of them are drawn again after.
+	t->list = true;
+	tab_puts(t, "\r\n\x1b[J");
+	t->names(t);
+	tab_puts(t, "\r\n");
+	tab_puts(t, t->prompt);
+
+	// Room for the worst input: nothing but newlines, each a CR, an LF
+	// and a continuation prompt.
+	char out[Z_LINE_MAX * 5 + 64];
+	emit_t e = { out, sizeof(out), 0 };
+	line->screen_row = 0;
+	redraw_all(&e, line);
+	t->put(out, e.len);
 
 }

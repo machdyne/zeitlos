@@ -86,6 +86,7 @@
 #include "../../common/znet.h"	// Z_NET_SSH_PREPARE, see the `ssh` command
 #include "../../common/zapi/ms_api.h"
 #include "te_bridge.h"
+#include "../../common/zfsapp.h"
 #include "page.h"
 #include "../../common/zapi/zapi.h"
 
@@ -1117,6 +1118,104 @@ static repl_conn_t *find_conn(const z_msg_t *msg) {
 	return NULL;
 }
 
+// -- Tab (docs/line_editing.md) --
+//
+// A name that starts with a / is a file's. Any other is one Scheme has
+// a value for, or one of these, which it has not: the commands that
+// dispatch_line() knows, which only mean anything as a line's first
+// word (help is a procedure as well), and the special forms.
+#define TAB_COMMANDS "ping\0echo\0te\0page\0scheme\0lock\0quit\0port\0" \
+	"serial\0usbserial\0telnet\0ssh\0"
+static const char tab_words[] = TAB_COMMANDS
+	"define\0define-macro\0defun\0lambda\0let\0let*\0letrec\0begin\0if\0"
+	"cond\0case\0and\0or\0do\0delay\0while\0set!\0quote\0quasiquote\0";
+
+static char *tab_list;		// the directory's entries, and their types
+static uint8_t *tab_types;
+static uint32_t tab_count;
+
+#define TAB_DIR_BYTES	8192
+#define TAB_DIR_MAX		400
+
+static void tab_names(z_tab_t *t) {
+
+	const char *p = tab_list;
+
+	if (t->fold) {
+		for (uint32_t i = 0; i < tab_count; i++) {
+			z_tab_name(t, strrchr(p, '/') + 1, tab_types[i] == Z_FS_TYPE_DIR);
+			p += strlen(p) + 1;
+		}
+		return;
+	}
+
+	for (p = tab_words + (t->typed == t->line->buf ? 0 : sizeof(TAB_COMMANDS) - 1);
+		*p; p += strlen(p) + 1) z_tab_name(t, p, false);
+
+	if (!scheme_ready) return;
+	for (ms_val *f = ms_car(ms_global_env); ms_is_pair(f); f = ms_cdr(f)) {
+		ms_val *sym = ms_car(ms_car(f)), *g;
+		p = ms_str_val(sym);
+		if (strncmp(p, t->typed, t->len)) continue;
+		// Defining a name again adds it again, in front: once in the
+		// list, however often its file has been loaded.
+		for (g = ms_car(ms_global_env); g != f && ms_car(ms_car(g)) != sym; g = ms_cdr(g));
+		if (g == f) z_tab_name(t, p, false);
+	}
+
+}
+
+static void tab(repl_conn_t *c) {
+
+	z_line_t *line = &c->line;
+	uint32_t from = 0, slash = 0;
+	bool str = false;
+	z_tab_t t;
+
+	// The name: back to a bracket, a space or a quote -- or only to the
+	// quote, inside a string.
+	for (uint32_t i = 0; i < line->pos; i++) {
+		char ch = line->buf[i];
+		if (ch == '"') str = !str;
+		if (ch == '"' || (!str && strchr(" \n()'", ch))) from = slash = i + 1;
+		if (ch == '/') slash = i + 1;
+	}
+
+	memset(&t, 0, sizeof(t));
+	t.line = line;
+	t.typed = line->buf + from;
+	t.end = str ? "\"" : " ";
+	t.prompt = PROMPT;
+	t.names = tab_names;
+	t.put = repl_stdout_hook;
+	t.len = line->pos - from;
+
+	if (!t.len) return;
+
+	if (*t.typed == '/') {
+		char dir[Z_LINE_MAX + 1];
+		uint32_t n = slash - from;
+		t.fold = true;
+		t.typed += n;
+		t.len -= n;
+		if (n > 1) n--;		// the / at the end, but for the root's
+		memcpy(dir, line->buf + from, n);
+		dir[n] = 0;
+		tab_list = malloc(TAB_DIR_BYTES + TAB_DIR_MAX);
+		if (!tab_list) return;
+		tab_types = (uint8_t *)tab_list + TAB_DIR_BYTES;
+		fs_list_into(dir, tab_list, TAB_DIR_BYTES, tab_types, TAB_DIR_MAX, &tab_count, NULL);
+	} else if (str) return;
+
+	cap_conn = c;
+	z_line_tab(&t);
+	cap_flush();
+	cap_conn = NULL;
+	free(tab_list);
+	tab_list = NULL;
+
+}
+
 static void handle_data(const z_msg_t *msg) {
 
 	repl_conn_t *c = find_conn(msg);
@@ -1193,6 +1292,13 @@ static void handle_data(const z_msg_t *msg) {
 					z_line_feed(&c->line, data[i], echo, &echo_len, sizeof(echo));
 
 				if (echo_len) echo_put(c, echo, echo_len);
+
+				// The last byte of what arrived: a Tab in the middle is
+				// the indentation of something pasted.
+				if (data[i] == '\t' && i == len - 1) {
+					echo_flush(c);
+					tab(c);
+				}
 
 				if (!complete) continue;
 

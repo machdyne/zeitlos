@@ -1788,6 +1788,8 @@ static const builtin_t builtins[] = {
     { 0, 0, 0 }
 };
 
+const char *px_builtin_name(int i) { return builtins[i].name; }
+
 /*
  * What a name runs, found the way exec_simple() and bi_run() find it:
  * a builtin first, then a program in the working directory, then an
@@ -1854,6 +1856,7 @@ static void bi_help(px_shell_t *sh, int argc, char **argv) {
     px_puts(sh, "\nanything else is run as a program: 'zcc hello.c -o hello'\n"
                 "redirection: > >> <   chaining: && and ||\n"
                 "quoting: 'a b' \"a b\" a\\ b   wildcards: * ? [abc]\n"
+                "Tab completes a command or a file name, or lists what fits\n"
                 "Ctrl+C stops a command that is running or waiting its turn\n");
 }
 

@@ -553,6 +553,8 @@ static void handle_connect(const z_msg_t *msg) {
 
     z_line_reset(&conns[slot].line);
     z_line_set_history(&conns[slot].line, &line_history);
+    /* One line, always; the width is for Tab, which draws it again. */
+    z_line_set_multiline(&conns[slot].line, NULL, NULL, (uint32_t)strlen(PROMPT), NULL);
 
     conn_out(&conns[slot], BANNER, (int)strlen(BANNER));
     prompt(&conns[slot]);
@@ -847,6 +849,9 @@ static void handle_data(const z_msg_t *msg) {
     out_flush(c);
 }
 
+static px_conn_t *tab_conn;
+static void tab_put(const char *s, uint32_t n) { conn_out(tab_conn, s, (int)n); }
+
 /* Typed bytes into the line editor, running each line completed. */
 static void feed_bytes(px_conn_t *c, const uint8_t *data, uint32_t len) {
 
@@ -875,6 +880,14 @@ static void feed_bytes(px_conn_t *c, const uint8_t *data, uint32_t len) {
         int r = z_line_feed(&c->line, data[i], echo, &echo_len, sizeof(echo));
 
         if (echo_len) conn_out(c, echo, (int)echo_len);
+
+        /* Only as the last byte of what arrived: a Tab in the middle is
+         * part of something pasted, where completing would put words
+         * into the text. */
+        if (data[i] == '\t' && i == len - 1) {
+            tab_conn = c;
+            px_tab(&c->line, PROMPT, tab_put);
+        }
 
         if (r > 0) {
             /* The completed line lives in the line buffer, and

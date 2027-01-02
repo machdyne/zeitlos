@@ -525,8 +525,17 @@ static void zf_format(zf_out_t *o, const char *fmt, va_list ap) {
 		case 'f': case 'F': case 'e': case 'E':
 		case 'g': case 'G': {
 			double d;
-			if (len == 8) d = (double)va_arg(ap, long double);
-			else d = va_arg(ap, double);
+			if (len == 8) {
+#ifdef ZFMT_NO_LDOUBLE
+				// app.mk's ZFMT_NO_LDOUBLE: taken, not printed, and
+				// libgcc's 128-bit conversion is not linked.
+				(void)va_arg(ap, long double);
+				zf_str(o, "?", flags, width, -1);
+				break;
+#else
+				d = (double)va_arg(ap, long double);
+#endif
+			} else d = va_arg(ap, double);
 			zf_float(o, d, c, flags, width, prec);
 			break;
 		}

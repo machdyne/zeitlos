@@ -213,6 +213,14 @@ void px_bi_rev(px_shell_t *sh, int argc, char **argv);
 void px_bi_basename(px_shell_t *sh, int argc, char **argv);
 void px_bi_dirname(px_shell_t *sh, int argc, char **argv);
 
+/* The i-th builtin's name, NULL past the last. */
+const char *px_builtin_name(int i);
+
+/* Tab was pressed: completes the word before the line's cursor, or lists
+ * what it could be (tab.c, docs/posix.md "Tab"). `put` takes the echo. */
+struct z_line;
+void px_tab(struct z_line *line, const char *prompt, void (*put)(const char *s, uint32_t n));
+
 /* A builtin, by its words, for find -exec (sh.c). True if it succeeded. */
 bool px_run_builtin(px_shell_t *sh, int argc, char **argv);
 

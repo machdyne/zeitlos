@@ -228,5 +228,8 @@ APP_STACK = 64K
 # cannot spare.
 ZFMT = 1
 ZFMT_FLOAT = 1
+# Scheme's reals are doubles: nothing here prints a long double, and the
+# conversion from one is 1KB of libgcc.
+ZFMT_NO_LDOUBLE = 1
 
 include ../../common/app.mk

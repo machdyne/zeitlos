@@ -28,7 +28,7 @@ px_case_test: run_cases.c $(SRC) ../posix.h
 # The main loop (run_main.c includes ../main.c), with a fake kernel and
 # terminals around it.
 px_main_test: run_main.c ../main.c $(SRC) ../posix.h
-	$(CC) $(CFLAGS) -DPX_HOST_TEST=1 -DPX_HOST_MAIN=1 -o $@ run_main.c $(SRC) ../../../common/zline.c
+	$(CC) $(CFLAGS) -DPX_HOST_TEST=1 -DPX_HOST_MAIN=1 -o $@ run_main.c ../tab.c $(SRC) ../../../common/zline.c
 
 clean:
 	rm -f px_shell_test px_case_test px_main_test rx_fuzz

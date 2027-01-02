@@ -15,7 +15,8 @@ prompt:
 ```
 
 Type an expression and press Enter; repl works it out and prints the
-answer. `help` lists the commands repl has besides Scheme.
+answer. `help` lists the commands repl has besides Scheme. **Tab**
+finishes a name or a file's path, or lists what fits.
 
 **Looking things up.** Every procedure repl has is in its reference,
 `/docs/zapi.txt`, in flash. `help` with a name shows one: how to call
